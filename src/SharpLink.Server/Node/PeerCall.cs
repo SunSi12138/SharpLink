@@ -128,20 +128,23 @@ public sealed partial class PeerSession
         internal CancellationToken Token { get; }
         internal DeadlineCancellation Cancellation => _stop;
         internal CancellationToken WaitToken => _stop.WaitToken;
-        private int _submission; // 0 queued, 1 submitted, 2 withdrawn by disconnect
-        bool IRequestSubmission.TrySubmit() => Interlocked.CompareExchange(ref _submission, 1, 0) == 0;
+        private int _submission; // 0 queued, 1 submitted, 2 withdrawn
+        bool IRequestSubmission.TrySubmit() =>
+            !Token.IsCancellationRequested && Interlocked.CompareExchange(ref _submission, 1, 0) == 0;
         void IRequestSubmission.WriteFailed(Exception error)
         {
-            // Unary callers wait directly on the reply. A withdrawn request
-            // or a failed flush must release that waiter even without a peer.
-            if (_method.Kind == RpcMethodKind.Unary && Result.TrySetException(error)) _ = Result.Task.Exception;
+            // Unary and client-streaming calls wait directly on the response.
+            // The first terminal, including a response before FlushAsync
+            // returns, owns the result.
+            if (!HasOutput && _method.Kind != RpcMethodKind.OneWay && Result.TrySetException(error))
+                _ = Result.Task.Exception;
         }
 
         internal RpcDeliveryException Disconnected(Exception? cause = null)
             => new(Interlocked.CompareExchange(ref _submission, 2, 0) == 1, cause);
         internal bool TimedOut => _stop.TimedOut;
         internal long Id => _id;
-        // Only the session's admission lock can assign an outgoing ID.
+        // Only the session writer assigns an ID under the admission lock.
         // The timer may fire before publication but never reads this ID.
         internal void AssignId(long id)
         {
@@ -157,7 +160,7 @@ public sealed partial class PeerSession
             if (_outgoing) _result = new(TaskCreationOptions.RunContinuationsAsynchronously);
             _stop = new(remaining, session._node.Clock, token, session._closed.Token,
                 separateWait: _outgoing && method.HasClientStreams,
-                observer: method.Kind == RpcMethodKind.Unary ? this : null);
+                observer: _outgoing || method.Kind == RpcMethodKind.Unary ? this : null);
             Token = _stop.Token;
             if (_outgoing && method.HasClientStreams && method.Kind != RpcMethodKind.OneWay)
                 _upload = CancellationTokenSource.CreateLinkedTokenSource(Token);
@@ -167,7 +170,13 @@ public sealed partial class PeerSession
         {
             if (_outgoing)
             {
-                if (!Result.Task.IsCompleted) CancelResult(reason);
+                if (!Result.Task.IsCompleted)
+                {
+                    // Publish withdrawal before releasing the caller. Prepare
+                    // can be suspended in eligibility or a clock callback.
+                    Interlocked.CompareExchange(ref _submission, 2, 0);
+                    CancelResult(reason);
+                }
                 return;
             }
             if (!reason.TimedOut) return;
@@ -239,13 +248,6 @@ public sealed partial class PeerSession
             // completion cannot depend on its next MoveNext or disposal.
             if (_outgoing) ReleaseReaders();
         }
-
-        internal CancellationTokenRegistration ObserveResultCancellation()
-            => _method.Kind == RpcMethodKind.Unary ? default : WaitToken.UnsafeRegister(static state =>
-            {
-                var call = (PeerCall)state!;
-                call.CancelResult(call._stop);
-            }, this);
 
         private void CancelResult(DeadlineCancellation reason)
         {

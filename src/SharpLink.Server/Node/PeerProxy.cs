@@ -85,8 +85,9 @@ internal sealed class RetryGuard
 internal readonly record struct RouteSelection(BoundRoutes Binding, RpcTarget? Target, BoundRoutes[] Cohort)
 {
     internal PeerSession Session => Binding.Session;
-    internal bool CanSubmit => !Binding.Retired && Session.IsActive &&
-        (Target == null || Target.CanSubmit(Cohort, Session));
+    internal bool CanSubmit => TrySubmit(null);
+    internal bool TrySubmit(IRequestSubmission? submission) => !Binding.Retired && Session.IsActive &&
+        (Target == null ? submission?.TrySubmit() != false : Target.CanSubmit(Cohort, Session, submission));
 }
 
 public sealed partial class PeerSession
@@ -150,35 +151,50 @@ public sealed partial class PeerSession
         }
         else payload = EncodeWithMetadata(route, remaining, metadata, encoded);
         token.ThrowIfCancellationRequested();
-        // Timer creation, cancellation registration and object initialization
-        // need not serialize all concurrent callers. Only publication and
-        // submission order must be atomic with GoAway and disconnect.
+        // Reserve physical capacity, but leave the wire identity unassigned
+        // until the writer has checked the final route, deadline and cancellation.
         var call = new PeerCall(this, _origin, 0, method, remaining, token, policy);
+        var reserved = Interlocked.Increment(ref _pendingCalls);
         try
         {
-            lock (_send)
-            {
-                token.ThrowIfCancellationRequested();
-                EnsureBusinessAllowed(method.ContractId);
-                if (!IsActive || routes.Binding.Retired || _sent == long.MaxValue) throw Unavailable();
-                if (call.TimedOut) throw Deadline();
-                if (Volatile.Read(ref _pendingCalls) >= _node.Limits.MaxCalls)
-                    throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Pending call capacity exhausted.");
-                // Take ownership before submission. A graceful stop during flush must
-                // allow this already admitted producer to finish.
-                if (method.HasClientStreams) call.ProducerLease = _node.HoldProducer();
-                var id = ++_sent;
-                call.AssignId(id);
-                _outgoing[id] = call;
-                Interlocked.Increment(ref _pendingCalls);
-                return (call, _writer.Send(new(PeerOp.Request, _origin, id, payload, tail), call.Token, deadline, routes, attempt, call));
-            }
+            token.ThrowIfCancellationRequested();
+            EnsureBusinessAllowed(method.ContractId);
+            if (!IsActive || routes.Binding.Retired) throw Unavailable();
+            if (call.TimedOut) throw Deadline();
+            if (reserved > _node.Limits.MaxCalls)
+                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Pending call capacity exhausted.");
+            if (method.HasClientStreams) call.ProducerLease = _node.HoldProducer();
+            return (call, _writer.Send(new(PeerOp.Request, _origin, 0, payload, tail), call.Token, deadline, routes, attempt, call));
         }
         catch
         {
-            if (call.Id != 0 && _outgoing.TryRemove(call.Id, out _)) Interlocked.Decrement(ref _pendingCalls);
+            Interlocked.Decrement(ref _pendingCalls);
             call.Finish();
             throw;
+        }
+    }
+
+    // This is the single request lane's submission point. The reader uses
+    // the same lock when accepting GoAway. Never publish a pending ID that
+    // was withdrawn or rejected before taking a transport turn.
+    internal bool TrySubmit(RouteSelection selection, IRequestSubmission? submission, ref PeerFrame frame)
+    {
+        lock (_send)
+        {
+            if (_sent == long.MaxValue)
+            {
+                _ = DrainAsync();
+                return false;
+            }
+            if (!selection.TrySubmit(submission)) return false;
+            if (submission is PeerCall call)
+            {
+                var id = ++_sent;
+                call.AssignId(id);
+                _outgoing[id] = call;
+                frame = frame with { Id = id };
+            }
+            return true;
         }
     }
 
@@ -204,19 +220,20 @@ public sealed partial class PeerSession
     private async Task FinishAsync(PeerCall call, Task flush, Task producer, bool completed)
     {
         call.Cancel();
-        if (!completed)
+        // A valid response can arrive while the request flush is still
+        // pending. Retain the physical slot until its receipt settles even
+        // though the logical result has already been delivered.
+        if (!flush.IsCompletedSuccessfully)
         {
-            // The control lane can overtake data. Withdraw unsent work, or
-            // wait for the submitted request before enqueuing its cancellation.
             try { await flush.ConfigureAwait(false); }
             catch (Exception) { /* A failed or withdrawn write needs no Cancel. */ }
-            if (flush.IsCompletedSuccessfully && !_closed.IsCancellationRequested)
-                ControlSend(new(PeerOp.Cancel, _origin, call.Id, []));
         }
+        if (!completed && flush.IsCompletedSuccessfully && !_closed.IsCancellationRequested)
+            ControlSend(new(PeerOp.Cancel, _origin, call.Id, []));
         try { await producer.ConfigureAwait(false); }
         catch (Exception) { /* The logical completion already selected its result. */ }
         call.Finish();
-        _outgoing.TryRemove(call.Id, out _);
+        if (call.Id != 0) _outgoing.TryRemove(call.Id, out _);
         Interlocked.Decrement(ref _pendingCalls);
     }
 
@@ -249,30 +266,29 @@ public sealed partial class PeerSession
         Exception? failure = null;
         try
         {
-            // A unary call has no upload to start after submission. Wait for
-            // the response first so an ordinary flush needs no continuation.
-            // An early reply still cannot win over a failed or blocked write.
-            if (method.Kind != RpcMethodKind.Unary)
+            if (method.Kind == RpcMethodKind.OneWay)
             {
                 await flush.WaitAsync(call.Token).ConfigureAwait(false);
                 producer = UploadAsync(call, streams);
-                if (method.Kind == RpcMethodKind.OneWay)
-                {
-                    await producer.WaitAsync(call.WaitToken).ConfigureAwait(false);
-                    completed = true;
-                    return default;
-                }
+                await producer.WaitAsync(call.WaitToken).ConfigureAwait(false);
+                completed = true;
+                return default;
             }
-            byte[] bytes;
-            using (call.ObserveResultCancellation())
-                bytes = await call.Result.Task.ConfigureAwait(false);
-            // Success on the wire is final even if the local transport is
-            // still flushing, the decoder is full or a user codec fails.
-            retry?.Observe(bytes);
-            if (!flush.IsCompletedSuccessfully) await flush.WaitAsync(call.Token).ConfigureAwait(false);
+
+            if (method.HasClientStreams)
+            {
+                // A handler may return before reading any input. Do not start
+                // its producer after a response already closed the upload.
+                if (!flush.IsCompleted && !call.Result.Task.IsCompleted)
+                    await Task.WhenAny(flush, call.Result.Task).ConfigureAwait(false);
+                if (flush.IsCompletedSuccessfully && !call.Result.Task.IsCompleted)
+                    producer = UploadAsync(call, streams);
+            }
+            var bytes = await call.Result.Task.ConfigureAwait(false);
             completed = true;
+            retry?.Observe(bytes);
             var response = PeerFrame.ReadResult(bytes, out _, metadata?.Observation);
-            return DecodeBusiness(response, call.Token);
+            return DecodeBusiness(response, CancellationToken.None);
         }
         catch (Exception error)
         {
@@ -313,7 +329,6 @@ public sealed partial class PeerSession
                     }
                     if (!await reader.MoveNextAsync().ConfigureAwait(false))
                     {
-                        using var cancellation = call.ObserveResultCancellation();
                         var result = await call.Result.Task.ConfigureAwait(false);
                         completed = true;
                         var tail = PeerFrame.ReadResult(result, out _, metadata?.Observation, trailers: true);

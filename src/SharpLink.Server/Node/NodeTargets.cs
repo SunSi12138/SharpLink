@@ -66,11 +66,12 @@ public sealed partial class SharpLinkNode
 
     // Serialize final eligibility with replacement/removal. Selection and serialization
     // may have happened much earlier, before the writer acquired its transport turn.
-    internal bool CanSubmit(RpcTarget target, BoundRoutes[] cohort, PeerSession selected)
+    internal bool CanSubmit(RpcTarget target, BoundRoutes[] cohort, PeerSession selected, IRequestSubmission? submission)
     {
         lock (_gate)
             return _state == NodeState.Running && target.Removed == null &&
-                target.Current.MeetsMinimum(cohort.Where(r => !r.Retired).Select(r => r.Session), selected);
+                target.Current.MeetsMinimum(cohort.Where(r => !r.Retired).Select(r => r.Session), selected) &&
+                submission?.TrySubmit() != false;
     }
 
     internal TargetSet PrepareTarget(NodeTargetOptions options, DateTimeOffset? expires)
@@ -85,11 +86,14 @@ public sealed partial class SharpLinkNode
             names.Length > 0 && (options.MinimumReadyEndpoints > names.Length ||
                 options.MinimumReadySessions > names.Length * options.SessionsPerEndpoint))
             throw new ArgumentException("Unknown, duplicate or unsatisfiable target endpoints.", nameof(options));
-        var views = contracts.Select(type =>
-        {
-            var (contract, _) = ResolveContract(type);
-            return new ContractView(contract.ContractId, default, contract.Methods);
-        }).ToArray();
+        // The dialer's handshake requirements continue to apply after
+        // Invalidate. They belong only to sessions of that particular dialer.
+        var views = names.ToDictionary(name => name, name =>
+            contracts.Concat(_endpoints[name].RequiredContracts ?? []).Distinct().Select(type =>
+            {
+                var (contract, _) = ResolveContract(type);
+                return new ContractView(contract.ContractId, default, contract.Methods);
+            }).ToArray(), StringComparer.Ordinal);
         return new(this, options with { Endpoints = names, RequiredContracts = contracts }, views, expires, _stopping.Token);
     }
 
@@ -141,8 +145,8 @@ public sealed class RpcTarget : IAsyncDisposable
     internal ChangeReceipt? Removed;
     internal RpcTarget(SharpLinkNode node, string name, TargetSet current) => (_node, Name, Current) = (node, name, current);
 
-    internal bool CanSubmit(BoundRoutes[] cohort, PeerSession selected)
-        => _node.CanSubmit(this, cohort, selected);
+    internal bool CanSubmit(BoundRoutes[] cohort, PeerSession selected, IRequestSubmission? submission)
+        => _node.CanSubmit(this, cohort, selected, submission);
 
     /// <summary>Node-local name of this target.</summary>
     public string Name { get; }
@@ -269,8 +273,8 @@ internal sealed class TargetChange(long revision, CancellationToken lifetime) : 
     public void Dispose() => _completion.TrySetResult(Tail);
 }
 
-internal sealed class TargetSet(SharpLinkNode node, NodeTargetOptions options, ContractView[] contracts,
-    DateTimeOffset? expires, CancellationToken stopping)
+internal sealed class TargetSet(SharpLinkNode node, NodeTargetOptions options,
+    Dictionary<string, ContractView[]> requirements, DateTimeOffset? expires, CancellationToken stopping)
 {
     private readonly CancellationTokenSource _stop = CancellationTokenSource.CreateLinkedTokenSource(stopping);
     private readonly ConcurrentDictionary<PeerSession, BoundRoutes[]> _ready = [];
@@ -355,6 +359,7 @@ internal sealed class TargetSet(SharpLinkNode node, NodeTargetOptions options, C
 
     private async Task SuperviseAsync(string name)
     {
+        var contracts = requirements[name];
         var token = _stop.Token;
         var delay = 25;
         while (!token.IsCancellationRequested && !Expired)
@@ -365,10 +370,11 @@ internal sealed class TargetSet(SharpLinkNode node, NodeTargetOptions options, C
                 peer = await node.OpenSessionAsync(name, token).ConfigureAwait(false);
                 while (Eligible(peer) && !Expired && !token.IsCancellationRequested)
                 {
-                    var routes = await Task.WhenAll(contracts.Select(peer.Bind)).WaitAsync(token).ConfigureAwait(false);
+                    // Join all the observers even on cancellation. A later
+                    // contract can fail while earlier exchanges are in flight.
+                    var routes = await Task.WhenAll(contracts.Select(view => peer.RequireBindingAsync(view, token)))
+                        .ConfigureAwait(false);
                     if (!Eligible(peer)) break;
-                    for (var i = 0; i < routes.Length; ++i)
-                        routes[i].RequireAll(contracts[i]);
                     _ready[peer] = routes;
                     node.SessionsChanged();
                     if (Status(0).IsReady) Ready.TrySetResult();

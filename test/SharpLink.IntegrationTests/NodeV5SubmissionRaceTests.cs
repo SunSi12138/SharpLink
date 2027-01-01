@@ -1,0 +1,203 @@
+using System.Buffers;
+using System.IO.Pipelines;
+using SharpLink.UnitTests.Runtime;
+
+namespace SharpLink.IntegrationTests;
+
+public sealed partial class NodeV5Tests
+{
+    private sealed class PausedSubmissionClock(CancellationToken guard) : TimeProvider, IDisposable
+    {
+        private int _pause;
+        private readonly ManualResetEventSlim _release = new();
+        internal readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal void Arm() => Volatile.Write(ref _pause, 1);
+        internal void Resume() => _release.Set();
+        public override long GetTimestamp()
+        {
+            // All prepare/selection timestamps have already been read by the
+            // caller. The next read refreshes the wire deadline in Prepare.
+            if (Interlocked.Exchange(ref _pause, 0) == 1)
+            {
+                Entered.TrySetResult();
+                _release.Wait(guard);
+            }
+            return base.GetTimestamp();
+        }
+        public void Dispose() => _release.Dispose();
+    }
+
+    [Test]
+    public async Task CancellationBeforeFinalSubmissionDoesNotWriteTheRequest()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        using var caller = new CancellationTokenSource();
+        using var clock = new PausedSubmissionClock(ct);
+        var incoming = new Pipe();
+        var outgoing = new Pipe(new PipeOptions(pauseWriterThreshold: 1, resumeWriterThreshold: 1));
+        await using var remote = new DrainPipe(outgoing, incoming);
+        await using var node = SharpLinkNode.CreateBuilder()
+            .Dial("wire", () => new DrainPipeFactory(new DrainPipe(incoming, outgoing)))
+            .AllowAnonymous("wire").ConfigureRuntime(builder => builder.UseTimeProvider(clock)).Build();
+        var wire = new WirePeer(remote, ct);
+        await using var peer = await OpenBudgetPeerAsync(node, wire, ct);
+        var contract = node.ResolveContract(typeof(INodeV5Counter)).Contract;
+        var proxy = peer.CreateProxy<INodeV5Counter>();
+        var preparing = proxy.PrepareAsync(TimeSpan.FromSeconds(10), ct).AsTask();
+        await wire.GrantAsync(0, 1, contract, 0x1000001);
+        await preparing.WaitAsync(ct);
+
+        // Keep the pump occupied while the caller queues a prepared request.
+        await wire.WriteAsync(14, 1, 1, [41]);
+        var first = await outgoing.Reader.ReadAtLeastAsync(17, ct);
+        var cancelled = proxy.Service.Add(1, caller.Token).AsTask();
+        clock.Arm();
+        outgoing.Reader.AdvanceTo(first.Buffer.End);
+        try
+        {
+            await clock.Entered.Task.WaitAsync(ct);
+            await caller.CancelAsync();
+            await ExpectAsync<OperationCanceledException>(() => cancelled.WaitAsync(ct),
+                error => error.CancellationToken == caller.Token);
+            await wire.WriteAsync(14, 1, 2, [42]);
+        }
+        finally { clock.Resume(); }
+
+        // An unwithdrawn request would be visible here before this second
+        // Pong. A delayed Cancel must not get ahead of a subsequent call.
+        (await wire.ReadAsync(15, 1, 2)).End([42]);
+        var accepted = proxy.Service.Add(41, ct).AsTask();
+        var next = await wire.ReadAsync(4, 0, 1);
+        var route = 0x1000001 + contract.Methods.TakeWhile(m => m.Name != "Add").Count();
+        next.Request(route);
+        next.End(I32(41));
+        await wire.WriteAsync(5, 0, 1, [.. new byte[8], .. I32(42)]);
+        Check(await accepted.WaitAsync(ct) == 42 && peer.IsActive, "A withdrawal broke the next request.");
+    }
+
+    [Test]
+    public async Task RecheckTargetAfterTheSubmissionClockResumes()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var stop = new CancellationTokenSource();
+        var ct = guard.Token;
+        using var clock = new PausedSubmissionClock(ct);
+        var name = "n5-check-target-" + Guid.NewGuid().ToString("N");
+        await using var server = SharpLinkNode.CreateBuilder().ListenPipe("api", name).AllowAnonymous("api").Build();
+        await using var registration = await server.CreateServiceAsync<INodeV5Counter>(new Counter(1), Expose.On("api"), ct);
+        await using var client = SharpLinkNode.CreateBuilder().DialPipe("hub", name).AllowAnonymous("hub").Build();
+        await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
+        await using var target = await client.CreateTargetAsync("all", new(["hub"]), ct);
+        await target.WaitForReadyAsync(TimeSpan.FromSeconds(5), ct);
+        var peer = target.Current.SelectSessions().Single();
+        var contract = client.ResolveContract(typeof(INodeV5Counter)).Contract;
+        var routes = await peer.Bind(new(contract.ContractId, default, contract.Methods));
+        var choice = new RouteSelection(routes, target, [routes]);
+        var pipe = new Pipe();
+        var writer = new PeerWriter(pipe.Writer, client.Limits, 1024, clock);
+        var attempts = 0;
+        var submission = new SubmitFrame(() => { Interlocked.Increment(ref attempts); return true; });
+        var deadline = RpcDeadline.Create(TimeSpan.FromSeconds(10), clock);
+        var pending = writer.Send(new(PeerOp.Request, 0, 1, new byte[18]), selection: choice,
+            deadline: deadline, submission: submission);
+        clock.Arm();
+        var pump = Task.Run(() => writer.RunAsync(stop.Token), ct);
+        try
+        {
+            await clock.Entered.Task.WaitAsync(ct);
+            await target.RemoveAsync(cancellationToken: ct);
+            clock.Resume();
+            await ExpectAsync<RpcDeliveryException>(() => pending.WaitAsync(ct), error => !error.OutcomeUnknown);
+            while (writer.ResidentBytes != 0)
+            {
+                ct.ThrowIfCancellationRequested();
+                await Task.Yield();
+            }
+            Check(attempts == 0 && !pipe.Reader.TryRead(out _) && writer.ResidentBytes == 0,
+                "A removed endpoint was selected after the writer resumed.");
+        }
+        finally
+        {
+            clock.Resume();
+            await stop.CancelAsync();
+            await ExpectAsync<OperationCanceledException>(() => pump, _ => true);
+            await pipe.Writer.CompleteAsync();
+            await pipe.Reader.CompleteAsync();
+        }
+    }
+
+    [Test]
+    [Arguments(false, false)]
+    [Arguments(false, true)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task AcknowledgedResponseWinsBeforeLocalRequestFlush(bool expire, bool upload)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        using var caller = new CancellationTokenSource();
+        var clock = new ManualTimeProvider();
+        var incoming = new Pipe();
+        var outgoing = new Pipe(new PipeOptions(pauseWriterThreshold: 1, resumeWriterThreshold: 1));
+        await using var remote = new DrainPipe(outgoing, incoming);
+        var limits = new NodeLimits { MaxCalls = 1, CallTimeout = TimeSpan.FromMilliseconds(500) };
+        await using var node = SharpLinkNode.CreateBuilder().UseLimits(limits)
+            .Dial("wire", () => new DrainPipeFactory(new DrainPipe(incoming, outgoing)))
+            .AllowAnonymous("wire").ConfigureRuntime(builder => builder.UseTimeProvider(clock)).Build();
+        var wire = new WirePeer(remote, ct);
+        await using var peer = await OpenBudgetPeerAsync(node, wire, ct);
+        var contract = node.ResolveContract(typeof(INodeV5Counter)).Contract;
+        var proxy = peer.CreateProxy<INodeV5Counter>();
+        var preparing = proxy.PrepareAsync(TimeSpan.FromSeconds(10), ct).AsTask();
+        await wire.GrantAsync(0, 1, contract, 0x1000001);
+        await preparing.WaitAsync(ct);
+
+        var pending = upload
+            ? proxy.Service.Sum(AsyncEnumerable.Empty<int>(), AsyncEnumerable.Empty<int>(), caller.Token).AsTask()
+            : proxy.Service.Add(41, caller.Token).AsTask();
+        // The remote side has received every request byte but has not
+        // advanced its pipe. The caller's FlushAsync is still pending.
+        var length = upload ? 34 : 38;
+        var read = await outgoing.Reader.ReadAtLeastAsync(length, ct);
+        try
+        {
+            var bytes = read.Buffer.ToArray();
+            Check(bytes.Length == length && bytes[1] == 4 && bytes[2] == 0 &&
+                BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(8)) == 1 &&
+                (upload || BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(34)) == 41),
+                "The peer did not receive the complete, expected request.");
+            var processed = peer.SchemaCatalogChanged;
+            await wire.WriteAsync(5, 0, 1, [.. new byte[8], .. I32(42)]);
+            await wire.WriteAsync(13, 0, 0, new byte[8]);
+            await processed.WaitAsync(ct);
+            if (expire) clock.Advance(limits.CallTimeout);
+            else await caller.CancelAsync();
+            Check(await pending.WaitAsync(ct) == 42, "Cancellation replaced an earlier response.");
+
+            // Logical completion cannot return the pending physical slot.
+            await ExpectAsync<SharpLinkException>(() => proxy.Service.Add(0, ct).AsTask(),
+                error => error.Code == SharpLinkErrorCode.ResourceExhausted);
+        }
+        finally { outgoing.Reader.AdvanceTo(read.Buffer.End); }
+
+        // A physical completion must return the slot, without a spurious Cancel.
+        await wire.WriteAsync(14, 1, 2, [7]);
+        (await wire.ReadAsync(15, 1, 2)).End([7]);
+        Task<int> accepted;
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            accepted = proxy.Service.Add(40, ct).AsTask();
+            if (!accepted.IsFaulted || accepted.Exception?.InnerException is not SharpLinkException
+                { Code: SharpLinkErrorCode.ResourceExhausted }) break;
+            await Task.Yield();
+        }
+        var next = await wire.ReadAsync(4, 0, 2);
+        var route = 0x1000001 + contract.Methods.TakeWhile(m => m.Name != "Add").Count();
+        next.Request(route);
+        next.End(I32(40));
+        await wire.WriteAsync(5, 0, 2, [.. new byte[8], .. I32(41)]);
+        Check(await accepted.WaitAsync(ct) == 41 && peer.IsActive, "The pending request slot leaked.");
+    }
+}

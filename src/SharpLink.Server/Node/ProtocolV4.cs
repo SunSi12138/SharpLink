@@ -443,9 +443,10 @@ public sealed partial class PeerSession
             CheckRejection(reply);
             if (reply.Kind != PeerOp.BindAck || reply.Id != request.Id || reply.Origin != _origin)
                 throw PeerFrame.Protocol();
-            var routes = ReadBinding(view, PeerFrame.ReadResult(reply.Body, out _).ToArray());
+            var routes = new BoundRoutes(this, []);
+            ReadBinding(view, PeerFrame.ReadResult(reply.Body, out _).ToArray(), routes);
             routes.RequireAll(view);
-            _prepared.Add((view.Id, Convert.ToBase64String(request.Body)), Task.FromResult(routes));
+            _prepared.Add((view.Id, Convert.ToBase64String(request.Body)), (routes, Task.FromResult(routes)));
         }
         var ready = new PeerFrame(PeerOp.Control, _origin, 0, Envelope(3, []));
         await ready.FlushAsync(_transport.Output, token).ConfigureAwait(false);

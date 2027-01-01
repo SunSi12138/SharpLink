@@ -75,7 +75,16 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
             }
             if (_state is NodeState.Stopped or NodeState.Draining)
                 throw new InvalidOperationException("A stopped node cannot be restarted.");
-            return _start!.WaitAsync(cancellationToken);
+            return _state == NodeState.Faulted ? AfterFailureAsync(_start!, Fault!, cancellationToken)
+                : _start!.WaitAsync(cancellationToken);
+        }
+
+        static async Task AfterFailureAsync(Task startup, Exception failure, CancellationToken token)
+        {
+            // Startup itself may have failed with more details from rollback.
+            // A later accept failure must not replay the earlier successful start.
+            await startup.WaitAsync(token).ConfigureAwait(false);
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
         }
     }
 

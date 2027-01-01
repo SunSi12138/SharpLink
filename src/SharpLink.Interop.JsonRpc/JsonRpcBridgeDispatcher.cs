@@ -51,8 +51,14 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
         else
             policy.Global.UseConcurrency(256);
         _admission = SharpLinkAdmissionController.Create(policy, SharpLinkGeneratedAssemblyCatalog.CreateSnapshot());
-        _local = new Session(this, "local", null, trusted: true);
+        _local = new Session(this, LocalSessionId, null, trusted: true);
     }
+
+    /// <summary>
+    /// Gets this dispatcher's stable session ID for in-process messages.
+    /// Services and rollout health use this ID until the dispatcher is disposed.
+    /// </summary>
+    public string LocalSessionId { get; } = $"jsonrpc:local:{Guid.NewGuid():N}";
 
     private string AllocateServerCallbackId() => $"s:{Interlocked.Increment(ref _reverseRequestSequence)}";
 
@@ -488,7 +494,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
             finally
             {
                 await StopPeersAsync().ConfigureAwait(false);
-                await CloseSessionAsync("local").ConfigureAwait(false);
+                await CloseSessionAsync(LocalSessionId).ConfigureAwait(false);
             }
         }
         finally

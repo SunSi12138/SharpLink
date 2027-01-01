@@ -3,6 +3,7 @@ namespace SharpLink.Interop.JsonRpc
     public sealed class JsonRpcBridgeDispatcher : System.IAsyncDisposable
     {
         public JsonRpcBridgeDispatcher(SharpLink.Interop.JsonRpc.JsonRpcBridgeOptions? options = null) { }
+        public string LocalSessionId { get; }
         public SharpLink.Abstractions.ISharpLinkPeerRegistry Peers { get; }
         public System.Threading.Tasks.ValueTask DisposeAsync() { }
         public System.Threading.Tasks.Task HandleHttpAsync(Microsoft.AspNetCore.Http.HttpContext context) { }

@@ -103,11 +103,11 @@ public sealed partial class JsonRpcGatewayTests
         gateway.RegisterService(service, "json");
         var notification = Add.Replace("\"id\":1,", "", StringComparison.Ordinal);
         Check(await gateway.HandleMessageAsync(Encoding.UTF8.GetBytes(notification), ct) == null);
-        Check(candidate.AddCalls == 1 && rollout.GetHealth("local", contract).Completed == 0);
+        Check(candidate.AddCalls == 1 && rollout.GetHealth(gateway.LocalSessionId, contract).Completed == 0);
         Check((await CallAsync(gateway, Add)).GetProperty("result").GetInt32() == 42);
-        Check(rollout.GetHealth("local", contract) == new RpcRolloutHealth(1, 0, false));
+        Check(rollout.GetHealth(gateway.LocalSessionId, contract) == new RpcRolloutHealth(1, 0, false));
         Check(Error(await CallAsync(gateway, Label)) == -32004);
-        Check(candidate.LabelCalls == 1 && rollout.GetHealth("local", contract) == new RpcRolloutHealth(2, 1, true));
+        Check(candidate.LabelCalls == 1 && rollout.GetHealth(gateway.LocalSessionId, contract) == new RpcRolloutHealth(2, 1, true));
         Check((await CallAsync(gateway, Add)).GetProperty("result").GetInt32() == 42 && primary.AddCalls == 1);
     }
 
@@ -138,10 +138,10 @@ public sealed partial class JsonRpcGatewayTests
             if (!deadline)
                 await gateway.HandleMessageAsync("""{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":2}}"""u8.ToArray(), ct);
             Check(Error(Parse((await active.WaitAsync(ct))!)) == (deadline ? -32002 : -32001));
-            Check(rollout.GetHealth("local", contract) == expected && node.AdmissionSnapshot.Active == 1);
+            Check(rollout.GetHealth(gateway.LocalSessionId, contract) == expected && node.AdmissionSnapshot.Active == 1);
         }
         finally { held.TrySetException(new InvalidOperationException("Late candidate failure.")); }
         while (node.AdmissionSnapshot.Active != 0) await Task.Delay(5, ct);
-        Check(rollout.GetHealth("local", contract) == expected);
+        Check(rollout.GetHealth(gateway.LocalSessionId, contract) == expected);
     }
 }

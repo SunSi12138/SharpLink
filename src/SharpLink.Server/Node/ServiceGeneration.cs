@@ -124,7 +124,7 @@ internal sealed class ServiceGeneration
     // A user factory may return an object it obtained directly from DI. A second
     // lookup could instantiate a different transient. Observe this invocation only,
     // including keyed services, and forget all resolutions even if the factory throws.
-    private class FactoryProvider(IServiceProvider provider) : IServiceProvider, ISupportRequiredService
+    private class FactoryProvider(IServiceProvider provider, FactoryProvider? owner = null) : IServiceProvider, ISupportRequiredService
     {
         private readonly Lock _gate = new();
         private HashSet<object>? _resolved;
@@ -132,6 +132,16 @@ internal sealed class ServiceGeneration
 
         protected object? Record(Type serviceType, object? value)
         {
+            // Resolving IServiceProvider from a scope returns the scope
+            // itself. At the root it may return a different provider object.
+            // Keep either path inside this one factory's ownership tracking.
+            if ((serviceType == typeof(IServiceProvider) || serviceType == typeof(IKeyedServiceProvider))
+                && value is IServiceProvider nested)
+            {
+                if (ReferenceEquals(provider, nested)) return this;
+                return nested is IKeyedServiceProvider keyed
+                    ? new KeyedFactoryProvider(keyed, owner ?? this) : new FactoryProvider(nested, owner ?? this);
+            }
             Remember(value);
             // Microsoft DI materializes GetServices and GetKeyedServices as
             // arrays. Remember the actual elements without another resolution,
@@ -148,8 +158,9 @@ internal sealed class ServiceGeneration
         {
             if (value is IService and (IDisposable or IAsyncDisposable))
             {
-                lock (_gate)
-                    if (!_finished) (_resolved ??= new(ReferenceEqualityComparer.Instance)).Add(value);
+                var tracker = owner ?? this;
+                lock (tracker._gate)
+                    if (!tracker._finished) (tracker._resolved ??= new(ReferenceEqualityComparer.Instance)).Add(value);
             }
         }
 
@@ -168,7 +179,8 @@ internal sealed class ServiceGeneration
         public object GetRequiredService(Type serviceType) => Record(serviceType, provider.GetRequiredService(serviceType))!;
     }
 
-    private sealed class KeyedFactoryProvider(IKeyedServiceProvider keyed) : FactoryProvider(keyed), IKeyedServiceProvider
+    private sealed class KeyedFactoryProvider(IKeyedServiceProvider keyed, FactoryProvider? owner = null)
+        : FactoryProvider(keyed, owner), IKeyedServiceProvider
     {
         public object? GetKeyedService(Type serviceType, object? serviceKey)
             => Record(serviceType, keyed.GetKeyedService(serviceType, serviceKey));

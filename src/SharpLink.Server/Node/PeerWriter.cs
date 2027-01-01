@@ -327,24 +327,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
     private bool Prepare(Work work)
     {
         NodeTelemetry.FinishQueue(work.Started, "send");
-        if (work.Withdraw.IsCancellationRequested)
-        {
-            // Withdrawal consumed no transport turn. Preserve the
-            // lane's opportunity before the next control burst.
-            if (work.Frame.Lane != 0)
-            {
-                _next = work.Frame.Lane - 1;
-                _burst = 16;
-            }
-            work.Frame.Tail?.Dispose();
-            work.Completion.TrySetCanceled(work.Withdraw);
-            return false;
-        }
-        if (work.Selection is { CanSubmit: false })
-        {
-            work.Fail(new RpcDeliveryException(false));
-            return false;
-        }
+        if (work.Withdraw.IsCancellationRequested) return Withdraw(work);
         if (work.Deadline is { } deadline)
         {
             var remaining = deadline.GetRemaining(clock ?? TimeProvider.System);
@@ -355,12 +338,29 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
             }
             BinaryPrimitives.WriteInt64LittleEndian(work.Frame.Body.AsSpan(8), remaining.Ticks);
         }
-        if (work.Submission?.TrySubmit() == false)
+        // Refresh the deadline before the final selection. A clock callback
+        // can be arbitrarily late relative to target retirement or withdrawal.
+        bool accepted = work.Selection is { } selection
+            ? selection.Session.TrySubmit(selection, work.Submission, ref work.Frame)
+            : work.Submission?.TrySubmit() != false;
+        if (accepted) return true;
+        if (work.Withdraw.IsCancellationRequested) return Withdraw(work);
+        work.Fail(new RpcDeliveryException(false));
+        return false;
+    }
+
+    private bool Withdraw(Work work)
+    {
+        // Withdrawal consumed no transport turn. Preserve the lane's
+        // opportunity before the next control burst.
+        if (work.Frame.Lane != 0)
         {
-            work.Fail(new RpcDeliveryException(false));
-            return false;
+            _next = work.Frame.Lane - 1;
+            _burst = 16;
         }
-        return true;
+        work.Frame.Tail?.Dispose();
+        work.Completion.TrySetCanceled(work.Withdraw);
+        return false;
     }
 
     private bool Release(int count, int bytes, bool failed = false)
