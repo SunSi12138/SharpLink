@@ -60,7 +60,8 @@ public sealed partial class JsonRpcGatewayTests
         using var reader = new StreamReader(output.Reader.AsStream());
         var server = gateway.RunStdioAsync(input.Reader.AsStream(), output.Writer.AsStream(), cancellationToken: ct);
         async Task SendAsync(string json) => await input.Writer.WriteAsync(Encoding.UTF8.GetBytes(json + "\n"), ct);
-        async Task<JsonElement> ReadAsync() => Parse(Encoding.UTF8.GetBytes((await reader.ReadLineAsync(ct))!));
+        async Task<JsonElement> ReadAsync(CancellationToken token)
+            => Parse(Encoding.UTF8.GetBytes((await reader.ReadLineAsync(token))!));
         try
         {
             var budget = deadline ? 750 : 10000;
@@ -70,7 +71,10 @@ public sealed partial class JsonRpcGatewayTests
             await service.Entered.Task.WaitAsync(ct);
             var retired = await registration.RemoveServiceAsync(cancellationToken: ct);
             if (!deadline) await SendAsync(Cancel);
-            var terminal = await ReadAsync().WaitAsync(TimeSpan.FromSeconds(4), ct);
+            // Cancel the physical read on failure before disposing its pipe.
+            using var response = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            response.CancelAfter(TimeSpan.FromSeconds(4));
+            var terminal = await ReadAsync(response.Token);
             Check(terminal.GetProperty("id").GetInt32() == 8 && Error(terminal) == (deadline ? -32002 : -32001));
             Check(factory || service.Seen.IsCancellationRequested);
             Check(node.AdmissionSnapshot.Active == 1 && !retired.Retirement.WhenReleased.IsCompleted);
@@ -80,7 +84,7 @@ public sealed partial class JsonRpcGatewayTests
             await CheckAdmissionReleasedAsync(gateway, ct);
             Check(node.AdmissionSnapshot.Active == 0 && service.Disposals == 1 && service.Calls == (factory ? 0 : 1));
             await SendAsync(Add);
-            CheckEnvelope(await ReadAsync(), """{"jsonrpc":"2.0","id":1,"result":42}""");
+            CheckEnvelope(await ReadAsync(ct), """{"jsonrpc":"2.0","id":1,"result":42}""");
         }
         finally
         {
