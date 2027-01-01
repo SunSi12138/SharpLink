@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.IO.Pipelines;
 using System.Threading.Channels;
+using SharpLink.UnitTests.Runtime;
 
 namespace SharpLink.IntegrationTests;
 
@@ -15,6 +16,7 @@ public sealed partial class NodeV5Tests
         internal int DropOperation, Checks, Dropped;
         internal byte Initiator;
         internal byte[]? Challenge;
+        internal TaskCompletionSource? CommitInTransit;
         public EndPoint? LocalEndPoint => null;
 
         public ValueTask<ITransportConnection> AcceptAsync(CancellationToken cancellationToken = default)
@@ -78,6 +80,15 @@ public sealed partial class NodeV5Tests
                         if (op is 10 or 11 or 12 && Interlocked.CompareExchange(ref wire.DropOperation, 0, op) == op)
                         {
                             Interlocked.Increment(ref wire.Dropped);
+                            if (op == 11 && wire.CommitInTransit is { } inTransit)
+                            {
+                                // Accept the batch locally but leave its commit in transit.
+                                // The peer sees the preceding frames and an open connection.
+                                var prefix = sent.WrittenCount - bytes.Length;
+                                inTransit.SetResult();
+                                return prefix == 0 ? new(new FlushResult(false, false)) :
+                                    output.WriteAsync(sent.WrittenMemory[..prefix], cancellationToken);
+                            }
                             return ValueTask.FromException<FlushResult>(new IOException("Lost the control before delivery."));
                         }
                     }
@@ -97,7 +108,16 @@ public sealed partial class NodeV5Tests
     [Arguments(true, 12, true)]
     [Arguments(false, 11, false)]
     [Arguments(true, 11, false)]
-    public async Task ReconnectChecksBothPublicationInventoriesAfterInterruptedPromotion(bool reverse, int drop, bool required)
+    public Task ReconnectChecksBothPublicationInventoriesAfterInterruptedPromotion(bool reverse, int drop, bool required)
+        => CheckInterruptedPromotionAsync(reverse, drop, required, null);
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public Task CoordinatedTimeoutAfterLocalPublicationKeepsTheReceiptAndOldStream(bool reverse)
+        => CheckInterruptedPromotionAsync(reverse, 11, true, new ManualTimeProvider());
+
+    private static async Task CheckInterruptedPromotionAsync(bool reverse, int drop, bool required, ManualTimeProvider? clock)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var ct = guard.Token;
@@ -112,6 +132,10 @@ public sealed partial class NodeV5Tests
             .OnPeerConnected(peer => { wire.Accepted.Writer.TryWrite(peer); return default; });
         var clientBuilder = SharpLinkNode.CreateBuilder().Dial("hub", () => wire)
             .Authenticate("hub", verifier);
+        var timeout = TimeSpan.FromSeconds(2);
+        if (clock != null)
+            (reverse ? serverBuilder : clientBuilder).ConfigureRuntime(b => b.UseTimeProvider(clock))
+                .UseLimits(new NodeLimits { HandshakeTimeout = timeout });
         if (required)
         {
             serverBuilder.RequireContract<INodeV5Counter>("api");
@@ -141,6 +165,22 @@ public sealed partial class NodeV5Tests
         await using var outgoing = await client.OpenSessionAsync("hub", ct);
         await using var incoming = await wire.Accepted.Reader.ReadAsync(ct);
         var session = reverse ? incoming : outgoing;
+        await using var sibling = clock == null ? null : await client.OpenSessionAsync("hub", ct);
+        await using var acceptedSibling = sibling == null ? null : await wire.Accepted.Reader.ReadAsync(ct);
+        var source = reverse ? sibling : acceptedSibling;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async IAsyncEnumerable<int> Inputs([EnumeratorCancellation] CancellationToken token = default)
+        {
+            yield return 10;
+            await release.Task.WaitAsync(token);
+            yield return 20;
+        }
+        await using var stream = source?.GetProxy<INodeV5Counter>().Map(Inputs(ct), ct).GetAsyncEnumerator(ct);
+        if (stream != null)
+        {
+            Check(await stream.MoveNextAsync() && stream.Current == (reverse ? 11 : 12), "Wrong pre-commit generation.");
+            wire.CommitInTransit = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
         wire.DropOperation = drop;
         byte[]? expectedChallenge = null;
         if (drop == 10)
@@ -152,11 +192,31 @@ public sealed partial class NodeV5Tests
         }
         else
         {
-            var result = await session.PromoteTogetherAsync(local, ct);
+            var promotion = session.PromoteTogetherAsync(local, ct).AsTask();
+            if (clock != null)
+            {
+                await wire.CommitInTransit!.Task.WaitAsync(ct);
+                clock.Advance(timeout - TimeSpan.FromTicks(1));
+                Check(!promotion.IsCompleted && incoming.IsActive && outgoing.IsActive,
+                    "The session closed before its deadline.");
+                clock.Advance(TimeSpan.FromTicks(1));
+            }
+            var result = await promotion.WaitAsync(ct);
             Check(!result.PeerReady && result.RecoveryError != null && result.OperationId == result.Remote.OperationId &&
                 result.Local.RegistrationId == (reverse ? service : callback).RegistrationId &&
                 result.Remote.RegistrationId == (reverse ? callback : service).RegistrationId,
                 "The receipt lost the distinction between local commit and peer readiness.");
+            if (stream != null)
+            {
+                var owner = reverse ? server : client;
+                Check(result.RecoveryError == SharpLinkErrorCode.DeadlineExceeded &&
+                    ReferenceEquals(owner.GetChange(result.Local.OperationId), result.Local) &&
+                    !result.Local.Retirement.ReferencesReleased && source!.IsActive,
+                    "A timed-out control lost the commit or retired a sibling stream.");
+                release.SetResult();
+                Check(await stream.MoveNextAsync() && stream.Current == (reverse ? 21 : 22) && !await stream.MoveNextAsync(),
+                    "The old stream changed generations after the coordinator timed out.");
+            }
             await result.Local.Retirement.WaitAsync(ct);
             var expectedRemote = reverse ? returnTarget : target;
             expectedChallenge =
@@ -170,6 +230,11 @@ public sealed partial class NodeV5Tests
                 "A disconnect replayed or rolled back a committed promotion.");
         }
         await Task.WhenAll(outgoing.Completion, incoming.Completion).WaitAsync(ct);
+        if (sibling != null)
+        {
+            await sibling.DisposeAsync();
+            await acceptedSibling!.Completion.WaitAsync(ct);
+        }
         Check(wire.Dropped == 1, "The selected break point was not reached.");
         if (drop == 11)
         {
