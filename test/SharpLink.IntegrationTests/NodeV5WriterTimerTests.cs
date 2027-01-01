@@ -12,7 +12,8 @@ public sealed partial class NodeV5Tests
         public bool Change(TimeSpan dueTime, TimeSpan period)
             => dueTime == Timeout.InfiniteTimeSpan ? true : throw Failure;
 
-        public void Dispose() { }
+        internal Action? Disposing { get; set; }
+        public void Dispose() => Disposing?.Invoke();
         public ValueTask DisposeAsync() => default;
     }
 
@@ -64,6 +65,27 @@ public sealed partial class NodeV5Tests
             e => e.Code == SharpLinkErrorCode.Unavailable);
         Check(pool.Returns == 1 && writer.ResidentBytes == 0 && stream.Length == 0,
             "Pump startup failure leaked a lease, retained bytes or wrote a frame.");
+    }
+
+    [Test]
+    public async Task WriterSettlesReceiptsBeforeDisposingTheProgressTimer()
+    {
+        var clock = new FailingSendClock();
+        await using var transport = new StreamTransportConnection(new MemoryStream());
+        var writer = new PeerWriter(transport.Output, new(), PeerPayload.Threshold, clock);
+        var receipt = writer.Send(new(PeerOp.Pong, 0, 1, []));
+        var disposed = 0;
+        var settled = false;
+        clock.Disposing = () =>
+        {
+            ++disposed;
+            settled = receipt.IsCompleted && writer.ResidentBytes == 0;
+        };
+
+        var cancelled = new CancellationToken(true);
+        await ExpectAsync<OperationCanceledException>(() => writer.RunAsync(cancelled), e => e.CancellationToken == cancelled);
+        await ExpectAsync<RpcDeliveryException>(() => receipt, e => !e.OutcomeUnknown);
+        Check(disposed == 1 && settled, "Timer disposal could block waiting for its own writer's outstanding receipt.");
     }
 
     [Test]
