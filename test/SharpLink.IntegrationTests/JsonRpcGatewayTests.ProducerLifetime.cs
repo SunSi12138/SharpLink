@@ -1,4 +1,6 @@
 using System.Net.WebSockets;
+using System.Text;
+using System.Text.Json;
 using SharpLink.Interop.JsonRpc;
 
 namespace SharpLink.IntegrationTests;
@@ -85,6 +87,76 @@ public sealed partial class JsonRpcGatewayTests
             var completion = end.GetProperty("params");
             Check(completion.GetProperty("call").ValueEquals("l:1") && completion.GetProperty("slot").ValueEquals(slot));
             Check(completion.GetProperty("count").GetInt32() == 1);
+        }
+    }
+
+    [Test]
+    public async Task ReverseUploadStopsAtTheCommittedItemWhenCreditAndStopArriveDuringFlush()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using var gateway = PeerGateway();
+        gateway.RegisterPeerContract<IJsonFlow>(static _ => true);
+        var identity = new SharpLinkAuthenticationContext("device", "fleet", ["read"]);
+        var flushing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var frames = new List<JsonElement>();
+        var moves = 0;
+        var session = new JsonRpcBridgeDispatcher.Session(gateway, "stop-during-flush", identity, send: (message, token) =>
+        {
+            frames.Add(Parse(message));
+            if (frames.Count != 2) return ValueTask.CompletedTask;
+            flushing.SetResult();
+            return new ValueTask(resume.Task.WaitAsync(token));
+        });
+        await session.RunAsync(DriveAsync, guard.Token);
+        Check(frames.Count == 2 && moves == 1 && session.BufferedStreamBytes == 0);
+
+        async IAsyncEnumerable<int> Input()
+        {
+            await Task.Yield();
+            try
+            {
+                moves++;
+                yield return 42;
+                // Deliberately ignore the token so an extra pull is observable.
+                moves++;
+                yield return 43;
+            }
+            finally { disposed.SetResult(); }
+        }
+
+        async ValueTask<byte[]?> DriveAsync(CancellationToken token)
+        {
+            await NegotiateOutputAsync(session, token);
+            var peer = await ConnectedAsync(gateway, token);
+            var first = peer.GetProxy<IJsonFlow>().First(Input(), token).AsTask();
+            var id = CallbackId(frames.Single());
+            try
+            {
+                await ControlAsync("""
+                    {"jsonrpc":"2.0","method":"$/stream/accepted","params":{"call":"l:1","inputCredit":{"x":1}}}
+                    """);
+                await flushing.Task.WaitAsync(token);
+                Check(frames[1].GetProperty("method").ValueEquals("$/stream/item"));
+                var item = frames[1].GetProperty("params");
+                Check(item.GetProperty("seq").GetInt32() == 0 && item.GetProperty("data").GetInt32() == 42);
+                await ControlAsync("""
+                    {"jsonrpc":"2.0","method":"$/stream/credit","params":{"call":"l:1","slot":"x","credit":1}}
+                    """);
+                await ControlAsync("""
+                    {"jsonrpc":"2.0","method":"$/stream/stop","params":{"call":"l:1","slot":"x"}}
+                    """);
+                Check(!disposed.Task.IsCompleted);
+            }
+            finally { resume.TrySetResult(); }
+            await disposed.Task.WaitAsync(token);
+            await ControlAsync($$$"""{"jsonrpc":"2.0","id":"{{{id}}}","result":42}""");
+            Check(await first.WaitAsync(token) == 42);
+            return null;
+
+            async Task ControlAsync(string json)
+                => Check(await session.DispatchAsync(Encoding.UTF8.GetBytes(json), token) is null);
         }
     }
 

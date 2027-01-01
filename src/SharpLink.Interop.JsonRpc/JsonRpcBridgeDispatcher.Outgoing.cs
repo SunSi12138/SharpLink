@@ -98,17 +98,24 @@ public sealed partial class JsonRpcBridgeDispatcher
                 if (Interlocked.Exchange(ref producer.Claimed, 1) != 0) throw Invalid();
                 using var linked = new DeadlineCancellation(Timeout.InfiniteTimeSpan, TimeProvider.System, cancellationToken, producer.Stop.Token);
                 var token = linked.Token;
+                // Checked under _gate. Slot stops and call terminals are visible
+                // before cancellation callbacks reach the user enumerator.
+                bool CanProduce() => !_terminal && !producer.Closed &&
+                    _pending is { CanReceive: true } pending && !pending.Reply.Task.IsCompleted;
+
                 try
                 {
                     // The generated writer starts inputs in order. A synchronous MoveNext
                     // can depend on a sibling, so let the writer start all of them.
                     if (_slots.Count > 1) await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
                     token.ThrowIfCancellationRequested();
+                    lock (_gate) if (!CanProduce()) return;
                     long sequence = 0;
                     using var binary = new BoundedWriter(_limits.ItemBytes);
                     await foreach (var item in stream.WithCancellation(token).ConfigureAwait(false))
                     {
                         await producer.Credit.WaitAsync(token).ConfigureAwait(false);
+                        lock (_gate) if (!CanProduce()) return;
                         if (item is null && !field.IsNullable) throw Invalid();
                         binary.Clear();
                         codec.Serialize(item, binary);
@@ -122,24 +129,20 @@ public sealed partial class JsonRpcBridgeDispatcher
                             if (w.BytesCommitted + w.BytesPending - start > _limits.ItemBytes) throw Limit();
                         });
                         // Stop and protocol faults can arrive while this item waits for the writer.
-                        var published = false;
                         await _session.SendAsync(default, token, () =>
                         {
-                            lock (_gate)
-                            {
-                                if (_terminal || producer.Closed) return default;
-                                published = true;
-                                return frame;
-                            }
+                            lock (_gate) return CanProduce() ? frame : default;
                         }).ConfigureAwait(false);
-                        if (!published) return;
+                        // A frame already being flushed cannot be interrupted.
+                        // Recheck before pulling even one more item to detect End.
+                        lock (_gate) if (!CanProduce()) return;
                         sequence++;
                     }
                     await _session.SendAsync(default, token, () =>
                     {
                         lock (_gate)
                         {
-                            if (_terminal || producer.Closed) return default;
+                            if (!CanProduce()) return default;
                             producer.Closed = true;
                             return _session.StreamFrame("complete", _name, field.Name, w => w.WriteNumber("count", sequence));
                         }
