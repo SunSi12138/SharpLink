@@ -40,14 +40,16 @@ def decode(raw):
     return json.loads(raw, object_pairs_hook=unique)
 
 
-def check_graph(graph, version):
+def check_graph(graph, version, framework, mode):
     require(type(graph) is dict, "dependency graph")
     is_product = INVENTORY["is_product"]
-    actual = set()
+    actual, resolved_versions = set(), {}
     for identity, deps in graph.items():
         name, _, resolved = identity.partition("/")
         require(name and resolved and "/" not in resolved and type(deps) is dict
                 and all(k and type(v) is str and v for k, v in deps.items()), "dependency identity")
+        require(name.casefold() not in resolved_versions, "duplicate dependency")
+        resolved_versions[name.casefold()] = resolved
         require(not name.lower().startswith(("microsoft.aspnetcore.", "microsoft.codeanalysis.", "sharppack.", "zstdsharp."))
                 and name.lower() not in ("sharppack", "microsoft.extensions.dependencyinjection"), "optional dependency")
         if is_product(name):
@@ -57,6 +59,24 @@ def check_graph(graph, version):
                     and all(v in (version, f"[{version}]", f"[{version}, {version}]", f"[{version}, )")
                             for v in product.values()), "product dependency edges")
     require(actual == {f"{name}/{version}" for name in CORE}, "Core package closure")
+    require(all(key.casefold() in resolved_versions for deps in graph.values() for key in deps), "dangling dependency")
+    # SDK 11 can publish either TFM. The compiler package follows the target runtime.
+    compiler = resolved_versions.get("microsoft.dotnet.ilcompiler")
+    require((compiler is not None and compiler.startswith(framework[3:] + ".")) if mode == "aot"
+            else compiler is None, "NativeAOT compiler target")
+
+
+def packaged_dlls(feed, version, framework):
+    result = {}
+    for name in CORE:
+        with ZipFile(feed / f"{name}.{version}.nupkg") as package:
+            for assembly in INVENTORY["assemblies"](name):
+                dll = f"{assembly}.dll"
+                asset = f"lib/{framework}/{dll}"
+                require(package.namelist().count(asset) == 1, f"missing or duplicate {asset}")
+                binary = package.read(asset)
+                result[dll] = len(binary), hashlib.sha256(binary).hexdigest()
+    return result
 
 
 def footprint(raw, feed, packages, framework, version, commit):
@@ -72,16 +92,17 @@ def footprint(raw, feed, packages, framework, version, commit):
         record = data["packages"][name]
         require(record == dict(bytes=(feed / name).stat().st_size, sha256=packages[name])
                 and integer(record["bytes"], 1), f"package size or digest {name}")
+    packaged = packaged_dlls(feed, version, framework)
     result = dict(rawSha256=hashlib.sha256(raw).hexdigest())
     for mode in MODES:
         row = data[mode]
         require(type(row) is dict and set(row) == {"applications", *CALLS}
                 and type(row["applications"]) is dict and set(row["applications"]) == set(ROLES), f"{mode} roles")
-        sizes = {}
+        sizes, programs = {}, set()
         for role, app in row["applications"].items():
             require(type(app) is dict and set(app) == {"files", "deployedBytesExcludingSymbols", "dependencies",
-                                                       "executableSha256"}, f"{mode}/{role} fields")
-            check_graph(app["dependencies"], version)
+                                                       "managedSha256", "executableSha256"}, f"{mode}/{role} fields")
+            check_graph(app["dependencies"], version, framework, mode)
             files = app["files"]
             require(type(files) is dict and integer(files.get("Consumer"), 1)
                     and (integer(files.get("Consumer.dll"), 1) if mode == "untrimmed" else "Consumer.dll" not in files)
@@ -89,11 +110,28 @@ def footprint(raw, feed, packages, framework, version, commit):
                             and ".." not in Path(path).parts and not path.endswith((".pdb", ".dbg"))
                             and not any(p.endswith(".dSYM") for p in Path(path).parts)
                             and integer(size) for path, size in files.items()), f"{mode}/{role} layout")
+            managed = app["managedSha256"]
+            require(type(managed) is dict, "managed assembly digests")
+            if mode == "untrimmed":
+                # All three apphosts can be byte-identical. Their programs are in Consumer.dll.
+                product = {path for path in files if path.lower().endswith(".dll")
+                           and INVENTORY["is_product"](Path(path).stem)}
+                require(product == packaged.keys() and set(managed) == product | {"Consumer.dll"}
+                        and all((files[dll], managed[dll]) == expected for dll, expected in packaged.items()),
+                        f"{role} packaged assemblies")
+                require(type(managed["Consumer.dll"]) is str and re.fullmatch("[0-9a-f]{64}", managed["Consumer.dll"]),
+                        f"{role} managed program")
+                programs.add(managed["Consumer.dll"])
+            else:
+                require(not managed and not any(path.lower().endswith(".dll") for path in files), f"{role} native layout")
             sizes[role] = sum(files.values())
             require(integer(app["deployedBytesExcludingSymbols"], 1)
                     and app["deployedBytesExcludingSymbols"] == sizes[role]
                     and type(app["executableSha256"]) is str and re.fullmatch("[0-9a-f]{64}", app["executableSha256"]),
                     f"{mode}/{role} deployment")
+            if mode == "aot":
+                programs.add(app["executableSha256"])
+        require(len(programs) == len(ROLES), f"{mode} duplicate role program")
         for key in CALLS:
             call = row[key]
             require(type(call) is dict and set(call) == {"firstRoundTripUs", "dialerWorkingSetBytes", "listenerWorkingSetBytes"}

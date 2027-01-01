@@ -3,7 +3,6 @@
 
 import argparse
 import asyncio
-import hashlib
 import json
 import math
 import os
@@ -14,7 +13,7 @@ import subprocess
 import tempfile
 import time
 
-from package_inventory import TARGETS, consumer_config
+from package_inventory import TARGETS, consumer_config, is_product
 
 ENG = Path(__file__).resolve().parent
 CONSUMER = runpy.run_path(str(ENG / "verify-v5-consumers.py"))
@@ -73,9 +72,11 @@ def publish(root, role, framework, aot, rid, feed, version, env):
     files = {path.relative_to(output).as_posix(): path.stat().st_size for path in output.rglob("*")
              if path.is_file() and path.suffix not in (".dbg", ".pdb")
              and not any(p.endswith(".dSYM") for p in path.parts)}
+    managed = {path: TRIM["digest"](output / path).hex() for path in files
+               if path == "Consumer.dll" or (path.lower().endswith(".dll") and is_product(Path(path).stem))}
     graph = {name: spec.get("dependencies", {}) for name, spec in assets["targets"][f"{framework}/{rid}"].items()}
     return binary, {"deployedBytesExcludingSymbols": sum(files.values()), "files": files, "dependencies": graph,
-                    "executableSha256": hashlib.sha256(binary.read_bytes()).hexdigest()}
+                    "managedSha256": managed, "executableSha256": TRIM["digest"](binary).hex()}
 
 
 def measure(feed, version, framework, output):

@@ -18,6 +18,7 @@ FRAMEWORKS = ("net10.0", "net11.0")
 GRAPH = {"SharpLink.Core": ("SharpLink.Abstractions", "SharpLink.Runtime", "SharpLink.Sdk"),
          "SharpLink.Runtime": ("SharpLink.Abstractions",), "SharpLink.Sdk": ("SharpLink.Abstractions",),
          "SharpLink.Abstractions": ()}
+DLLS = ("SharpLink.Server", "SharpLink.Client", "SharpLink.Abstractions", "SharpLink.Runtime", "SharpLink.Sdk")
 
 
 def digest(value):
@@ -30,12 +31,19 @@ def footprint(packages, framework):
                   run="75", attempt="2", startedMs=3000, completedMs=41000, packages=packages)
     for mode in ("aot", "untrimmed"):
         roles = {}
+        deps = graph if mode == "untrimmed" else graph | {f"Microsoft.DotNet.ILCompiler/{framework[3:]}.1": {}}
         for index, role in enumerate(("outbound", "inbound", "bidirectional")):
             files = {"Consumer": 100 + index}
+            managed = {}
             if mode == "untrimmed":
                 files["Consumer.dll"] = 25
-            roles[role] = dict(files=files, deployedBytesExcludingSymbols=sum(files.values()), dependencies=graph,
-                               executableSha256=digest(role.encode()))
+                managed["Consumer.dll"] = digest(role.encode())
+                for name in DLLS:
+                    binary = (framework + name).encode()
+                    files[name + ".dll"] = len(binary)
+                    managed[name + ".dll"] = digest(binary)
+            roles[role] = dict(files=files, deployedBytesExcludingSymbols=sum(files.values()), dependencies=deps,
+                               managedSha256=managed, executableSha256=digest(role.encode() if mode == "aot" else b"host"))
         call = dict(firstRoundTripUs=42.5, dialerWorkingSetBytes=123, listenerWorkingSetBytes=456)
         record[mode] = dict(applications=roles, forwardUnary=call, withCallback=call)
     return record
@@ -57,6 +65,8 @@ class MeasurementTests(unittest.TestCase):
             with ZipFile(path, "w") as z:
                 for framework in FRAMEWORKS:
                     z.writestr(f"lib/{framework}/{assembly}.dll", (framework + assembly).encode())
+                    if package == "SharpLink.Core":
+                        z.writestr(f"lib/{framework}/SharpLink.Client.dll", (framework + "SharpLink.Client").encode())
             packages[path.name] = digest(path.read_bytes())
             self.batch["files"].append(dict(kind="library", file=path.name, sha256=packages[path.name]))
             if package in GRAPH:
@@ -94,8 +104,9 @@ class MeasurementTests(unittest.TestCase):
         self.verify()
         result = json.loads((self.folder / "replay.json").read_bytes())
         self.assertEqual(result["compression"]["validated"], 15360)
+        size = sum(len("net10.0" + name) for name in DLLS)
         self.assertEqual(result["footprint"]["untrimmed"]["deployedBytesExcludingSymbols"],
-                         dict(outbound=125, inbound=126, bidirectional=127))
+                         dict(outbound=size+125, inbound=size+126, bidirectional=size+127))
         self.reject("replay.json", lambda d: d["compression"]["medians"][2].update(p99Us=1), "archived replay")
         self.reject("replay.json", lambda d: d["footprint"]["aot"]["forwardUnary"].update(firstRoundTripUs=42),
                     "archived replay")
@@ -152,6 +163,29 @@ class MeasurementTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             self.verify()
 
+    def test_real_programs_and_target_assemblies_are_required(self):
+        def jit(d):
+            return d["untrimmed"]["applications"]["outbound"]
+
+        def native(d):
+            return d["aot"]["applications"]["outbound"]
+
+        for name in DLLS:
+            self.reject("footprint.json", lambda d: jit(d)["managedSha256"].update(
+                {name + ".dll": digest(("net11.0" + name).encode())}), "packaged assemblies")
+        self.reject("footprint.json", lambda d: jit(d)["files"].pop("SharpLink.Client.dll"), "packaged assemblies")
+        self.reject("footprint.json", lambda d: jit(d)["files"].update({"SharpLink.DynamicClient.Emit.dll": 1}),
+                    "packaged assemblies")
+        self.reject("footprint.json", lambda d: native(d)["files"].update({"SharpLink.Server.dll": 2}), "native layout")
+        self.reject("footprint.json", lambda d: jit(d)["managedSha256"].update({"Consumer.dll": digest(b"inbound")}),
+                    "duplicate role")
+        self.reject("footprint.json", lambda d: native(d).update(executableSha256=digest(b"inbound")), "duplicate role")
+        self.reject("footprint.json", lambda d: native(d)["dependencies"]["SharpLink.Core/5.0.0"].update(
+            {"ZstdSharp.Port": "1.0.0"}), "dangling")
+        self.reject("footprint.json", lambda d: native(d)["dependencies"].update(
+            {"Microsoft.DotNet.ILCompiler/11.0.1": native(d)["dependencies"].pop("Microsoft.DotNet.ILCompiler/10.0.1")}),
+                    "compiler target")
+
     def test_pr_rehearses_measurements_with_the_original_libraries_and_symbols(self):
         workflow = (ENG.parent / ".github/workflows/v5-packages.yml").read_text()
         producer = workflow.split("\n  packages:\n")[1].split("\n  packaged-quic-windows:")[0]
@@ -159,6 +193,8 @@ class MeasurementTests(unittest.TestCase):
                       "artifacts/nuget/*.nupkg", "artifacts/nuget/*.snupkg"):
             self.assertIn(field, producer)
         job = workflow.split("\n  packaged-node-footprint:\n")[1]
+        self.assertIn("NUGET_ID: ${{ needs.packages.outputs.nuget_id }}", job)
+        self.assertLess(job.index('[[ "$NUGET_ID" =~ ^[1-9][0-9]*$ ]]'), job.index("actions/download-artifact@"))
         for field in ("needs: packages", "artifact-ids: ${{ needs.packages.outputs.nuget_id }}",
                       "framework: [net10.0, net11.0]", "- name: " + measure["STEP"],
                       "eng/release_measurements.py artifacts/nuget", "path: artifacts/measurements/*.json"):

@@ -96,7 +96,7 @@ Release Gate 的 `v5-package-measurements` 在 Linux x64 分开运行 net10.0 �
 每个 `measurements-<TFM>-<运行编号>-<尝试次数>` 工件包含三份文件。
 
 - `compression.json` 保存上述 120 行原始样本。应用直接引用同批 `SharpLink.Core` 和 `SharpLink.Compression.Zstd`，另记录实际加载的 Server、Zstd 程序集的提交与 SHA-256。晋升时直接读取冻结包中对应 TFM 的 DLL 复核。单独查看压缩样本可用 `python3 -B eng/perf/v5/compression/replay.py compression.json --framework net11.0 --sha "$sha"`，.NET 10 使用 `--framework net10.0`。
-- `footprint.json` 保存只引用 `SharpLink.Core` 的纯出站、纯入站和双向消费者在未裁剪自包含及 NativeAOT 下的依赖图、可执行文件摘要和逐文件大小，排除调试符号。每种发布方式各启动一对出站与入站进程，再启动一对双向进程。记录建立会话后的首次 TCP 调用时间和两端工作集，后一组的首次调用包括一次回调。单次工作集读数不代表峰值。
+- `footprint.json` 保存只引用 `SharpLink.Core` 的纯出站、纯入站和双向消费者在未裁剪自包含及 NativeAOT 下的依赖图、可执行文件摘要和逐文件大小，排除调试符号。未裁剪应用还记录 `Consumer.dll` 和各个 SharpLink DLL 的 SHA-256，逐个核对相应 TFM 的库文件大小和摘要。三种角色可共享相同的未裁剪启动程序，回放按 `Consumer.dll` 或 NativeAOT 可执行文件的摘要区分角色。每种发布方式各启动一对出站与入站进程，再启动一对双向进程。记录建立会话后的首次 TCP 调用时间和两端工作集，后一组的首次调用包括一次回调。单次工作集读数不代表峰值。
 - `replay.json` 含两份原始文件的 SHA-256、压缩统计量、逐应用部署字节合计、首次调用与工作集读数，以及完整库包和符号包摘要。晋升按已核验的冻结清单复算，要求两个探针的运行编号、尝试次数和时间窗都匹配各自的成功步骤。文件清单可以复算体积，进程读数和现场断言只能核对原始记录，不能在晋升时重新运行消费者。
 
 离线负例使用合成样本，运行 `python3 -B -m unittest eng.tests.test_v5_compression eng.tests.test_release_measurements`。这些样本、旧版缺少来源字段的压缩记录和 PR 会话作业的工件都不能替代标签验证工件。这两项诊断不参与 v3.3.0 的跨版本对比。
