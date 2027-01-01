@@ -160,4 +160,127 @@ public sealed partial class NodeV5Tests
         }
         Check(created.All(c => c.Released == 1), "Disposing the host leaked or double-disposed a DI service.");
     }
+
+    [Test]
+    public async Task ConcurrentHostStartsPublishServicesOnceAndCancelOnlyTheJoiningWait()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var listener = new FailingAcceptLoop();
+        var services = new ServiceCollection();
+        services.AddSharpLinkNode("first", b => b.Gateway("api").AllowAnonymous("api"))
+            .AddSharpLinkService<INodeV5Counter, Counter>("first", Expose.On("api"))
+            .AddSharpLinkNode("second", b => b.Listen("api", async token =>
+            {
+                entered.SetResult();
+                await resume.Task.WaitAsync(token);
+                return listener;
+            }).AllowAnonymous("api"));
+        await using var provider = services.BuildServiceProvider();
+        var accessor = provider.GetRequiredService<ISharpLinkNodeAccessor>();
+        var hosted = (IHostedService)accessor;
+        var start = hosted.StartAsync(ct);
+        try
+        {
+            await entered.Task.WaitAsync(ct);
+            using var waiter = new CancellationTokenSource();
+            var joined = hosted.StartAsync(waiter.Token);
+            await waiter.CancelAsync();
+            await ExpectAsync<OperationCanceledException>(() => joined.WaitAsync(ct), e => e.CancellationToken == waiter.Token);
+            Check(!start.IsCompleted && accessor.TryGetNode("first", out _) && !accessor.TryGetNode("second", out _),
+                "Canceling a joining host start rolled back the active startup.");
+        }
+        finally { resume.TrySetResult(); }
+        await start.WaitAsync(ct);
+        await hosted.StartAsync(ct);
+        Check(accessor.TryGetNode("first", out _) && accessor.TryGetNode("second", out _), "Missing named node.");
+        await hosted.StopAsync(ct);
+        Check(listener.Disposed == 1, "Repeated host starts duplicated transport ownership.");
+    }
+
+    [Test]
+    public async Task StopDuringKeyedNodeConfigurationOwnsTheUnstartedNode()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        using var runtime = new SharpLinkRuntimeContextBuilder().Build();
+        var services = new ServiceCollection();
+        IHostedService hosted = null!;
+        Task stop = null!;
+        var prepared = 0;
+        services.AddSharpLinkNode("node", b =>
+        {
+            stop = hosted.StopAsync(ct);
+            b.UseRuntimeContext(runtime).AllowAnonymous("api").Dial("api", () =>
+            {
+                Interlocked.Increment(ref prepared);
+                return new RollbackDialer(() => default);
+            });
+        });
+        await using var provider = services.BuildServiceProvider();
+        var accessor = provider.GetRequiredService<ISharpLinkNodeAccessor>();
+        hosted = (IHostedService)accessor;
+        await ExpectAsync<InvalidOperationException>(() => hosted.StartAsync(ct).WaitAsync(ct), _ => true);
+        await stop.WaitAsync(ct);
+        var node = provider.GetRequiredKeyedService<SharpLinkNode>("node");
+        Check(prepared == 0 && node.State == NodeState.Stopped && !accessor.TryGetNode("node", out _),
+            "The host started or lost a node constructed during shutdown.");
+        runtime.Dispose();
+        await ExpectAsync<ObjectDisposedException>(() => Task.FromResult(runtime.Codecs.GetCodec<int>()), _ => true);
+    }
+
+    [Test]
+    public async Task CircularKeyedNodeConfigurationFailsBeforeReenteringUserCode()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var services = new ServiceCollection();
+        IServiceProvider root = null!;
+        var attempts = 0;
+        var secondEntered = false;
+        services.AddSharpLinkNode("first", b =>
+        {
+            if (++attempts > 1) throw new InvalidOperationException("Recursive configuration.");
+            b.UseRuntimeContext(root.GetRequiredKeyedService<SharpLinkNode>("second").RuntimeContext);
+        }).AddSharpLinkNode("second", b =>
+        {
+            secondEntered = true;
+            b.UseRuntimeContext(root.GetRequiredKeyedService<SharpLinkNode>("first").RuntimeContext);
+        });
+        await using var provider = services.BuildServiceProvider();
+        root = provider;
+        var hosted = (IHostedService)root.GetRequiredService<ISharpLinkNodeAccessor>();
+        var start = hosted.StartAsync(guard.Token);
+        await ExpectAsync<InvalidOperationException>(() => start.WaitAsync(guard.Token), _ => true);
+        await ExpectAsync<InvalidOperationException>(() => hosted.StartAsync(guard.Token).WaitAsync(guard.Token),
+            error => ReferenceEquals(error, start.Exception?.InnerException));
+        Check(secondEntered && attempts == 1, "A dependency cycle did not stop at the recursive resolution.");
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task AKeyedNodeCollisionCannotTransferAnExternalNodeToTheHost(bool externalFirst)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using var external = SharpLinkNode.CreateBuilder().Gateway("other").AllowAnonymous("other").Build();
+        var services = new ServiceCollection();
+        IServiceCollection Register() => services.AddSharpLinkNode("api", b => b.Gateway("local").AllowAnonymous("local"));
+        static bool Conflict(InvalidOperationException error) => error.Message.Contains("api", StringComparison.Ordinal);
+        if (externalFirst)
+        {
+            services.AddKeyedSingleton("api", external);
+            await ExpectAsync<InvalidOperationException>(() => Task.FromResult(Register()), Conflict);
+        }
+        else
+        {
+            Register();
+            services.AddKeyedSingleton("api", external);
+            await using var provider = services.BuildServiceProvider();
+            var hosted = (IHostedService)provider.GetRequiredService<ISharpLinkNodeAccessor>();
+            await ExpectAsync<InvalidOperationException>(() => hosted.StartAsync(guard.Token).WaitAsync(guard.Token), Conflict);
+        }
+        Check(external.State == NodeState.Created, "The host started or released a conflicting external node.");
+    }
 }

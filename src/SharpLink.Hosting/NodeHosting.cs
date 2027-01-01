@@ -73,14 +73,18 @@ public static partial class HostExtensions
             .Select(x => x.ImplementationInstance).OfType<NodeDefinition>().SingleOrDefault(x => x.Name == name);
         if (definition != null) return definition;
 
+        if (services.Any(x => x.ServiceType == typeof(SharpLinkNode) && Equals(x.ServiceKey, name)))
+            throw new InvalidOperationException($"Duplicate node registration for '{name}'.");
         definition = new(name);
         services.AddSingleton(definition);
+        services.AddKeyedSingleton<NodeSlot>(name, (_, _) => new());
         services.AddKeyedSingleton<SharpLinkNode>(name, (provider, _) =>
         {
             var builder = SharpLinkNode.CreateBuilder().UseServiceProvider(provider);
             if (definition.Configure.Count == 0) throw new InvalidOperationException($"Missing configuration for node '{name}'.");
             foreach (var configure in definition.Configure) configure(builder);
-            return builder.Build();
+            var slot = provider.GetRequiredKeyedService<NodeSlot>(name);
+            return slot.Created = builder.Build();
         });
         services.TryAddSingleton<NodeHost>();
         services.TryAddSingleton<ISharpLinkNodeAccessor>(sp => sp.GetRequiredService<NodeHost>());
@@ -110,6 +114,27 @@ public static partial class HostExtensions
         }
     }
 
+    // A later keyed DI registration can shadow our factory. Only take ownership
+    // of the instance built by this provider for this exact name.
+    private sealed class NodeSlot
+    {
+        private readonly TaskCompletionSource<SharpLinkNode?> _acquired = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal Task<SharpLinkNode?> Acquired => _acquired.Task;
+        internal SharpLinkNode? Created;
+
+        internal SharpLinkNode Acquire(IServiceProvider provider, string name)
+        {
+            try
+            {
+                var node = provider.GetRequiredKeyedService<SharpLinkNode>(name);
+                if (!ReferenceEquals(Created, node))
+                    throw new InvalidOperationException($"Conflicting node registration for '{name}'.");
+                return node;
+            }
+            finally { _acquired.SetResult(Created); }
+        }
+    }
+
     private sealed class NodeDefinition(string name)
     {
         internal string Name { get; } = name;
@@ -121,8 +146,9 @@ public static partial class HostExtensions
         : IHostedService, ISharpLinkNodeAccessor
     {
         private readonly ConcurrentDictionary<string, SharpLinkNode> _running = new(StringComparer.Ordinal);
-        private readonly List<SharpLinkNode> _owned = [];
+        private readonly List<Task<SharpLinkNode?>> _owned = [];
         private readonly Lock _gate = new();
+        private Task? _startup;
         private Task<List<Exception>>? _cleanup;
 
         public SharpLinkNode GetNode(string name) => TryGetNode(name, out var node) ? node :
@@ -135,20 +161,39 @@ public static partial class HostExtensions
             return false;
         }
 
-        public async Task StartAsync(CancellationToken cancellationToken)
+        public Task StartAsync(CancellationToken cancellationToken)
+        {
+            if (cancellationToken.IsCancellationRequested) return Task.FromCanceled(cancellationToken);
+            lock (_gate)
+            {
+                // A cleanup callback must never join the startup waiting for it.
+                // After rollback, replay the original failure to later observers.
+                if (_cleanup != null && _startup?.IsFaulted != true)
+                    return Task.FromException(new InvalidOperationException("Host shutdown already started."));
+                if (_startup != null) return _startup.WaitAsync(cancellationToken);
+                // Publish the shared attempt before user configuration can reenter the host.
+                return _startup = Task.Run(() => StartCoreAsync(cancellationToken));
+            }
+        }
+
+        private async Task StartCoreAsync(CancellationToken cancellationToken)
         {
             try
             {
                 foreach (var plan in definitions)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    SharpLinkNode node;
+                    // Reserve ownership before DI invokes application code. Shutdown can
+                    // drain earlier nodes immediately and still join this resolution.
+                    var slot = provider.GetRequiredKeyedService<NodeSlot>(plan.Name);
                     lock (_gate)
                     {
                         if (_cleanup != null) throw new InvalidOperationException("Host shutdown already started.");
-                        node = provider.GetRequiredKeyedService<SharpLinkNode>(plan.Name);
-                        _owned.Add(node);
+                        _owned.Add(slot.Acquired);
                     }
+                    var node = slot.Acquire(provider, plan.Name);
+                    lock (_gate)
+                        if (_cleanup != null) throw new InvalidOperationException("Host shutdown interrupted startup.");
                     foreach (var publish in plan.Publish.Values)
                         await publish(node, provider, cancellationToken).ConfigureAwait(false);
                     await node.StartAsync(cancellationToken).ConfigureAwait(false);
@@ -192,7 +237,11 @@ public static partial class HostExtensions
             // together and shares the host's remaining grace period.
             if (!rollback)
             {
-                var combined = Task.WhenAll(_owned.Select(node => node.StopHostedAsync(deadline)));
+                var combined = Task.WhenAll(_owned.Select(async acquired =>
+                {
+                    if (await acquired.ConfigureAwait(false) is { } node)
+                        await node.StopHostedAsync(deadline).ConfigureAwait(false);
+                }));
                 try { await combined.ConfigureAwait(false); }
                 catch (Exception error)
                 {
@@ -201,7 +250,11 @@ public static partial class HostExtensions
                 }
             }
             for (var i = _owned.Count - 1; i >= 0; --i)
-                try { await _owned[i].DisposeAsync().ConfigureAwait(false); }
+                try
+                {
+                    if (await _owned[i].ConfigureAwait(false) is { } node)
+                        await node.DisposeAsync().ConfigureAwait(false);
+                }
                 catch (Exception error) { if (!failures.Contains(error)) failures.Add(error); }
             _owned.Clear();
             return failures;
