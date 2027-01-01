@@ -67,6 +67,9 @@ public partial class RpcGenerator
         {
             if (_current is { } budget && reader.TryPeekCollectionHeader(out var length))
             {
+                // An invalid wire count is distinct from valid siblings exhausting the root.
+                if ((uint)length > RpcGeneratedCodecWire.MaximumCollectionItems)
+                    throw RpcGeneratedCodecWire.DataLoss("Invalid collection count.");
                 budget.Charge(length);
                 _current = budget;
             }

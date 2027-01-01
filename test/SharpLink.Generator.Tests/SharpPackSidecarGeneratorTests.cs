@@ -307,6 +307,12 @@ namespace SharpLink.Abstractions
 
     namespace Generated
     {
+        public static class RpcGeneratedCodecWire
+        {
+            public const int MaximumCollectionItems = 1_048_576;
+            public static Exception DataLoss(string message) => new Exception(message);
+        }
+
         public struct RpcGeneratedCollectionBudget
         {
             public void Charge(int count) => throw new NotSupportedException();

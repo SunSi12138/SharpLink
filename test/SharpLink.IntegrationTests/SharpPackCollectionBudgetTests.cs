@@ -108,6 +108,47 @@ public sealed class SharpPackCollectionBudgetTests
     }
 
     [Test]
+    public async Task SharpPackReadersDistinguishInvalidCountsFromAggregateExhaustion()
+    {
+        await using var client = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", 1)
+            .UseRequestTimeout().BuildSchemaOnlyClient();
+        var document = SharpLinkGeneratedSchemas.Get<IPortableWireProbe>().ToArray();
+        var schema = SharpLinkSchemaCodec.Decode(document);
+        var entry = new SharpLinkSchemaEntry(schema.ContractId, typeof(IPortableWireProbe).FullName!, schema.AssemblyHash);
+        using var emit = new SharpLinkEmitClient(SharpLinkDynamicClient.Create(client, new(entry, document)));
+        var root = schema.Methods.Single(m => m.Name == nameof(IPortableWireProbe.UpdateAsync)).ResponseTypeIndex;
+        var emitted = emit.GetCodec(root);
+        using var context = new SharpLinkRuntimeContextBuilder().Build();
+        var generated = context.Codecs.GetCodec<PortableParcel>();
+
+        // Both complete frames contain Limit + 1 entries. Only the first has an
+        // invalid individual header. Raw SharpPack bypasses the RPC write budget.
+        Reject(new PortableParcel { Numbers = new int[Limit + 1], Rank = PortableRank.Normal },
+            SharpLinkErrorCode.DataLoss, SharpLinkErrorCode.ProtocolViolation);
+        Reject(new PortableParcel { Numbers = new int[Limit], Tags = new() { ["x"] = "y" }, Rank = PortableRank.Normal },
+            SharpLinkErrorCode.ResourceExhausted, SharpLinkErrorCode.ResourceExhausted);
+
+        void Reject(PortableParcel parcel, SharpLinkErrorCode binaryError, SharpLinkErrorCode interpreterError)
+        {
+            var bytes = SharpPackSerializer.Serialize(parcel, new SharpPackSerializerContext());
+            // Split within the array count after the object header and empty Name and Data.
+            var sequence = Split(bytes, 1 + 2 * sizeof(int) + 1);
+            ExpectError(() => generated.Deserialize(sequence), binaryError);
+            ExpectError(() => emitted.Deserialize(sequence), binaryError);
+            using var json = new Utf8JsonWriter(Stream.Null);
+            ExpectError(() => StreamingJsonSharpPackTranscoder.TranscodeBinaryToJson(bytes, schema, root, json),
+                interpreterError);
+        }
+
+        static void ExpectError(Action read, SharpLinkErrorCode expected)
+        {
+            try { read(); }
+            catch (SharpLinkException e) when (e.Code == expected) { return; }
+            throw new InvalidDataException($"Accepted a collection payload that should report {expected}.");
+        }
+    }
+
+    [Test]
     public void SharpPackNestedFormattersChargeEveryLevelOnce()
     {
         using var context = new SharpLinkRuntimeContextBuilder().Build();
