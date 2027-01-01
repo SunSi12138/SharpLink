@@ -24,7 +24,7 @@ internal static partial class TransportCases
     {
         var expected = Batch.Value;
         var offset = PrefixBytes + 1;
-        // Prove progress into the last segment of this very submission. Even if
+        // Prove progress into the tail lease of this submission. Even if
         // the entire ring is readable, grant just one byte of tail credit.
         var prefix = await caller.Input.ReadAtLeastAsync(offset, token);
         var consumed = prefix.Buffer.Start;
@@ -109,7 +109,19 @@ internal static partial class TransportCases
             using (first)
             using (last)
             {
-                ReadOnlyMemory<byte>[] segments = [first.Memory, default, last.Memory];
+                ReadOnlyMemory<byte>[] segments;
+                if (remote is QuicSessionConnection)
+                {
+                    // A single large native QUIC send may be completely buffered
+                    // before the peer reads a byte. Slice the same lease within
+                    // one batch to observe backpressure between native sends.
+                    const int chunk = 16 * 1024;
+                    segments = new ReadOnlyMemory<byte>[2 + last.Memory.Length / chunk];
+                    segments[0] = first.Memory;
+                    for (var i = 2; i < segments.Length; ++i)
+                        segments[i] = last.Memory.Slice((i - 2) * chunk, chunk);
+                }
+                else segments = [first.Memory, default, last.Memory];
                 return await remote.WriteBatchAsync(segments, Batch.Value.Length, stop.Token);
             }
         }

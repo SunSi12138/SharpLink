@@ -111,7 +111,14 @@ internal static partial class TransportCases
         CheckFlush(await remote.Output.WriteAsync(new byte[] { 9 }, token));
         if (pressure != Pressure.Race)
         {
-            await WritePartialBatchAsync(remote, pressure, held, resume, token);
+            try { await WritePartialBatchAsync(remote, pressure, held, resume, token); }
+            catch
+            {
+                // A transport that accepted the entire batch can wait for the
+                // peer to drain in DisposeAsync. Do not hide the assertion.
+                resume();
+                throw;
+            }
             await remote.DisposeAsync();
             return;
         }
