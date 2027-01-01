@@ -382,13 +382,19 @@ public sealed partial class JsonRpcBridgeDispatcher
 
         internal SharpLinkException Map(Exception e, bool detailed)
         {
-            // Admission uses its own timer for the same deadline. Its rejection can arrive
-            // before the call timer fires. Keep a service's own DeadlineExceeded distinct.
-            var admissionDeadline = (Lease is null || Program is not null && SharedLease is null) &&
-                e is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded };
+            if (e is not OperationCanceledException and not SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded })
+                return Failure(e, detailed);
+
+            // The queue may observe expiry while handling a cancellation. Only
+            // remap a framework admission rejection, never a service's own error.
+            var admissionDeadline = e is SharpLinkException && (Lease is null || Program is not null && SharedLease is null);
+            if (admissionDeadline && Token.IsCancellationRequested && !_deadline.TimedOut)
+                return new SharpLinkException(SharpLinkErrorCode.Cancelled, "Call cancelled.");
+
+            // Admission can expire before the call timer fires. Once a timer or
+            // cancellation has won, a later UTC expiry cannot replace its cause.
             var deadline = admissionDeadline || DeadlineExpired;
-            if (e is OperationCanceledException or SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded }
-                && (_expiresFirst && deadline || Context.Authentication?.IsExpired() == true))
+            if (deadline ? _expiresFirst : !Token.IsCancellationRequested && Context.Authentication?.IsExpired() == true)
                 return new SharpLinkException(SharpLinkErrorCode.AuthenticationExpired, "Authentication expired.");
             if (e is OperationCanceledException && deadline)
                 return new SharpLinkException(SharpLinkErrorCode.DeadlineExceeded, "Deadline exceeded.");
