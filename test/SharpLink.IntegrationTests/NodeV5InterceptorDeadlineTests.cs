@@ -192,7 +192,7 @@ public sealed partial class NodeV5Tests
         Check(disposals == 1 && changed.Retirement.RemainingStreams == 0, "Late disposal did not finish exactly once.");
     }
 
-    private sealed class BlockedOutputCurrent(ManualResetEventSlim resume, CancellationToken guard)
+    private sealed class BlockedOutputCurrent(ManualResetEventSlim resume, CancellationToken guard, bool blockMove)
         : IAsyncEnumerable<int>, IAsyncEnumerator<int>
     {
         internal readonly TaskCompletionSource<CancellationToken> Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -206,7 +206,17 @@ public sealed partial class NodeV5Tests
             return this;
         }
 
-        public ValueTask<bool> MoveNextAsync() => new(++_position <= 2);
+        public ValueTask<bool> MoveNextAsync()
+        {
+            if (++_position == 2 && blockMove) Pause();
+            return new(_position <= 2);
+        }
+
+        private void Pause()
+        {
+            Entered.TrySetResult(_token);
+            resume.Wait(guard);
+        }
 
         public int Current
         {
@@ -214,8 +224,7 @@ public sealed partial class NodeV5Tests
             {
                 Interlocked.Increment(ref Reads);
                 if (_position == 1) return 41;
-                Entered.TrySetResult(_token);
-                resume.Wait(guard);
+                if (!blockMove) Pause();
                 return 42;
             }
         }
@@ -230,13 +239,22 @@ public sealed partial class NodeV5Tests
     [Test]
     [Arguments(false)]
     [Arguments(true)]
-    public async Task ReplacementStreamCurrentSharesTheOriginalCallBudget(bool cancel)
+    public Task ReplacementStreamCurrentSharesTheOriginalCallBudget(bool cancel)
+        => CheckReplacementReadBudget(cancel, blockMove: false);
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public Task LateReplacementReadCannotEnterCurrentAfterCancellationOrDeadline(bool cancel)
+        => CheckReplacementReadBudget(cancel, blockMove: true);
+
+    private static async Task CheckReplacementReadBudget(bool cancel, bool blockMove)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var caller = new CancellationTokenSource();
         using var resume = new ManualResetEventSlim();
         var ct = guard.Token;
-        var source = new BlockedOutputCurrent(resume, ct);
+        var source = new BlockedOutputCurrent(resume, ct, blockMove);
         var clock = new ManualTimeProvider();
         var limit = TimeSpan.FromMilliseconds(100);
         var pipe = "n5-intercept-current-" + Guid.NewGuid().ToString("N");
@@ -253,7 +271,7 @@ public sealed partial class NodeV5Tests
         {
             Check(await stream.MoveNextAsync() && stream.Current == 41, "Missing first replacement item.");
             clock.Advance(limit - TimeSpan.FromTicks(1));
-            // A synchronous Current can block before MoveNextAsync even returns its ValueTask.
+            // Both the synchronous part of MoveNext and the getter can block.
             var read = Task.Run(async () => await stream.MoveNextAsync());
             var token = await source.Entered.Task.WaitAsync(ct);
             Check(!read.IsCompleted && !token.IsCancellationRequested, "The replacement expired early.");
@@ -270,11 +288,11 @@ public sealed partial class NodeV5Tests
             await stream.DisposeAsync().AsTask().WaitAsync(ct);
             change = await client.ReplaceInterceptorsAsync([], outbound: true);
             Check(token.IsCancellationRequested && source.Disposals == 0 && change.Retirement.RemainingStreams == 1,
-                "A blocked getter lost its lease or overlapped disposal.");
+                "A blocked reader lost its lease or overlapped disposal.");
         }
         finally { resume.Set(); }
         await change.Retirement.WaitAsync(ct);
-        Check(source.Reads == 2 && source.Disposals == 1 && stream.Current == 41,
+        Check(source.Reads == (blockMove ? 1 : 2) && source.Disposals == 1 && stream.Current == 41,
             "The late item escaped or the reader was accessed more than once per item.");
     }
 }
