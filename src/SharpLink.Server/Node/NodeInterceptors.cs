@@ -310,14 +310,21 @@ internal sealed partial class PeerChannel
         var watch = owner.ObserveBudget(budget);
         var next = new PeerOutput<TResponse>.Continuation(budget.Token);
         IAsyncEnumerator<TResponse>? reader = null;
+        var readFailed = false;
         try
         {
             var context = new SharpLinkUnaryCallContext(method, new(null, null, metadata, deadline, Node.Clock), budget.Token);
             if (method.HasClientStreams && pipeline.Chain!.HasRequestMessages)
                 streams = streams.WithRequestInterceptors<TStreams>(pipeline.Chain, context);
             TResponse current = default!;
+            ReadOnlyMemory<UnaryInterceptorStage> stages = default;
             Func<ValueTask<bool>> move = MoveAsync;
-            while (await budget.RunAsync(move).ConfigureAwait(false)) yield return current;
+            while (true)
+            {
+                try { if (!await budget.RunAsync(move).ConfigureAwait(false)) break; }
+                catch { readFailed = true; throw; }
+                yield return current;
+            }
 
             [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
             async ValueTask<bool> MoveAsync()
@@ -326,13 +333,19 @@ internal sealed partial class PeerChannel
                 {
                     var output = await Intercept<TRequest, IAsyncEnumerable<TResponse>>(pipeline.Chain, request, codec, context, Send)
                         .ConfigureAwait(false);
-                    output = pipeline.Chain!.InterceptResponseMessages(output, context);
+                    // An await-foreach wrapper disposes its source inside MoveNext.
+                    // Keep replacement disposal here so it cannot mask a read error.
+                    if (ReferenceEquals(output, next)) output = pipeline.Chain!.InterceptResponseMessages(output, context);
+                    else stages = pipeline.Chain!.ResponseMessageStages<TResponse>();
                     reader = output.GetAsyncEnumerator(context.CancellationToken);
                 }
                 if (!await reader.MoveNextAsync().ConfigureAwait(false)) return false;
                 // A replacement's Current is user code too. Keep it inside the
                 // same pending operation so disposal cannot race a blocked getter.
                 current = reader.Current;
+                if (!stages.IsEmpty)
+                    current = RpcGeneratedUnaryInterceptors.TransformMessage(current, context, stages.Span,
+                        response: true, method.ResponseNullable, context.CancellationToken);
                 budget.Check();
                 return true;
             }
@@ -362,7 +375,7 @@ internal sealed partial class PeerChannel
         finally
         {
             watch.Dispose();
-            await budget.CloseAsync(() => reader?.DisposeAsync() ?? default, next.Close(budget)).ConfigureAwait(false);
+            await budget.CloseAsync(() => reader?.DisposeAsync() ?? default, next.Close(budget), readFailed).ConfigureAwait(false);
         }
     }
 }
@@ -435,7 +448,7 @@ internal sealed class InterceptorBudget
         catch (OperationCanceledException) when (Token.IsCancellationRequested) { throw Failure(); }
     }
 
-    internal async ValueTask CloseAsync(Func<ValueTask> dispose, Task? next)
+    internal async ValueTask CloseAsync(Func<ValueTask> dispose, Task? next, bool readFailed)
     {
         var prior = _pending;
         var closing = Task.Run(async () =>
@@ -449,7 +462,26 @@ internal sealed class InterceptorBudget
         // without keeping the caller waiting on the abandoned read.
         _pending = next == null || next.IsCompletedSuccessfully ? closing : Task.WhenAll(closing, next);
         try { await closing.WaitAsync(_stop.WaitToken).ConfigureAwait(false); }
+        catch (Exception error) when (readFailed || error is OperationCanceledException && Token.IsCancellationRequested)
+        {
+            // Keep the read failure. The disposal itself may still be pending
+            // if only the wait was cancelled.
+            _ = ObserveDisposalAsync(closing);
+        }
+    }
+
+    private async Task ObserveDisposalAsync(Task closing)
+    {
+        try { await closing.ConfigureAwait(false); }
         catch (OperationCanceledException) when (Token.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(static name =>
+            {
+                try { System.Diagnostics.Trace.TraceError("Interceptor stream disposal failed: {0}", name); }
+                catch (Exception) { /* Diagnostics cannot change the call result. */ }
+            }, error.GetType().Name, preferLocal: false);
+        }
     }
 
     internal void Release(NodePipeline pipeline, bool streaming, ModuleAssets? module)

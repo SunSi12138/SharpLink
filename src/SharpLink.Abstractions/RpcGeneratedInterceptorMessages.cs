@@ -33,19 +33,22 @@ public sealed partial class RpcGeneratedUnaryInterceptors
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         await foreach (var item in source.WithCancellation(cancellationToken).ConfigureAwait(false))
-        {
-            // A message does not re-admit its call. Match the transport's lifetime
-            // checks without rejecting an accepted stream when its credential expires.
-            context.EnsureProgress(recheckAuthentication: false);
-            cancellationToken.ThrowIfCancellationRequested();
-            var value = item;
-            foreach (var stage in stages)
-                value = response ? stage.Transform(value, context) : stage.TransformRequest(value, context);
-            if (!payloadNullable && default(T) is null && value is null)
-                throw new SharpLinkException(response ? SharpLinkErrorCode.Internal : SharpLinkErrorCode.InvalidArgument,
-                    "A non-nullable intercepted stream item was null.");
-            yield return value;
-        }
+            yield return TransformMessage(item, context, stages, response, payloadNullable, cancellationToken);
+    }
+
+    internal static T TransformMessage<T>(T value, in SharpLinkUnaryCallContext context,
+        ReadOnlySpan<UnaryInterceptorStage> stages, bool response, bool payloadNullable, CancellationToken cancellationToken)
+    {
+        // A message does not re-admit its call. Match the transport's lifetime
+        // checks without rejecting an accepted stream when its credential expires.
+        context.EnsureProgress(recheckAuthentication: false);
+        cancellationToken.ThrowIfCancellationRequested();
+        foreach (var stage in stages)
+            value = response ? stage.Transform(value, context) : stage.TransformRequest(value, context);
+        if (!payloadNullable && default(T) is null && value is null)
+            throw new SharpLinkException(response ? SharpLinkErrorCode.Internal : SharpLinkErrorCode.InvalidArgument,
+                "A non-nullable intercepted stream item was null.");
+        return value;
     }
 
     private sealed class MessagePlan(UnaryInterceptorStage[] stages, bool response)
