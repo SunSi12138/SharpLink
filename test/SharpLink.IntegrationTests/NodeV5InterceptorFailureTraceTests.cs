@@ -155,6 +155,51 @@ public sealed partial class NodeV5Tests
 
     [Test]
     [NotInParallel]
+    [Arguments("opening")]
+    [Arguments("replace")]
+    [Arguments("rethrow")]
+    public async Task OutputInterceptorCanFailBeforeTheFirstAttempt(string action)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var pipe = "n5-output-open-" + Guid.NewGuid().ToString("N");
+        await using var server = SharpLinkNode.CreateBuilder().ListenPipe("api", pipe).AllowAnonymous("api").Build();
+        await using var client = SharpLinkNode.CreateBuilder().DialPipe("hub", pipe).AllowAnonymous("hub").Build();
+        var replacement = new InvalidOperationException("interceptor");
+        SharpLinkException? original = null;
+        await client.ReplaceInterceptorsAsync([SharpLinkInterceptorRegistration.Around<int, IAsyncEnumerable<int>>(
+            async (value, _, next) =>
+            {
+                var source = await next.InvokeAsync(value);
+                if (action == "opening") throw replacement;
+                await using var inner = source.GetAsyncEnumerator();
+                try { await inner.MoveNextAsync(); }
+                catch (SharpLinkException error)
+                {
+                    original = error;
+                    if (action == "rethrow") throw;
+                    throw replacement;
+                }
+                throw new InvalidOperationException("An unprepared proxy opened an output stream.");
+            })], outbound: true, cancellationToken: ct);
+        await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
+        var peer = await client.OpenSessionAsync("hub", ct);
+        var proxy = peer.CreateProxy<INodeV5Counter>(new() { RequireExplicitPreparation = true });
+        using var samples = new FailureSamples();
+        await using var reader = proxy.Service.Count(1, ct).GetAsyncEnumerator();
+        await ExpectAsync<Exception>(() => reader.MoveNextAsync().AsTask(),
+            error => ReferenceEquals(error, action == "rethrow" ? original : replacement));
+        Check(samples.Attempts.Length == 0, "An unopened stream started an attempt.");
+        Check(action == "opening" ? original == null : original?.Code == SharpLinkErrorCode.NotPrepared,
+            "Unexpected failure while opening an intercepted stream.");
+        if (action == "rethrow")
+            CheckFailureEvent(samples.Calls.Single(), SharpLinkErrorCode.NotPrepared, "Prepare", "framework", false, 0, 0, false);
+        else
+            CheckFailureEvent(samples.Calls.Single(), SharpLinkErrorCode.Internal, "Interceptor", "application", false, 0, 0, false);
+    }
+
+    [Test]
+    [NotInParallel]
     public async Task RejectedOutputItemBelongsToTheResponseInterceptor()
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
