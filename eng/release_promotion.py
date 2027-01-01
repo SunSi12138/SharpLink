@@ -234,12 +234,10 @@ def hosted_soaks(directory, commit, run, attempt):
                 and report["ClientErrors"] == report["ServerErrors"] == [],
                 f"Missing successful one-hour {transport} evidence")
         runpy.run_path(str(HERE / "check_chaos_memory.py"))["check"](report)
-    lines = (directory / "abi/summary.txt").read_text(encoding="utf-8").splitlines()
-    values = dict(line.split("=", 1) for line in lines)
-    require(len(lines) == len(values) and values["commit"] == commit and int(values["duration_seconds"]) >= 3600
-            and values["run"] == str(run) and values["attempt"] == str(attempt)
-            and int(values["rounds"]) > 0 and int(values["test_processes"]) >= 10 * int(values["rounds"]),
-            "Missing one-hour generated ABI evidence")
+    try:
+        runpy.run_path(str(HERE / "check_abi_churn.py"))["check"](directory / "abi", commit, run, attempt, 3600)
+    except ValueError as error:
+        raise ValueError(f"Invalid one-hour generated ABI evidence: {error}") from error
 
 
 def paired_performance(directory, commit):

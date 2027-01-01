@@ -518,9 +518,9 @@ class PromotionTests(unittest.TestCase):
                                Phase="Completed", TerminalFailure=None, RestartCount=1, ExpectedFailures=1,
                                OperationAttempts=operations, Drain=drain, FinalMetrics=idle, ActiveCallBreakdown={},
                                ClientErrors=[], ServerErrors=[], **memory_fixture()))
-        (self.root / "abi").mkdir()
+        runpy.run_path(str(ROOT / "eng/tests/test_check_abi_churn.py"))["write_receipt"](
+            self.root / "abi", SHA, 12, 3, rounds=180)
         path = self.root / "abi/summary.txt"
-        path.write_text(f"commit={SHA}\nrun=12\nattempt=3\nduration_seconds=3600\nrounds=1\ntest_processes=10\n")
         gate["hosted_soaks"](self.root, SHA, 12, 3)
         for run, attempt in ((11, 3), (12, 2)):
             with self.assertRaisesRegex(ValueError, "one-hour tcp"):
@@ -531,6 +531,12 @@ class PromotionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "one-hour generated"):
                 gate["hosted_soaks"](self.root, SHA, 12, 3)
         path.write_text(evidence)
+        raw = self.root / "abi/test.log"
+        original_log = raw.read_bytes()
+        raw.write_bytes(original_log.replace(b"round=180 ", b"round=179 ", 1))
+        with self.assertRaisesRegex(ValueError, "one-hour generated"):
+            gate["hosted_soaks"](self.root, SHA, 12, 3)
+        raw.write_bytes(original_log)
         full = self.root / "tcp/release-60m-tcp.json"
         original = gate["read"](full)
         for change in (dict(WorkingTreeDirty=True), dict(Phase="Running"), dict(TerminalFailure="failed"),

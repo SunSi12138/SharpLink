@@ -39,8 +39,8 @@ python3 eng/verify-public-api.py "$packages" --audit-hashes "$origin/packages.sh
 5. 在支持的平台执行独立进程 SharedMemory NativeAOT 验证。`interop-smoke` 在 Linux 上另验同连接双向回调、NativeAOT 动态客户端、Python 与 Node.js 对托管和原生网关的调用。
    - 发布门禁还直接运行以实际包发布的 NativeAOT 消费者：三个桌面平台验证 TCP，Linux 加验 SharedMemory。两端清单必须与同一条认证连接的本地注册一致；静态代理须在正常拒绝动态注册后继续可用。运行记录保留在各平台的 `packaged-trim` 工件中。
 6. 以下三项必需长稳在 GitHub Actions 托管 Linux 上运行。对同一冻结 SHA 手动运行 [Nightly Regression](../.github/workflows/nightly.yml)，同时设置 `release_soak: true` 和 `release_soak_1h: true`，核对三份工件中的提交和实际时长：
-   - TCP 和 SharedMemory 并行各跑 60 分钟，每 2 分钟记录检查点。核对 `release-soak-60m-<transport>-<sha>` 中 `release-60m-<transport>.json` 的 `Commit`、`DurationSeconds`（3600）、`ActualElapsedSeconds`、`IsFinal`、`Status` 和 `ExitCode`；检查滚动重启、恢复和资源归零，不能以中途检查点代替最终报告。
-   - 并行的 `generated-abi-dynamic-module-soak` 以 3600 秒为目标，每轮完整执行。核对 `summary.txt` 中的 `commit`、`duration_seconds`（至少 3600）及 `rounds`（至少一轮）。
+   - TCP 和 SharedMemory 并行各跑 60 分钟，每 2 分钟记录检查点。核对 `release-soak-60m-<transport>-<sha>-<run>-<attempt>` 中 `release-60m-<transport>.json` 的提交、尝试编号、目标时长、实测时长、终态和退出码。还要检查滚动重启、恢复和资源归零。各检查点的 `RetainedBytes` 应等于同一轮完整阻塞 GC 的堆大小减去碎片字节。并发分配期间的 `TotalMemoryEstimateBytes` 只保留作排错。用 [内存校验脚本](../eng/check_chaos_memory.py) 对照首尾样本和增长率。
+   - 并行的 `generated-abi-dynamic-module-soak-<run>-<attempt>` 至少持续 3,600 秒，每轮完整执行 10 个独立进程。使用 [轮换校验脚本](../eng/check_abi_churn.py) 从 `tests.json`、`test.log` 及 `summary.txt` 逐一复核用例、退出结果、执行顺序、单调时钟与工作量。历史记录缺少逐进程时钟，本地记录缺少运行编号，两者均不得用于晋升。
    - Nightly 还会启动常规性能烟测和分配趋势，单独报告，另行记录针对性对照。[Release Gate](../.github/workflows/release-gate.yml) 的 120 秒 SharedMemory 烟测也不能抵销这两项长稳。
 
    两个开关默认均关闭。只打开 `release_soak` 时仍为 10 分钟（ABI 600 秒），不替代 正式长稳；只打开 `release_soak_1h` 不生效，仍与日常定时任务一样运行两小时常规长稳。发布前等待三项全部通过；非注入错误、崩溃、恢复超时或资源泄漏须先处理。2.0.0 的异步验收例外不沿用。

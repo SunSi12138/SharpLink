@@ -54,7 +54,7 @@ run_test() {
   local uid="$1"
   printf 'round=%s uid=%s\n' "$((rounds + 1))" "$uid" >>"$OUTPUT/test.log"
   dotnet run -c Release --no-build --no-restore --project "$PROJECT" -- \
-    --maximum-parallel-tests 1 --timeout 120s --filter-uid "$uid" \
+    --maximum-parallel-tests 1 --timeout 120s --fail-on-unobserved-task-exceptions --filter-uid "$uid" \
     >>"$OUTPUT/test.log" 2>&1
   ended_ns="$(monotonic_ns)"
   printf 'ended_ns=%s\n' "$ended_ns" >>"$OUTPUT/test.log"

@@ -351,7 +351,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B -m unittest eng.tests.test_release_versions eng.tests.test_compare_published_api \
-            eng.tests.test_package_pairs eng.tests.test_publication_order eng.tests.test_release_tests eng.tests.test_release_isolated eng.tests.test_release_promotion eng.tests.test_verify_release_boundary eng.tests.test_dependency_reports
+            eng.tests.test_package_pairs eng.tests.test_publication_order eng.tests.test_release_tests eng.tests.test_release_isolated eng.tests.test_release_promotion eng.tests.test_check_abi_churn eng.tests.test_verify_release_boundary eng.tests.test_dependency_reports
           origin="$RUNNER_TEMP/pack-origin"
           unzip -q "$RUNNER_TEMP/pack-origin.zip" -d "$origin"
           python3 -B eng/verify-public-api.py artifacts/nuget --audit-hashes "$origin/packages.sha256" \
