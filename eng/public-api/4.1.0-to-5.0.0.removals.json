@@ -34,6 +34,7 @@
           "public System.Threading.Tasks.ValueTask MountSchemasAsync(SharpLink.Abstractions.ISharpLinkClient client, System.Collections.Generic.IReadOnlyCollection<string> allowedContracts, System.Threading.CancellationToken cancellationToken = default) { }"
         ],
         "added": [
+          "public string LocalSessionId { get; }",
           "public System.Threading.Tasks.ValueTask MountSchemasAsync(SharpLink.PeerSession session, System.Collections.Generic.IReadOnlyCollection<string> allowedContracts, System.Threading.CancellationToken cancellationToken = default) { }",
           "public void RegisterService<TContract>(SharpLink.RpcService<TContract> registration, string endpoint)\n    where TContract :  class, SharpLink.Sdk.IService { }"
         ]
