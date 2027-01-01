@@ -28,6 +28,27 @@ class MatrixTests(unittest.TestCase):
             with self.subTest(change=change), patch.dict(target, change), self.assertRaises(ValueError):
                 check(result)
 
+    def test_type_corpus_requires_exact_layouts_bytes_states_and_local_rejection(self):
+        rows = dict(MATRIX["type_vectors"]())
+        service = dict(Calls=32)
+        layouts = [258, 264, 266, 277, 278, 279, 280, 282, 282, 283, 283, 284, 285, 286]
+        client = dict(rows=rows, layouts=layouts)
+        check = MATRIX["validate_types"]
+        check(service, client)
+        self.assertEqual(len({row["static"] for row in rows.values()}), 12)
+        utc = rows["Utc/items"]["static"]
+        self.assertIn("33221100554477668899AABBCCDDEEFF", utc)
+        self.assertIn("00112233445566778899AABBCCDDEEFF", utc)
+        for target, change in (
+            (service, dict(Calls=33)), (client, dict(layouts=layouts[:-1])), (client, dict(rows={})),
+            (rows["Utc/empty"], dict(emit=rows["Utc/default"]["emit"])),
+            (rows["Local/items"], dict(interpreted=utc)),
+            (rows["Unspecified/items"], dict(static=utc)),
+            (rows["Utc/items"], dict.fromkeys(MATRIX["BACKENDS"], utc[:-2])),
+        ):
+            with self.subTest(change=change), patch.dict(target, change), self.assertRaises(ValueError):
+                check(service, client)
+
     def test_latency_nearest_rank_counts_and_per_output_denominator(self):
         cold, hot = {}, {}
         for name, outputs in MATRIX["METHODS"].items():

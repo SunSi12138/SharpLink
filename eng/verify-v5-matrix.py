@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify RFC-510 replay and measure RFC-520/521 on one 5.0 package batch."""
+"""Verify RFC-510 replay and RFC-520 type parity, then measure RFC-520/521 on one 5.0 package batch."""
 
 import argparse
 import asyncio
@@ -12,6 +12,7 @@ import platform
 import runpy
 import shutil
 from statistics import median
+from struct import pack
 import subprocess
 import sys
 import tempfile
@@ -61,6 +62,47 @@ def validate_matrix(result):
     unload = result["unload"]
     if unload["generations"] != 8 or any(unload[key] != 0 for key in ("types", "assemblies", "contexts")):
         raise ValueError(f"Live Emit references: {unload}")
+
+
+def type_vectors():
+    """Independent tagged wire fixtures for the generator's Catalog contract."""
+    def frame(data):
+        return pack("<I", len(data)) + data
+
+    # All counts fit a single varint. A generated string has its own length
+    # inside the map's per-key frame. The two dictionaries preserve insertion order.
+    def entries(items):
+        return bytes([len(items) + 1]) + b"".join(
+            frame(frame(key.encode("utf-16le"))) + frame(value) for key, value in items.items())
+
+    # GeneratedNullable<Listing> followed by Stock and Label tags and a terminator.
+    listings = entries({"": b"\x00", "a": b"\x01\x08\x16" + frame("茶".encode("utf-16le")) + b"\x00",
+                        "A": b"\x01\x0b" + pack("<i", 0) + b"\x10\x00",
+                        "z": b"\x01\x0b" + pack("<i", 7) + b"\x16" + frame(b"") + b"\x00"})
+    stores = entries({"": b"\x00", "empty": entries({}), "茶": listings})
+    prefix = b"\x01\x0e" + frame(stores) + bytes.fromhex(
+        "15 33221100554477668899AABBCCDDEEFF 1D 00112233445566778899AABBCCDDEEFF 24")
+    arrays = {"absent": b"\x00", "default": b"\x01" + pack("<i", -1), "empty": b"\x01" + pack("<i", 0),
+              "items": b"\x01" + pack("<iiii", 3, -(2**31), 0, 2**31 - 1)}
+    for flags, kind in enumerate(("Unspecified", "Utc", "Local")):
+        stamp = pack("<Q", 621355968000000007 | (flags << 62))
+        for state, array in arrays.items():
+            wire = (prefix + stamp + b"\x2e" + frame(array) + b"\x00").hex().upper()
+            yield f"{kind}/{state}", {"static": wire, "emit": wire,
+                                      "interpreted": wire if flags != 2 else "InvalidArgument/ProtocolViolation"}
+
+
+def validate_types(service, client):
+    # Schema v1, including both GeneratedMap and both GeneratedNullable nodes.
+    kinds = [2, 8, 10, 21, 22, 23, 24, 26, 26, 27, 27, 28, 29, 30]
+    if service != {"Calls": 32} or client["layouts"] != [256 + kind for kind in kinds]:
+        raise ValueError(f"Unexpected corpus dispatch or layout: {service} {client['layouts']}")
+    expected = dict(type_vectors())
+    if client["rows"].keys() != expected.keys():
+        raise ValueError("Incomplete type corpus")
+    for name, row in expected.items():
+        if client["rows"][name] != row:
+            raise ValueError(f"Unexpected corpus wire bytes or interpreter outcome for {name}")
 
 
 async def run(binary, *args):
@@ -128,6 +170,22 @@ def summarize(result, backend, calls):
     return metrics
 
 
+async def exchange(binary, host_args, client_args):
+    pipe = uuid.uuid4().hex
+    host = await run(binary, host_args[0], pipe, *host_args[1:])
+    peer = None
+    try:
+        if (await asyncio.wait_for(host.stdout.readline(), 30)).strip() != b"ready":
+            raise RuntimeError("Matrix host did not start")
+        peer = await run(binary, client_args[0], pipe, *client_args[1:])
+        result = await read(peer)
+        service = await read(host, b"done\n")
+        return service, result
+    finally:
+        await stop(peer)
+        await stop(host)
+
+
 async def exercise(binary, framework, calls, warmup, rounds):
     def payload(row):
         if not row["runtime"].startswith(f".NET {framework[3:]}."):
@@ -140,35 +198,26 @@ async def exercise(binary, framework, calls, warmup, rounds):
         validate_matrix(payload(matrix))
     finally:
         await stop(replay)
+    type_host, type_client = await exchange(binary, ("type-host",), ("types",))
+    validate_types(payload(type_host), payload(type_client))
     raw = []
     metrics = {name: [] for name in BACKENDS}
     for i in range(rounds):
         offset = i % len(BACKENDS)
         for backend in BACKENDS[offset:] + BACKENDS[:offset]:
-            pipe = uuid.uuid4().hex
             total = calls + warmup + 1
-            host = await run(binary, "host", pipe, total)
-            peer = None
-            try:
-                if (await asyncio.wait_for(host.stdout.readline(), 30)).strip() != b"ready":
-                    raise RuntimeError("Matrix host did not start")
-                peer = await run(binary, "profile", pipe, backend, warmup, calls)
-                result = await read(peer)
-                service = await read(host, b"done\n")
-                if payload(service) != {key: total for key in ("Products", "Rows", "Sums", "Posts", "ValidPosts", "Joins", "JoinExits")}:
-                    raise ValueError("Missing or duplicated business calls")
-                metrics[backend].append(summarize(payload(result), backend, calls))
-                raw.append(dict(round=i + 1, host=service, client=result))
-            finally:
-                await stop(peer)
-                await stop(host)
+            service, result = await exchange(binary, ("host", total), ("profile", backend, warmup, calls))
+            if payload(service) != {key: total for key in ("Products", "Rows", "Sums", "Posts", "ValidPosts", "Joins", "JoinExits")}:
+                raise ValueError("Missing or duplicated business calls")
+            metrics[backend].append(summarize(payload(result), backend, calls))
+            raw.append(dict(round=i + 1, host=service, client=result))
 
     def bounds(values):
         return dict(min=min(values), median=median(values), max=max(values))
 
     summary = {backend: {stage: {key: bounds([row[stage][key] for row in rows]) for key in fields}
                          for stage, fields in rows[0].items()} for backend, rows in metrics.items()}
-    return dict(matrix=matrix, summary=summary, raw=raw)
+    return dict(matrix=matrix, types=dict(host=type_host, client=type_client), summary=summary, raw=raw)
 
 
 def verify(feed, framework, output, calls, warmup, rounds):
@@ -197,7 +246,7 @@ def verify(feed, framework, output, calls, warmup, rounds):
     with output.open("x", encoding="utf-8") as stream:
         json.dump(evidence, stream, allow_nan=False, separators=(",", ":"))
         stream.write("\n")
-    print(f"Verified {framework} replay, measurements and multi-generation unload: {output}")
+    print(f"Verified {framework} replay, type corpus, measurements and multi-generation unload: {output}")
 
 
 if __name__ == "__main__":

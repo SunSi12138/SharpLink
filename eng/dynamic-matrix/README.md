@@ -1,4 +1,4 @@
-# 动态流故障重放和冷暖诊断
+# 动态流故障重放、类型互读和冷暖诊断
 
 在仓库的 .NET 11 SDK 下先构建当前提交的 Release 包。复用
 `v5-packages.yml` 的 `packaged-node-footprint` 作业已下载的 `artifacts/nuget` 即可。
@@ -30,6 +30,25 @@ python3 -B eng/verify-v5-matrix.py artifacts/nuget --framework net11.0 --output 
 - 另建 8 代 Emit 计划，每代在读者持有首项时关闭计划，再完整读完。
   保持解释视图存活，检查加载上下文的卸载通知及每代 Product 类型、程序集和上下文弱引用。
   成功要求三类存活数全为零。强制 GC 和故障重放均在计时进程之外。
+
+## RFC-520 类型互读
+
+`type-host` 和 `types` 在独立进程间使用同样的认证管道。生成器从 `ICatalog`
+生成静态代理、服务、Codec 和发现 Schema，解释器和完整 Emit 客户端通过远端发现绑定
+`EchoAsync`。每种目标框架运行相同的 12 组输入，单独记录在 `types` 中，不进入计时轮次。
+
+- 每个 Catalog 都包含两层字典，覆盖空串键、区分大小写的键、无值和空字典、
+  无值和存在的 `Listing?`，以及 null、零和非零库存。同一个 Guid 分别使用
+  CLR 混合序与可移植 UUID 网络序。
+- 同 ticks 的 Unspecified、Utc、Local 分别组合 `ImmutableArray<int>?`
+  的无值、default、空和含极值的非空数组。静态与 Emit 各回显 12 次。
+  UTF-8 JSON 回显前两种 Kind 共 8 次，核对 `null`、`{"$default":true}`、`[]` 与普通数组。
+  对 Local 要求发送前拒绝偏移时间（InvalidArgument），读原始 Local 字节也必须拒绝
+  （ProtocolViolation）。宿主精确核对 32 次业务调用。
+- `types.client.result.layouts` 保存所有发现节点的 WireShape 布局编号。
+  `rows` 保存各后端重编码响应的十六进制或 Local 拒绝结果。
+  Emit 读取静态响应的编码并将结果作为 RPC 入参，解释器和 Emit 也交叉解码。
+  Python 独立构造包含成员标签和逐项长度的完整向量，两种框架逐字节验证同一组期望值。
 
 ## 样本口径
 

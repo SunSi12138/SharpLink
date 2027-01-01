@@ -31,12 +31,15 @@ internal static partial class Matrix
         var ct = guard.Token;
         var pipe = args[1];
         object result;
-        if (args[0] == "profile")
+        if (args[0] == "type-host")
+            result = await TypeHost(pipe, ct);
+        else if (args[0] is "types" or "profile")
         {
             await using var client = Client(pipe);
             await client.StartAsync(ct);
             await using var peer = await client.OpenSessionAsync("out", ct);
-            result = await Profile(peer, args[2], int.Parse(args[3]), int.Parse(args[4]), ct);
+            result = args[0] == "types" ? await TypeCorpus(peer, ct)
+                : await Profile(peer, args[2], int.Parse(args[3]), int.Parse(args[4]), ct);
         }
         else
         {
