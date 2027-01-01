@@ -103,8 +103,11 @@ public sealed partial class NodeV5Tests
                 .WaitAsync(ct);
             Check(catalogs[0].Single().PublisherEpoch == server.PublisherEpoch &&
                 catalogs[1].Single().PublisherEpoch == client.PublisherEpoch, "A catalog reply crossed directions.");
-            Check(await rejected.Task.WaitAsync(ct) is { Code: SharpLinkErrorCode.ResourceExhausted,
-                DetailCode: SharpLinkErrorDetails.ResourceExhausted.AdmissionConcurrency },
+            Check(await rejected.Task.WaitAsync(ct) is
+            {
+                Code: SharpLinkErrorCode.ResourceExhausted,
+                DetailCode: SharpLinkErrorDetails.ResourceExhausted.AdmissionConcurrency
+            },
                 "The recursive request did not receive a remote business concurrency refusal.");
             Check(!upload.IsCompleted && reverse.ReservedStreamBytes == window &&
                 server.AdmissionSnapshot is { Active: 1, Queued: 0 } && client.AdmissionSnapshot is { Active: 1, Queued: 0 } &&

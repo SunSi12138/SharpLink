@@ -17,15 +17,15 @@ public sealed partial class NodeV5Tests
             .Gateway("local").AllowAnonymous("local")
             .ConfigureRuntime(runtime => runtime.UseTimeProvider(clock)).Build();
         await using var client = SharpLinkNode.CreateBuilder().Dial("hub", () => wire).AllowAnonymous("hub").Build();
-        await using var service = await server.CreateServiceAsync<INodeV5Counter>(new Counter(1),
+        await using var service = await server.CreateServiceAsync<INodeV5SessionProbe>(new SessionProbe(),
             Expose.On("api", "local"), ct);
         await Task.WhenAll(client.StartAsync(ct), server.StartAsync(ct));
         await using var session = await client.ConnectAsync("hub", ct);
         var entry = (await session.ListSchemasAsync(ct)).Single();
-        var contract = server.ResolveContract(typeof(INodeV5Counter)).Contract;
-        var add = contract.Methods.Single(method => method.Name == nameof(INodeV5Counter.Add));
+        var contract = server.ResolveContract(typeof(INodeV5SessionProbe)).Contract;
+        var probe = contract.Methods.Single(method => method.Name == nameof(INodeV5SessionProbe.ProbeAsync));
         var revision = service.Revision;
-        await using var held = await service.AcquireGatewayAsync("local", add.MethodId, new("local", null), ct);
+        await using var held = await service.AcquireGatewayAsync("local", probe.MethodId, new("local", null), ct);
 
         // An expiring subscriber used to trigger a clock callback after the
         // primary map was cleared but before the withdrawal receipt was stored.
