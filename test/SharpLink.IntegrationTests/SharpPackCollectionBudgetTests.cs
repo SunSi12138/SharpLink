@@ -63,8 +63,12 @@ public sealed class SharpPackCollectionBudgetTests
         using var writer = new PooledByteBufferWriter();
         var parcel = new PortableParcel
         {
-            Name = "茶", Data = [1, 2, 3], Numbers = new int[Limit - 2],
-            Tags = new() { ["a"] = "b" }, Rank = PortableRank.Priority, Limit = 7
+            Name = "茶",
+            Data = [1, 2, 3],
+            Numbers = new int[Limit - 2],
+            Tags = new() { ["a"] = "b" },
+            Rank = PortableRank.Priority,
+            Limit = 7
         };
         var value = new SharpPackBudgetEnvelope { Parcel = parcel, Tail = [42, 43] };
         var tuple = emit.Create(parcelIndex, parcel.Name, parcel.Data, parcel.Numbers, parcel.Tags,

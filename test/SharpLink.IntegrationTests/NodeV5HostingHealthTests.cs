@@ -86,7 +86,8 @@ public sealed partial class NodeV5Tests
         var checks = host.Services.GetRequiredService<HealthCheckService>();
         await using var target = await client.CreateTargetAsync("cluster", new(["hub"])
         {
-            RequiredScope = "read", RequiredContracts = [typeof(INodeV5Counter)]
+            RequiredScope = "read",
+            RequiredContracts = [typeof(INodeV5Counter)]
         }, ct);
         await target.WaitForReadyAsync(Timeout.InfiniteTimeSpan, ct);
         Check((await checks.CheckHealthAsync(ct)).Status == HealthStatus.Healthy && probes == 1,
