@@ -256,7 +256,7 @@ internal static partial class Program
             };
             var timeout = 30;
             DnsEndPoint? endpoint = null;
-            if (positional.Count != expected ||
+            if (positional.Count != expected || positional.Any(string.IsNullOrWhiteSpace) ||
                 (offline is not null && (command != "pull" || portableOnly ||
                     values.ContainsKey("--auth-env") || values.ContainsKey("--tls"))) ||
                 (values.ContainsKey("--assembly") && (command != "pull" || offline is not null)) ||

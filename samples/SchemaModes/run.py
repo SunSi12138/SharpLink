@@ -141,6 +141,12 @@ def exercise(work, options):
             with socket.socket() as unavailable:
                 unavailable.bind(("127.0.0.1", 0))
                 target = f"127.0.0.1:{unavailable.getsockname()[1]}"
+                for args in (("get", target, " "), ("pull", target, "\t"), ("call", target, "IStore", "  ")):
+                    invalid = subprocess.run([cli, *args, "--verbose"], cwd=work, env=rpc_env,
+                                             capture_output=True, text=True, timeout=30)
+                    if (invalid.returncode != 2 or invalid.stdout or "Invalid arguments." not in invalid.stderr
+                            or "Endpoint " in invalid.stderr):
+                        raise ValueError("Expected a blank selector to be rejected before connecting")
                 if "Endpoint unavailable." not in command("list", target=target, expect=3).stderr:
                     raise ValueError("Missing unavailable endpoint diagnostic")
 
