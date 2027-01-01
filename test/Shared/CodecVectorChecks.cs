@@ -31,23 +31,37 @@ internal static class CodecVectorChecks
             throw new InvalidDataException($"{name} failed a contiguous decode.");
         for (var split = 0; split <= expected.Length; split++)
         {
-            var first = new Segment(expected.AsMemory(0, split));
-            var last = first.Append(expected.AsMemory(split));
-            var sequence = new ReadOnlySequence<byte>(first, 0, last, last.Memory.Length);
+            var sequence = Split(expected, split);
             if (!Encode(codec.Deserialize(sequence)!).AsSpan().SequenceEqual(expected))
                 throw new InvalidDataException($"{name} failed at split {split}.");
         }
         for (var length = 0; length < expected.Length; length++)
-            Reject(expected.AsMemory(0, length));
+        {
+            var prefix = expected.AsMemory(0, length);
+            Reject(new ReadOnlySequence<byte>(prefix));
+            // Force the segmented header reader on every prefix long enough to split.
+            if (length > 1) Reject(Split(prefix, 1));
+        }
         byte[] trailing = [.. expected, 0];
-        Reject(trailing);
+        Reject(new ReadOnlySequence<byte>(trailing));
+        // A complete value in the first segment must not hide a trailing segment.
+        Reject(Split(trailing, expected.Length));
+        if (expected.Length > 1) Reject(Split(trailing, 1));
         return result;
 
-        void Reject(ReadOnlyMemory<byte> invalid)
+        static ReadOnlySequence<byte> Split(ReadOnlyMemory<byte> bytes, int offset)
         {
-            try { _ = codec.Deserialize(new ReadOnlySequence<byte>(invalid)); }
+            var first = new Segment(bytes[..offset]);
+            var last = first.Append(bytes[offset..]);
+            return new ReadOnlySequence<byte>(first, 0, last, last.Memory.Length);
+        }
+
+        void Reject(ReadOnlySequence<byte> invalid)
+        {
+            try { _ = codec.Deserialize(invalid); }
             catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.DataLoss) { return; }
-            throw new InvalidDataException($"{name} accepted {invalid.Length} bytes instead of {expected.Length}.");
+            throw new InvalidDataException(
+                $"{name} accepted {invalid.Length} bytes instead of {expected.Length} (first segment {invalid.FirstSpan.Length}).");
         }
     }
 
