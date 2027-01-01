@@ -234,10 +234,13 @@ public sealed partial class PeerSession
     {
         if (error is OperationCanceledException cancelled)
         {
-            if (token.IsCancellationRequested && !call.TimedOut)
-                return cancelled.CancellationToken == token ? cancelled : new OperationCanceledException(token);
+            // A reader can resume long after its linked token was cancelled.
+            // A fault that claimed the result first survives a later caller
+            // cancellation. Caller-first cancellation leaves the result cancelled.
             if (call.Failure is { } failure) error = failure;
             else if (call.TimedOut) error = Deadline();
+            else if (token.IsCancellationRequested)
+                return cancelled.CancellationToken == token ? cancelled : new OperationCanceledException(token);
             else if (_closed.IsCancellationRequested) error = call.Disconnected(error);
         }
         if (error is SharpLinkException { Code: SharpLinkErrorCode.RouteRetired }) RetireBinding(binding);
