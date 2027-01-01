@@ -104,3 +104,24 @@ Linux 另有 60 组客户端、服务端和内核记录。每组 4 个会话、8
 | [quic-ubuntu-24.04-net11.0](https://github.com/SunSi12138/SharpLink/actions/runs/53144318832/artifacts/18403392628) | 14/14 | `17a38f68b9e6f776f6cdfe40453159ceeb7b859afcfe422ffb2533bf133ae9cd` |
 | [quic-windows-2025-net10.0](https://github.com/SunSi12138/SharpLink/actions/runs/53144318832/artifacts/18403508649) | 14/14 | `6ebf0c977768a662e3092bac043eb1be6f317c328c4f26f3e4d343179f4668a4` |
 | [quic-windows-2025-net11.0](https://github.com/SunSi12138/SharpLink/actions/runs/53144318832/artifacts/18402304633) | 14/14 | `1eda7991e8fa0ee9f5ac9c9625a50f15bc1bfc82edb9e83b7f9583a74f90afa8` |
+
+## 后续完成的一小时长稳
+
+[Nightly 53142818315](https://github.com/SunSi12138/SharpLink/actions/runs/53142818315) 第 1 次尝试以 `69b8d2bd5ce2f737e2a80eaa2d7e71a63706eb3c` 运行。三项作业均成功，记录的实际时长均在各自的步骤时间内。离线核对工件 ZIP 的 SHA-256、提交、运行号与尝试号，再用该提交的 `eng/release_promotion.py` 中的 `hosted_soaks` 回放。
+
+| 传输 | 实际秒数 | 成功 | 预期失败 | 意外失败 | 未观察到的任务异常 | 重启 |
+|---|---:|---:|---:|---:|---:|---:|
+| [TCP](https://github.com/SunSi12138/SharpLink/actions/runs/53142818315/job/164564221355) | 3,600.2503126 | 44,261,066 | 8,989,731 | 0 | 0 | 59 |
+| [共享内存](https://github.com/SunSi12138/SharpLink/actions/runs/53142818315/job/164564221397) | 3,600.2505077 | 45,172,499 | 9,183,201 | 0 | 0 | 59 |
+
+两种传输各有六类操作。均通过内存采样核对，排空后活动连接、活动调用、待处理请求、活动流和发送队列字节均为 0。客户端和服务端错误列表均为空。
+
+[生成 ABI 动态模块](https://github.com/SunSi12138/SharpLink/actions/runs/53142818315/job/164564221362) 运行 3,602 秒。按发现清单逐进程回放 265 轮、2,650 个进程，包含 26,500 次客户端注册替换、265 次先发布新路由再排空旧代、1,325 次流退出、265 次拒绝注册和 530 次框架引用卸载。
+
+| 工件 ID | ZIP SHA-256 |
+|---|---|
+| 18405357764 | `b50fe54b64b8552e1903cd15d649352a09aca1e6711f692461db4bd2c142d94a` |
+| 18405208268 | `c129268d530bac682a9a8b8fab8b300b20e1620adf1a9465b043d91a23ac1b94` |
+| 18406310442 | `75d27a912f9fb071db613f8c53b69e5f31bea151c9604ad6a9adcec6532eaa51` |
+
+此次选择一小时长稳，常规混沌作业跳过。这三项与 RC 单进程 Node 混合负载各有独立门禁，不能相互替代或折算时长。
