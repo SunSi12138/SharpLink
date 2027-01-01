@@ -11,6 +11,8 @@ TRANSPORTS = ("tcp", "named-pipe")
 MODES = ("raw", "requests", "responses", "both", "random", "small")
 ROUNDS, WARMUP, SAMPLES = 5, 16, 128
 HEADER = {"commit", "runtime", "cores", "serverGc", "profile", "warmupPerRow", "samplesPerRow", "rows"}
+PROVENANCE = {"serverCommit", "providerCommit", "serverSha256", "providerSha256",
+              "run", "attempt", "startedMs", "completedMs"}
 METRICS = ("requestBytes", "responseBytes", "cpuMilliseconds", "allocatedBytes", "p50Us", "p99Us", "maxUs")
 ROW = {"transport", "round", "position", "callback", "mode", "payloadBytes", "validated",
        "encodedRequests", "encodedResponses", "sortedUs", *METRICS}
@@ -63,11 +65,21 @@ def check_row(row, transport, r, position, callback, mode):
         require(nonnegative(row[key]) and row[key] == samples[index], where + " " + key)
 
 
-def replay(raw, sha):
+def replay(raw, sha, *, framework="net10.0"):
     data = json.loads(raw, object_pairs_hook=unique)
-    require(type(data) is dict and set(data) == HEADER, "header")
+    require(type(data) is dict and set(data) in (HEADER, HEADER | PROVENANCE), "header")
+    if "serverCommit" in data:
+        require(data["serverCommit"] == data["providerCommit"] == sha, "assembly revisions")
+        require(all(type(data[key]) is str and re.fullmatch("[0-9a-f]{64}", data[key])
+                    for key in ("serverSha256", "providerSha256")), "assembly digests")
+        require(integer(data["startedMs"], 1) and integer(data["completedMs"], data["startedMs"] + 1),
+                "process window")
+        ids = data["run"], data["attempt"]
+        require(ids == (None, None) or all(type(v) is str and re.fullmatch("[1-9][0-9]*", v) for v in ids),
+                "run and attempt")
     require(re.fullmatch("[0-9a-f]{40}", sha) and sha != "0" * 40 and data["commit"] == sha, "commit")
-    require(type(data["runtime"]) is str and re.fullmatch(r"10\.0\.[0-9]+", data["runtime"])
+    require(framework in ("net10.0", "net11.0") and type(data["runtime"]) is str
+            and re.fullmatch(re.escape(framework[3:]) + r"\.[0-9]+", data["runtime"])
             and integer(data["cores"], 1) and type(data["serverGc"]) is bool, "runtime")
     require(data["profile"] == "zstd-rfc8878-w23-checksum/v1"
             and integer(data["warmupPerRow"]) and data["warmupPerRow"] == WARMUP
@@ -98,9 +110,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path)
     parser.add_argument("--sha", required=True, help="expected full commit from the measured checkout")
+    parser.add_argument("--framework", choices=("net10.0", "net11.0"), default="net10.0")
     args = parser.parse_args()
     try:
-        result = replay(args.input.read_bytes(), args.sha)
+        result = replay(args.input.read_bytes(), args.sha, framework=args.framework)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     print(json.dumps(result, indent=2, allow_nan=False))

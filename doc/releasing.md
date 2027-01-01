@@ -36,6 +36,7 @@ python3 eng/verify-public-api.py "$packages" --audit-hashes "$origin/packages.sh
    - 用例变更后，在 Release 构建完成的仓库根目录运行 `python3 -B eng/release_tests.py discover artifacts/new-discovery`，指定全新目录。比较新旧清单中的 `uid` 与 `displayName` 后，再评审并更新 [各套件的发现数和摘要](../eng/release-tests.json)，计数包括上述探针。CI 不会自动刷新基线。离线复核可将同一工件解压到新目录，指定原始 `GITHUB_SHA`、`GITHUB_RUN_ID`、`GITHUB_RUN_ATTEMPT`、`RUNNER_OS` 后运行 `python3 -B eng/release_tests.py check <目录>`，脚本会重算并核对已有收据。
 3. 打包 12 个库和对应的符号，核对版本、依赖、仓库提交、XML 文档、portable PDB 和 SDK 内的生成器。`SharpLink.Cli` 单独打包为 .NET 工具。从 `sharplink-cli` 工件取工具包，与同次 `pack` 给出的 SHA-256 比对。按 [CLI 验收说明](cli.md)执行隔离安装、拉取和重新编译。
 4. 使用空 NuGet 缓存执行 `SharpLink.PackageSmoke` 和 `python3 -B eng/verify-v5-consumers.py artifacts/nuget`，避免项目引用或开发机缓存掩盖缺包。
+   - Linux 的 `v5-package-measurements` 必须分别通过 net10.0 和 net11.0 的[同批压缩与部署测量](../eng/perf/v5/README.md#同批候选包的压缩与部署测量)。每格保留 `measurements-<TFM>-<运行编号>-<尝试次数>`。只读演练、批准后的复核和发布确认均使用所选标签验证的原始工件。核对冻结包摘要和压缩探针实际加载的 DLL，重算 120 组压缩样本与三种拓扑在两种发布方式下的体积，逐项比对归档结果。缺件、错批、运行或步骤时间不匹配均阻断晋升。
 5. 在支持的平台执行独立进程 SharedMemory NativeAOT 验证。`interop-smoke` 在 Linux 上另验同连接双向回调、NativeAOT 动态客户端、Python 与 Node.js 对托管和原生网关的调用。
    - 发布门禁还直接运行以实际包发布的 NativeAOT 消费者：三个桌面平台验证 TCP，Linux 加验 SharedMemory。两端清单必须与同一条认证连接的本地注册一致；静态代理须在正常拒绝动态注册后继续可用。运行记录保留在各平台的 `packaged-trim` 工件中。
 6. 以下三项必需长稳在 GitHub Actions 托管 Linux 上运行。对同一冻结 SHA 手动运行 [Nightly Regression](../.github/workflows/nightly.yml)，同时设置 `release_soak: true` 和 `release_soak_1h: true`，核对三份工件中的提交和实际时长：

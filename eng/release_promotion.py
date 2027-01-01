@@ -112,6 +112,7 @@ def cells(label):
                                      "codec-mobile-evidence / desktop-reference", "codec-mobile-evidence / summary")] +
             [("codec-mobile-evidence / ios-coreclr", "ios-simulator-arm64"),
              ("codec-mobile-evidence / ios-coreclr", "ios-simulator-x64")] +
+            [("v5-package-measurements", tfm) for tfm in INVENTORY["TARGETS"]] +
             [("v5-consumers", f"{host}, {tfm}") for host in ("ubuntu-24.04", "windows-2025")
              for tfm in ("net10.0", "net11.0")] +
             [(job, host) for job, hosts in (
@@ -127,7 +128,7 @@ def matrix(label, jobs):
     for name, axis in cells(label):
         def matches(job):
             key, _, axes = job["name"].partition(" (")
-            if name == "v5-consumers":
+            if name in ("v5-consumers", "v5-package-measurements"):
                 return job["name"] == f"{name} ({axis})"
             return key == name and (not axis or axis in axes.rstrip(")").split(", "))
 
@@ -281,6 +282,7 @@ def verify_evidence(root, env):
     observed = batch(root, version, commit, env["VALIDATION_RUN"], attempts["validation"],
                      original["files"][-1]["sha256"])
     require(original == observed, "Batch differs from the original validation run")
+    runpy.run_path(str(HERE / "release_measurements.py"))["verify_release"](root, observed, validation_jobs)
     return observed
 
 

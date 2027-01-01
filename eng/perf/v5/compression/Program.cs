@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.IO.Pipelines;
 using System.Net;
+using System.Reflection;
+using System.Security.Cryptography;
 using System.Text.Json;
 using SharpLink.Abstractions;
 using SharpLink.Compression.Zstd;
@@ -75,6 +77,7 @@ internal static class Program
     private static async Task Main(string[] args)
     {
         if (args.Length != 1) throw new ArgumentException("Specify the JSON output path.");
+        var startedMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         using var guard = new CancellationTokenSource(TimeSpan.FromMinutes(4));
         var rows = new List<object>();
         foreach (bool pipe in new[] { false, true })
@@ -82,6 +85,14 @@ internal static class Program
         var result = new
         {
             commit = Environment.GetEnvironmentVariable("GITHUB_SHA"),
+            serverCommit = Revision(typeof(SharpLinkNode).Assembly),
+            providerCommit = Revision(typeof(SharpLinkZstdCompressionProvider).Assembly),
+            serverSha256 = Digest(typeof(SharpLinkNode).Assembly),
+            providerSha256 = Digest(typeof(SharpLinkZstdCompressionProvider).Assembly),
+            run = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
+            attempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
+            startedMs,
+            completedMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
             runtime = Environment.Version.ToString(),
             cores = Environment.ProcessorCount,
             serverGc = System.Runtime.GCSettings.IsServerGC,
@@ -92,6 +103,12 @@ internal static class Program
         };
         await File.WriteAllTextAsync(args[0], JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }), guard.Token);
     }
+
+    private static string? Revision(Assembly assembly) =>
+        assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+').Last();
+
+    private static string Digest(Assembly assembly) =>
+        Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(assembly.Location)));
 
     private static async Task RunAsync(bool pipe, List<object> rows, CancellationToken ct)
     {

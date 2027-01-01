@@ -12,6 +12,7 @@ import runpy
 import shutil
 import subprocess
 import tempfile
+import time
 
 from package_inventory import TARGETS, consumer_config
 
@@ -69,14 +70,16 @@ def publish(root, role, framework, aot, rid, feed, version, env):
     binary = output / ("Consumer.exe" if rid.startswith("win-") else "Consumer")
     if not binary.is_file() or (output / "Consumer.dll").exists() == aot:
         raise ValueError(f"Unexpected publish layout at {output}")
-    deployed = sum(path.stat().st_size for path in output.rglob("*") if path.is_file() and
-                   path.suffix not in (".dbg", ".pdb") and not any(p.endswith(".dSYM") for p in path.parts))
+    files = {path.relative_to(output).as_posix(): path.stat().st_size for path in output.rglob("*")
+             if path.is_file() and path.suffix not in (".dbg", ".pdb")
+             and not any(p.endswith(".dSYM") for p in path.parts)}
     graph = {name: spec.get("dependencies", {}) for name, spec in assets["targets"][f"{framework}/{rid}"].items()}
-    return binary, {"deployedBytesExcludingSymbols": deployed, "dependencies": graph,
+    return binary, {"deployedBytesExcludingSymbols": sum(files.values()), "files": files, "dependencies": graph,
                     "executableSha256": hashlib.sha256(binary.read_bytes()).hexdigest()}
 
 
 def measure(feed, version, framework, output):
+    started = time.time_ns() // 1_000_000
     rid = TRIM["native_rid"]()
     feed = feed.resolve(strict=True)
     packages = {}
@@ -102,6 +105,8 @@ def measure(feed, version, framework, output):
                               "withCallback": asyncio.run(call(binaries["bidirectional"], binaries["bidirectional"]))}
     if any(TRIM["digest"](feed / name).hex() != record["sha256"] for name, record in packages.items()):
         raise ValueError("The package batch changed during measurement")
+    evidence.update(run=os.environ.get("GITHUB_RUN_ID"), attempt=os.environ.get("GITHUB_RUN_ATTEMPT"),
+                    startedMs=started, completedMs=time.time_ns() // 1_000_000)
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("x", encoding="utf-8") as file:
         json.dump(evidence, file, indent=2)

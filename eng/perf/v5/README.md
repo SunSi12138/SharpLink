@@ -88,3 +88,15 @@ RFC-529 探针使用真实 Zstd 提供程序，分别在 TCP 回环和命名管�
 探针分别统计双端 PipeWriter 接收的协议字节，包含帧头，不含底层 TCP、IP 或管道开销。CPU 和分配包含同一进程的两端，延迟包含逐字节核对。输出保留每轮全部延迟样本、压缩方向和字节数。任何回显不一致、计数与线长不符或残留解码占用都会失败。此探针只验证同一候选内的方向性行为，不参与跨版本汇总。
 
 V5 会话作业核对检出提交与工作流 SHA，将 `compression.json` 和带原始文件 SHA-256 的 `compression-replay.json` 一起保存至 `v5-integration-results`。复核下载的工件时，给 `--sha` 传入受信任的实际检出提交全长 SHA（PR 作业通常是临时合并提交）。脚本逐行核对 120 行的轮换顺序、回显验证次数、两端编码次数及协议字节与载荷字节的大小关系，从每行 128 个有序样本重算 P50、P99 和最大值，分别取 24 组的五轮中位数。CPU、分配和协议字节均为单轮总量。回显内容和解码预算归零由探针现场断言，归档文件无法独立重放这两项。
+
+### 同批候选包的压缩与部署测量
+
+Release Gate 的 `v5-package-measurements` 在 Linux x64 分开运行 net10.0 和 net11.0。两格都按 `pack` 输出的工件 ID 下载同一批库和符号。采集入口是 [release_measurements.py](../../release_measurements.py)，只在验证阶段执行。它核验检出 SHA、包的版本与仓库提交，在临时目录和隔离 NuGet 缓存中还原消费者，核对实际还原图和包内容，测量结束后重新检查全部库和符号的摘要。产品不再编译或打包。
+
+每个 `measurements-<TFM>-<运行编号>-<尝试次数>` 工件包含三份文件。
+
+- `compression.json` 保存上述 120 行原始样本。应用直接引用同批 `SharpLink.Core` 和 `SharpLink.Compression.Zstd`，另记录实际加载的 Server、Zstd 程序集的提交与 SHA-256。晋升时直接读取冻结包中对应 TFM 的 DLL 复核。单独查看压缩样本可用 `python3 -B eng/perf/v5/compression/replay.py compression.json --framework net11.0 --sha "$sha"`，.NET 10 使用 `--framework net10.0`。
+- `footprint.json` 保存只引用 `SharpLink.Core` 的纯出站、纯入站和双向消费者在未裁剪自包含及 NativeAOT 下的依赖图、可执行文件摘要和逐文件大小，排除调试符号。每种发布方式各启动一对出站与入站进程，再启动一对双向进程。记录建立会话后的首次 TCP 调用时间和两端工作集，后一组的首次调用包括一次回调。单次工作集读数不代表峰值。
+- `replay.json` 含两份原始文件的 SHA-256、压缩统计量、逐应用部署字节合计、首次调用与工作集读数，以及完整库包和符号包摘要。晋升按已核验的冻结清单复算，要求两个探针的运行编号、尝试次数和时间窗都匹配各自的成功步骤。文件清单可以复算体积，进程读数和现场断言只能核对原始记录，不能在晋升时重新运行消费者。
+
+离线负例使用合成样本，运行 `python3 -B -m unittest eng.tests.test_v5_compression eng.tests.test_release_measurements`。这些样本、旧版缺少来源字段的压缩记录和 PR 会话作业的工件都不能替代标签验证工件。这两项诊断不参与 v3.3.0 的跨版本对比。
