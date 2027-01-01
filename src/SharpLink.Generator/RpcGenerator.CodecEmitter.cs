@@ -176,6 +176,10 @@ public partial class RpcGenerator
         internal Dictionary<string, EquatableArray<CollectionBinding>> Bindings { get; } = new(StringComparer.Ordinal);
     }
 
+    private static string CollectionBindingName(string payloadType, string codecLookupType) =>
+        payloadType.EndsWith("?", StringComparison.Ordinal) && !codecLookupType.EndsWith("?", StringComparison.Ordinal)
+            ? payloadType.Substring(0, payloadType.Length - 1) : payloadType;
+
     private static string GetCodecResolveExpression(
         string providerExpression,
         string payloadType,
@@ -188,8 +192,7 @@ public partial class RpcGenerator
         var resolved = $"{providerExpression}.GetCodec<{payloadType}>()";
         if (bind && concreteCodecTypes is ConcreteCodecTypes map && map.Bindings.TryGetValue(codecLookupType, out var uses))
         {
-            var display = payloadType.EndsWith("?", StringComparison.Ordinal) && !codecLookupType.EndsWith("?", StringComparison.Ordinal)
-                ? payloadType.Substring(0, payloadType.Length - 1) : payloadType;
+            var display = CollectionBindingName(payloadType, codecLookupType);
             for (var i = 0; i < uses.Length; i++)
             {
                 if (uses[i].DisplayType != display)

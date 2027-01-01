@@ -15,7 +15,7 @@ public partial class RpcAnalyzerTests
     [Arguments("Order", "int", "public sealed class Order { [SharpLink.Sdk.RpcMember(1)] public string[] Items { get; set; } = []; }")]
     public void NestedCollectionUseSiteChangesOnlyReachableBindings(string argument, string response, string dto)
     {
-        string Create(bool nullable, bool discoverable)
+        string Create(bool nullable, bool discoverable, bool staticOnly = false)
         {
             var definition = $$"""
                 #nullable enable
@@ -24,8 +24,8 @@ public partial class RpcAnalyzerTests
                 {{(discoverable ? "[SharpLink.Abstractions.SharpLinkDiscoverable]" : "")}}
                 public interface IOrders : SharpLink.Sdk.IService
                 {
-                    ValueTask<{{response}}> Read({{argument}} items, CancellationToken ct);
-                    ValueTask<int> Ping(int value, CancellationToken ct);
+                    ValueTask<{{response}}> Read({{(staticOnly ? "decimal price, " : "")}}{{argument}} items, CancellationToken ct);
+                    ValueTask<int> Ping({{(staticOnly ? "decimal price, string?[] names" : "int value")}}, CancellationToken ct);
                 }
                 """;
             if (nullable) definition = definition.Replace("string[]", "string?[]", System.StringComparison.Ordinal);
@@ -45,6 +45,17 @@ public partial class RpcAnalyzerTests
         Ensure(Signature(relaxed, "Read") == Signature(hidden, "Read") &&
             ExtractGeneratedRpcAssemblyHash(relaxed) == ExtractGeneratedRpcAssemblyHash(hidden),
             "Publishing discovery metadata changed the static assembly identity.");
+
+        // Decimal has a static codec but no discovery layout. A shared nullable
+        // array on Ping must remain stable even if Read acquires a strict view.
+        var staticStrict = Create(false, false, staticOnly: true);
+        var staticRelaxed = Create(true, false, staticOnly: true);
+        Ensure(ExtractGeneratedMethodId(staticStrict, "Read") == ExtractGeneratedMethodId(staticRelaxed, "Read") &&
+            Signature(staticStrict, "Read") != Signature(staticRelaxed, "Read") &&
+            ExtractGeneratedRpcAssemblyHash(staticStrict) != ExtractGeneratedRpcAssemblyHash(staticRelaxed),
+            "A static-only scalar hid the collection policy of its method.");
+        Ensure(Signature(staticStrict, "Ping") == Signature(staticRelaxed, "Ping"),
+            "A shared nullable collection took on another method's static binding.");
 
         static string Signature(string source, string name) => CSharpSyntaxTree.ParseText(source).GetRoot()
             .DescendantNodes().OfType<ObjectCreationExpressionSyntax>()

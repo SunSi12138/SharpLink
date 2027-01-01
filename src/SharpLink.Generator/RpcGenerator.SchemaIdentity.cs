@@ -17,26 +17,26 @@ public partial class RpcGenerator
                 ? AnalyzeSharpPackIntegration(_compilation, _cancellationToken)
                 : SharpPackIntegrationAnalysisResult.Empty;
             var shapes = ImmutableArray.CreateBuilder<MethodShape>();
+            var builder = new SchemaBuilder(generation, integration, _cancellationToken, identityOnly: true);
             foreach (var symbol in _schemaContracts.OrderBy(static type => GetTypeName(type), StringComparer.Ordinal))
             {
                 if (!InheritsIService(symbol) || HasInvalidRpcMethod(symbol)) continue;
                 var contract = BindFinalCodecSelections(CreateInterfaceModel(symbol), generation)!;
                 var index = 0;
-                SchemaBuilder? builder = null;
                 foreach (var member in GetContractMethods(symbol))
                 {
                     _cancellationToken.ThrowIfCancellationRequested();
                     var method = contract.Methods[index++];
                     try
                     {
-                        builder ??= new SchemaBuilder(generation, integration, _cancellationToken);
                         shapes.Add(builder.DescribeShape(contract.Hash, method, member));
                     }
                     catch (SchemaError)
                     {
-                        // Opaque codecs still bind by their binary identity. Discovery
-                        // reports its normal diagnostic for unsupported declarations.
-                        builder = null;
+                        // A static-only payload (e.g. decimal) can occur alongside
+                        // a generated collection, including inside the same DTO.
+                        if (builder.DescribeCollectionPolicy(contract.Hash, method) is { } policy)
+                            shapes.Add(policy);
                     }
                 }
             }
@@ -62,6 +62,53 @@ public partial class RpcGenerator
     private sealed partial class SchemaBuilder
     {
         private readonly Dictionary<(int, bool), string> _typeShapes = [];
+
+        private Dictionary<string, CollectionBinding>? _bindings;
+        private readonly Dictionary<string, string> _policies = new(StringComparer.Ordinal);
+
+        internal MethodShape? DescribeCollectionPolicy(long contract, RpcMethodModel method)
+        {
+            // A failed schema walk may have left unfinished indices. Keep the
+            // compilation's final codec lookup tables and discard the partial DAG.
+            _types.Clear();
+            _indices.Clear();
+            _enums.Clear();
+            _typeShapes.Clear();
+            _nesting = 0;
+
+            _bindings ??= _factories.Values.SelectMany(static codec => codec.CollectionBindings)
+                .ToDictionary(static use => use.DisplayType, StringComparer.Ordinal);
+            if (_bindings.Count == 0) return null;
+            var parts = new List<string>();
+            foreach (var parameter in method.Parameters)
+            {
+                if (parameter.IsControl) continue;
+                parts.Add(parameter.IsStream
+                    ? Root(parameter.DisplayStreamItemType!, parameter.StreamItemType!)
+                    : Root(parameter.DisplayType, parameter.Type));
+            }
+            if (!method.IsVoid)
+                parts.Add(Root(GetResponseType(method), GetResponseCodecLookupType(method)));
+            if (parts.All(static part => part.Length == 0)) return null;
+            parts.Insert(0, "static-collection-policy/v1");
+            var digest = Hashing.GetSemanticHash(parts.ToArray()).ToHex();
+            return new MethodShape(contract, method.Hash, digest, digest);
+
+            string Root(string display, string type) => Policy(CollectionBindingName(display, type));
+
+            // Bind only enforced null checks. Neither the local binding ordinal
+            // nor a nullable sibling introduced by another method is semantic.
+            string Policy(string display)
+            {
+                if (_policies.TryGetValue(display, out var known)) return known;
+                if (!_bindings.TryGetValue(display, out var use)) return "";
+                var children = use.Children.Select(Policy).ToList();
+                if (!use.RejectNull && children.All(static part => part.Length == 0))
+                    return _policies[display] = "";
+                children.Insert(0, use.RejectNull ? "1" : "0");
+                return _policies[display] = Hashing.GetSemanticHash(children.ToArray()).ToHex();
+            }
+        }
 
         internal MethodShape DescribeShape(long contract, RpcMethodModel method, IMethodSymbol symbol)
         {

@@ -19,13 +19,15 @@ public partial class RpcGenerator
         private readonly List<Node> _types = [];
         private readonly Dictionary<(string Name, bool SharpPack, bool GeneratedNullable), int> _indices = [];
         private readonly List<(int Index, INamedTypeSymbol Type)> _enums = [];
+        private readonly bool _identityOnly;
         private int _nesting;
 
         internal SchemaBuilder(
             DtoGenerationResult generation,
             SharpPackIntegrationAnalysisResult sharpPack,
-            CancellationToken cancellation)
+            CancellationToken cancellation, bool identityOnly = false)
         {
+            _identityOnly = identityOnly;
             _cancellation = cancellation;
             _hashes = generation.CodecHashes.ToDictionary(static item => item.TypeName,
                 static item => new RpcHashValue(item.High, item.Low), StringComparer.Ordinal);
@@ -45,7 +47,9 @@ public partial class RpcGenerator
 
         private int Add(Node node)
         {
-            if (_types.Count >= 512)
+            // The discovery document budget must not depend on the number or
+            // order of methods previously visited for static identity.
+            if (!_identityOnly && _types.Count >= 512)
                 throw new SchemaError("the schema exceeds 512 types");
 
             var depth = 1;
