@@ -1,5 +1,4 @@
 using System.IO.Pipelines;
-using SharpLink.UnitTests.Runtime;
 
 namespace SharpLink.IntegrationTests;
 
@@ -10,7 +9,7 @@ public sealed partial class NodeV5Tests
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
-        var clock = new ManualTimeProvider();
+        var clock = new InboundBudgetClock();
         var requests = new Pipe();
         var replies = new Pipe();
         await using var remote = new DrainPipe(replies, requests);
@@ -32,14 +31,36 @@ public sealed partial class NodeV5Tests
         var deadline = TimeSpan.FromMilliseconds(500);
         await wire.WriteAsync(4, 1, 1, [.. I64(0x1000001), .. I64(deadline.Ticks), 0, 0, .. I32(1)]);
         while (Volatile.Read(ref activated) == 0) await Task.Delay(1, ct);
-        await wire.WriteAsync(4, 1, 2, [.. I64(0x1000001), .. I64(100_000_000), 0, 0, .. I32(1)]);
-        await wire.WriteAsync(14, 1, 1, [42]);
-        (await wire.ReadAsync(15, 1, 1)).End([42]);
+
+        // A Pong confirms reader progress, not admission on a separate
+        // dispatch worker. Force both orderings without advancing the budget.
+        var preparing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var resume = new ManualResetEventSlim();
+        clock.Creating = (_, _) =>
+        {
+            preparing.TrySetResult();
+            resume.Wait(ct);
+        };
+        try
+        {
+            await wire.WriteAsync(4, 1, 2, [.. I64(0x1000001), .. I64(100_000_000), 0, 0, .. I32(1)]);
+            await preparing.Task.WaitAsync(ct);
+            await wire.WriteAsync(14, 1, 1, [42]);
+            (await wire.ReadAsync(15, 1, 1)).End([42]);
+            Check(node.AdmissionSnapshot is { Active: 1, Queued: 0, IdentityPartitions: 1 } &&
+                activated == 1 && unread.Produced == 0 && unread.Released == 0,
+                "Control traffic could not progress independently of admission.");
+        }
+        finally { resume.Set(); }
+
+        while (node.AdmissionSnapshot.Queued != 1) await Task.Delay(1, ct);
+        await wire.WriteAsync(14, 1, 2, [43]);
+        (await wire.ReadAsync(15, 1, 2)).End([43]);
         Check(node.AdmissionSnapshot is { Active: 1, Queued: 1, IdentityPartitions: 1 } &&
             activated == 1 && unread.Produced == 0 && unread.Released == 0,
             "The unread stream advanced, lost its lease or blocked control traffic.");
 
-        clock.Advance(deadline);
+        clock.Time.Advance(deadline);
         (await wire.ReadAsync(5, 1, 1)).End([.. I32((int)SharpLinkErrorCode.DeadlineExceeded), 0, 0, 0, 0]);
         while (Volatile.Read(ref activated) != 2) await Task.Delay(1, ct);
         Check(unread.Produced == 0 && unread.Released == 1 && next.Produced == 0 &&
