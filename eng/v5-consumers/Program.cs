@@ -63,12 +63,27 @@ if (!created.Succeeded || created.Value is not { } target) throw new InvalidOper
 await target.WaitForReadyAsync(TimeSpan.FromSeconds(10), token);
 if ((await health.CheckHealthAsync(token)).Status != HealthStatus.Healthy || probeCalls != 1)
     throw new InvalidOperationException("The packaged probe failed.");
+var initial = new RpcChangeRevision(listener.PublisherEpoch, target.RegistrationId, target.Revision);
 var conflict = await target.TryReplaceAsync(new([]), TimeSpan.FromSeconds(3), target.Revision + 1, token);
-if (conflict.Code != RpcChangeCode.Conflict || !target.Status.IsReady)
+if (conflict.Code != RpcChangeCode.Conflict || target.RevisionStamp != initial || !target.Status.IsReady)
     throw new InvalidOperationException("Stale replacement changed the target.");
+foreach (var foreign in new[]
+{
+    initial with { PublisherEpoch = Guid.NewGuid() },
+    initial with { RegistrationId = Guid.NewGuid() },
+})
+{
+    var rejected = await target.TryRefreshAsync(
+        _ => throw new InvalidOperationException("Foreign refresh ran the resolver."),
+        TimeSpan.FromSeconds(3), expectedChange: foreign, cancellationToken: token);
+    if (rejected.Code != RpcChangeCode.Conflict || rejected.Value != null ||
+        target.RevisionStamp != initial || !target.Status.IsReady)
+        throw new InvalidOperationException("A foreign condition changed the target.");
+}
 var refresh = await target.TryRefreshAsync(_ => ValueTask.FromResult(new NodeTargetResolution(1, new([]))),
-    TimeSpan.FromSeconds(3), token);
-if (refresh.Value is not { } published || target.Status.IsReady)
+    TimeSpan.FromSeconds(3), expectedChange: initial, cancellationToken: token);
+if (refresh.Value is not { } published || published.RevisionStamp != target.RevisionStamp ||
+    published.Revision != initial.Revision + 1 || target.Status.IsReady)
     throw new InvalidOperationException("Empty resolution did not retire the old pool.");
 await published.Retirement.WaitAsync(token);
 var withdrawn = await health.CheckHealthAsync(token);
@@ -78,18 +93,27 @@ if (withdrawn.Entries["echo-ready"].Status != HealthStatus.Healthy ||
 
 // A fresh session can be ready for ordinary calls without permission to run probes.
 Volatile.Write(ref allowProbe, false);
+long? expectedRevision = published.Revision;
 var restored = await target.TryReplaceAsync(new(["out"]) { RequiredContracts = [typeof(IEcho)] },
-    TimeSpan.FromSeconds(10), published.Revision, token);
-if (restored.Value is not { } replacement) throw new InvalidOperationException("Target pool was not restored.");
+    TimeSpan.FromSeconds(10), expectedRevision: expectedRevision, cancellationToken: token);
+if (restored.Value is not { } replacement || replacement.RevisionStamp != target.RevisionStamp)
+    throw new InvalidOperationException("Target pool was not restored.");
 await target.WaitForReadyAsync(TimeSpan.FromSeconds(10), token);
+var stale = await target.TryRemoveAsync(published.RevisionStamp, token);
+if (stale.Code != RpcChangeCode.Conflict || stale.Value != null || target.RevisionStamp != replacement.RevisionStamp)
+    throw new InvalidOperationException("A stale receipt withdrew the replacement.");
 var denied = await health.CheckHealthAsync(token);
 if (denied.Entries["echo-ready"].Status != HealthStatus.Healthy ||
     !Equals(denied.Entries["echo-probe"].Data["stage"], "probe") || probeCalls != 2 ||
     await target.GetProxy<IEcho>().EchoAsync(29, token) != 29)
     throw new InvalidOperationException("The probe permission changed ordinary call readiness.");
-var removed = await target.TryRemoveAsync(replacement.Revision, token);
-if (removed.Value is not { } receipt || receipt.RegistrationId != target.RegistrationId)
+var removed = await target.TryRemoveAsync(expectedChange: replacement.RevisionStamp, cancellationToken: token);
+if (removed.Value is not { } receipt || receipt.RegistrationId != target.RegistrationId ||
+    receipt.RevisionStamp != target.RevisionStamp)
     throw new InvalidOperationException("Hosted target returned an invalid withdrawal receipt.");
+// A positional default must still bind to the nullable numeric overload.
+if ((await target.TryRemoveAsync(default, token)).Value != receipt)
+    throw new InvalidOperationException("Repeated withdrawal lost its receipt.");
 await receipt.Retirement.WaitAsync(token);
 #else
 #if QUIC
