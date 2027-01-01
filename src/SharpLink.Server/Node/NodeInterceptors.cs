@@ -144,6 +144,14 @@ internal sealed partial class PeerChannel
             : chain.InvokeAsync<TRequest, TResponse, Terminal<TRequest, TResponse>>(request, context, terminal);
     }
 
+    // Only the terminal knows which metadata the last Around stage forwarded.
+    // Keep the transport's private observation off the item context.
+    private static TStreams InterceptInputs<TStreams>(TStreams streams, NodePipeline pipeline,
+        SharpLinkUnaryCallContext context, SharpLinkMetadata? headers) where TStreams : struct, IRpcClientStreamWriter
+        => context.Method.HasClientStreams && pipeline.Chain is { HasRequestMessages: true } chain
+            ? streams.WithRequestInterceptors<TStreams>(chain, context.WithMetadata(headers?.RequestOnly))
+            : streams;
+
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<TResponse> ScalarAsync<TRequest, TResponse, TStreams>(RpcMethodDescriptor method, RpcDeadline deadline,
         TRequest request, IRpcCodec<TRequest> codec, IRpcCodec<TResponse>? response, TStreams streams,
@@ -183,8 +191,6 @@ internal sealed partial class PeerChannel
     {
         var context = new SharpLinkUnaryCallContext(method,
             new(null, null, metadata, deadline, Node.Clock), budget.Token);
-        if (method.HasClientStreams && pipeline.Chain!.HasRequestMessages)
-            streams = streams.WithRequestInterceptors<TStreams>(pipeline.Chain, context);
         return budget.RunAsync(() => Intercept<TRequest, TResponse>(pipeline.Chain, request, codec, context, Send));
 
         ValueTask<TResponse> Send(TRequest value, SharpLinkMetadata? headers)
@@ -192,8 +198,9 @@ internal sealed partial class PeerChannel
             budget.Check();
             try
             {
-                var pending = SendScalarAsync(method, deadline, value, codec, response, streams, headers, budget.Token, pipeline, trace,
-                    budget);
+                var inputs = InterceptInputs(streams, pipeline, context, headers);
+                var pending = SendScalarAsync(method, deadline, value, codec, response, inputs, headers, budget.Token,
+                    pipeline, trace, budget);
                 return trace?.Failure is { } progress && !pending.IsCompletedSuccessfully
                     ? ObserveNextAsync(pending, progress) : pending;
             }
@@ -314,8 +321,6 @@ internal sealed partial class PeerChannel
         try
         {
             var context = new SharpLinkUnaryCallContext(method, new(null, null, metadata, deadline, Node.Clock), budget.Token);
-            if (method.HasClientStreams && pipeline.Chain!.HasRequestMessages)
-                streams = streams.WithRequestInterceptors<TStreams>(pipeline.Chain, context);
             TResponse current = default!;
             ReadOnlyMemory<UnaryInterceptorStage> stages = default;
             Func<ValueTask<bool>> move = MoveAsync;
@@ -331,12 +336,24 @@ internal sealed partial class PeerChannel
             {
                 if (reader == null)
                 {
-                    var output = await Intercept<TRequest, IAsyncEnumerable<TResponse>>(pipeline.Chain, request, codec, context, Send)
-                        .ConfigureAwait(false);
+                    // A downstream stage can return a replacement before Send.
+                    // Track explicit clears as well as forwarded headers through opening.
+                    var chain = pipeline.Chain!;
+                    var forwarded = chain.HasResponseMessages && chain.HasCallInterceptors(method)
+                        ? new OutputInterceptorState(context.DeadlineSink, metadata) : null;
+                    IAsyncEnumerable<TResponse> output;
+                    try
+                    {
+                        var opening = forwarded == null ? context : context with { DeadlineSink = forwarded };
+                        output = await Intercept<TRequest, IAsyncEnumerable<TResponse>>(chain, request, codec, opening, Send)
+                            .ConfigureAwait(false);
+                        if (forwarded != null) context = context.WithMetadata(forwarded.Metadata);
+                    }
+                    finally { forwarded?.Close(); }
                     // An await-foreach wrapper disposes its source inside MoveNext.
                     // Keep replacement disposal here so it cannot mask a read error.
-                    if (ReferenceEquals(output, next)) output = pipeline.Chain!.InterceptResponseMessages(output, context);
-                    else stages = pipeline.Chain!.ResponseMessageStages<TResponse>();
+                    if (ReferenceEquals(output, next)) output = chain.InterceptResponseMessages(output, context);
+                    else stages = chain.ResponseMessageStages<TResponse>();
                     reader = output.GetAsyncEnumerator(context.CancellationToken);
                 }
                 if (!await reader.MoveNextAsync().ConfigureAwait(false)) return false;
@@ -366,8 +383,9 @@ internal sealed partial class PeerChannel
                     progress?.NextFailed(error);
                     throw;
                 }
+                var inputs = InterceptInputs(streams, pipeline, context, headers);
                 var source = StreamAsync(method, deadline, encoded, response,
-                    method.HasClientStreams ? new TrackedInputs(streams, pipeline) : null, headers, trace, owner, default);
+                    method.HasClientStreams ? new TrackedInputs(inputs, pipeline) : null, headers, trace, owner, default);
                 // The stream is lazy. Control returns to the interceptor until
                 // the first pull starts preparation.
                 progress?.Stage(RpcFailureStage.Interceptor);
