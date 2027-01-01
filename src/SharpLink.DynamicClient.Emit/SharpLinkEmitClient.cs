@@ -109,7 +109,6 @@ public sealed class SharpLinkEmitClient : IDynamicExecution
         private SharpLinkEmitClient? _owner = owner;
         private IAsyncEnumerator<object?>? _active;
         private CancellationToken _token;
-        private readonly Lock _disposeGate = new();
         private Task? _release;
 
         public IAsyncEnumerator<object?> GetAsyncEnumerator(CancellationToken cancellationToken = default)
@@ -128,16 +127,42 @@ public sealed class SharpLinkEmitClient : IDynamicExecution
 
         public ValueTask DisposeAsync()
         {
-            // A paused Read iterator may suspend in the native reader's
-            // DisposeAsync. Only its first disposer can drive that iterator
-            // and consume the returned ValueTask. All others share its exit.
-            lock (_disposeGate)
+            // Publish a single exit before entering any channel code. A paused
+            // Read iterator cannot be driven twice, even if disposal reenters.
+            if (Volatile.Read(ref _release) is { } pending) return new(pending);
+            if (Volatile.Read(ref _active) is not { } reader)
             {
-                _owner?._pending.Remove(this);
-                _owner = null;
+                Interlocked.Exchange(ref _owner, null)?._pending.Remove(this);
                 _token = default;
-                return new(_release ??= _active?.DisposeAsync().AsTask() ?? Task.CompletedTask);
+                // Read's finally may have cleared _active during another exit.
+                return new(Volatile.Read(ref _release) ?? Task.CompletedTask);
             }
+
+            var exit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (Interlocked.CompareExchange(ref _release, exit.Task, null) is { } started) return new(started);
+            _ = CloseAsync(reader, exit);
+            return new(exit.Task);
+        }
+
+        private async Task CloseAsync(IAsyncEnumerator<object?> reader, TaskCompletionSource exit)
+        {
+            ValueTask disposal;
+            try { disposal = reader.DisposeAsync(); }
+            catch (Exception error)
+            {
+                // A pending MoveNext can synchronously reject the attempt.
+                // Leave the owner able to close after its read completes.
+                Volatile.Write(ref _release, null);
+                exit.SetException(error);
+                return;
+            }
+            try
+            {
+                await disposal.ConfigureAwait(false);
+                exit.SetResult();
+            }
+            catch (OperationCanceledException error) { exit.SetCanceled(error.CancellationToken); }
+            catch (Exception error) { exit.SetException(error); }
         }
 
         // Keep acquisition out of the iterator state machine. After a native
