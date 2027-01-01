@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using IdentityKey = (long Contract, string? Tenant, string Subject);
 
 namespace SharpLink;
 
@@ -14,7 +15,8 @@ public sealed record NodeAdmissionPolicy(int MaxCalls, int MaxCallsPerContract, 
     }
 }
 
-/// <summary>Live business execution counts across all endpoints.</summary>
+/// <summary>Live business execution counts across all endpoints. Identity partitions include
+/// previously admitted identities still held by queued calls.</summary>
 public readonly record struct NodeAdmissionSnapshot(int Active, int Queued, int IdentityPartitions, long DroppedNotifications);
 
 /// <summary>Cumulative rejections by limiting resource. Queue admission and waiting do not count as rejections.</summary>
@@ -98,7 +100,7 @@ public sealed partial class SharpLinkNode
     /// <summary>Gets an instantaneous read of business execution and queue ownership.</summary>
     public NodeAdmissionSnapshot AdmissionSnapshot
     {
-        get { lock (_gate) return new(_calls, _queued, _byIdentity.Count, _dropped); }
+        get { lock (_gate) return new(_calls, _queued, IdentityPartitions, _dropped); }
     }
 
     /// <summary>Publishes new admission limits without resetting active counts or evicting calls.</summary>
@@ -130,7 +132,12 @@ public sealed partial class SharpLinkNode
     }
 
     private readonly ActiveCounts<long> _byContract = new();
-    private readonly ActiveCounts<(long, string?, string)> _byIdentity = new();
+    private readonly ActiveCounts<IdentityKey> _byIdentity = new();
+    // A new waiter cannot claim a partition until admitted. Once admitted, the
+    // key stays charged while any of its callers are queued, even between leases.
+    private ActiveCounts<IdentityKey>? _waitingByIdentity;
+    private HashSet<IdentityKey>? _idleIdentities;
+    private int IdentityPartitions => _byIdentity.Count + (_idleIdentities?.Count ?? 0);
     private int _calls;
     private readonly ActiveCounts<string> _physicalCalls = new();
     private readonly Dictionary<string, TaskCompletionSource> _sessionClosing = [];
@@ -259,7 +266,7 @@ public sealed partial class SharpLinkNode
         SharpLinkAuthenticationContext? auth, string sessionId, long contract, long methodId, long? generation, CancellationToken token,
         DeadlineCancellation? cancellation = null, NodeTelemetry.AdmissionTiming? timing = null, RpcServiceCall<T>? slot = null, bool probe = false)
     {
-        var queued = false;
+        IdentityKey? queued = null;
         // Gateway admission runs on the caller. Native requests capture
         // their timestamps here and report after leaving the session reader.
         var started = registration == null ? 0 : NodeTelemetry.Queued();
@@ -273,9 +280,9 @@ public sealed partial class SharpLinkNode
                 {
                     token.ThrowIfCancellationRequested();
                     var lease = TryAcquire<T>(registration, endpoint, auth, sessionId, contract, methodId, generation, token,
-                        cancellation, slot, probe, out delay);
+                        cancellation, slot, probe, out delay, out var key);
                     if (lease != null) return lease;
-                    if (!queued)
+                    if (queued is null)
                     {
                         if (_queued >= _policy.MaxQueue)
                         {
@@ -283,8 +290,9 @@ public sealed partial class SharpLinkNode
                             throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
                                 SharpLinkErrorDetails.ResourceExhausted.AdmissionQueue, "Admission queue is full.");
                         }
+                        (_waitingByIdentity ??= new()).Enter(key);
                         ++_queued;
-                        queued = true;
+                        queued = key;
                     }
                     wait = (_capacity ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
                 }
@@ -294,7 +302,15 @@ public sealed partial class SharpLinkNode
         }
         finally
         {
-            if (queued) lock (_gate) --_queued;
+            if (queued is { } waiting)
+            {
+                lock (_gate)
+                {
+                    --_queued;
+                    if (_waitingByIdentity!.Leave(waiting) && _idleIdentities?.Remove(waiting) == true)
+                        SignalCapacity();
+                }
+            }
             timing?.Stop();
             if (started != 0) NodeTelemetry.FinishQueue(started, "admission");
         }
@@ -316,7 +332,7 @@ public sealed partial class SharpLinkNode
 
     private RpcServiceCall<T>? TryAcquire<T>(RpcRegistration? registration, string endpoint, SharpLinkAuthenticationContext? auth,
         string sessionId, long contract, long methodId, long? generation, CancellationToken token,
-        DeadlineCancellation? cancellation, RpcServiceCall<T>? slot, bool probe, out TimeSpan delay)
+        DeadlineCancellation? cancellation, RpcServiceCall<T>? slot, bool probe, out TimeSpan delay, out IdentityKey key)
     {
         System.Diagnostics.Debug.Assert(_gate.IsHeldByCurrentThread);
         CheckAdmissionOpen(sessionId);
@@ -346,7 +362,7 @@ public sealed partial class SharpLinkNode
             throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Health probes are not permitted.");
         var candidate = CheckCandidate(owner, service, contract, sessionId);
         var identity = auth?.Subject ?? string.Empty;
-        var key = (contract, auth?.TenantId, identity);
+        key = (contract, auth?.TenantId, identity);
         delay = RateDelay();
         if (applicationClock)
         {
@@ -360,16 +376,15 @@ public sealed partial class SharpLinkNode
             if (!candidate && owner.Primary.GetValueOrDefault(contract) != service)
                 throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The method route was retired.");
         }
-        // Every active partition owns at least one call. Below each limit,
-        // the node total proves capacity without a second key lookup. Still
-        // charge every partition so tighter policies see existing calls.
+        // The node total bounds active calls per key, but an identity can
+        // still own a partition when only its queued callers remain.
         var contractLimited = _calls >= _policy.MaxCallsPerContract &&
             _byContract.Get(contract) >= _policy.MaxCallsPerContract;
         var methodLimited = _calls >= _policy.MaxCallsPerMethod &&
             _byMethod.Get((contract, methodId)) >= _policy.MaxCallsPerMethod;
-        var partitionsFull = _calls >= _policy.MaxActiveIdentities && _byIdentity.Count >= _policy.MaxActiveIdentities;
+        var partitionsFull = IdentityPartitions >= _policy.MaxActiveIdentities;
         var identityCalls = partitionsFull || _calls >= _policy.MaxCallsPerIdentity ? _byIdentity.Get(key) : 0;
-        var partitionLimited = partitionsFull && identityCalls == 0;
+        var partitionLimited = partitionsFull && identityCalls == 0 && _idleIdentities?.Contains(key) != true;
         if (_calls >= _policy.MaxCalls || contractLimited || methodLimited || partitionLimited ||
             identityCalls >= _policy.MaxCallsPerIdentity || delay != Timeout.InfiniteTimeSpan)
         {
@@ -401,6 +416,7 @@ public sealed partial class SharpLinkNode
         _calls++;
         _physicalCalls.Enter(sessionId);
         _byContract.Enter(contract);
+        if (_idleIdentities is { Count: > 0 } idle) idle.Remove(key);
         _byIdentity.Enter(key);
         var stream = method.Descriptor.HasClientStreams || method.Descriptor.Kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming;
         service.Acquire(stream);
@@ -426,7 +442,8 @@ public sealed partial class SharpLinkNode
             _byMethod.Leave((contract, methodId));
             SignalCapacity();
             _byContract.Leave(contract);
-            _byIdentity.Leave(key);
+            if (_byIdentity.Leave(key) && _queued != 0 && _waitingByIdentity!.Get(key) != 0)
+                (_idleIdentities ??= []).Add(key);
             service.Drain.Untrack(lease);
             service.Release(stream);
         }
