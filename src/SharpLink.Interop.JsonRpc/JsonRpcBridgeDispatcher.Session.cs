@@ -210,8 +210,9 @@ public sealed partial class JsonRpcBridgeDispatcher
             {
                 call?.CompleteHealth(e);
                 if (!hasId && trace is null) return null;
-                failure = incoming?.Finish() ?? call?.Map(e, Options.EnableDetailedErrors)
-                    ?? Failure(e, Options.EnableDetailedErrors);
+                // Telemetry needs only the error code. A notification has no error payload.
+                var detailed = hasId && Options.EnableDetailedErrors;
+                failure = incoming?.Finish() ?? call?.Map(e, detailed) ?? Failure(e, detailed);
                 return hasId ? Error(id, failure) : null;
             }
             finally
