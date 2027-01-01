@@ -108,4 +108,57 @@ public sealed partial class NodeV5Tests
                 "The logical call or physical attempt lost its local parent.");
         }
     }
+
+    [Test]
+    [NotInParallel]
+    public void DisabledNodeTelemetryDoesNotAllocateAfterWarmup()
+    {
+        static void Exercise()
+        {
+            NodeTelemetry.Begin(true, default);
+            NodeTelemetry.Begin(false, default);
+            NodeTelemetry.Begin(false, default, attempt: true);
+            NodeTelemetry.StartAdmission();
+            NodeTelemetry.FinishQueue(NodeTelemetry.Queued(), "send");
+            NodeTelemetry.Lease(1);
+            NodeTelemetry.Lease(-1);
+            NodeTelemetry.RetirementOverdue();
+            NodeTelemetry.ObserveRetirement(Task.CompletedTask);
+        }
+
+        Exercise();
+        var start = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 20_000; ++i) Exercise();
+        var bytes = GC.GetAllocatedBytesForCurrentThread() - start;
+        Check(bytes == 0, $"Disabled node diagnostics allocated {bytes} bytes.");
+    }
+
+    [Test]
+    [NotInParallel]
+    public async Task RetirementObservationDoesNotCapturePublisherContext()
+    {
+        var publisher = new AsyncLocal<object?>();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var meter = new MeterListener
+        {
+            InstrumentPublished = static (instrument, owner) =>
+            {
+                if (instrument.Meter.Name == "SharpLink" && instrument.Name == "rpc.retirement.duration")
+                    owner.EnableMeasurementEvents(instrument);
+            }
+        };
+        meter.SetMeasurementEventCallback<double>((_, _, _, _) => observed.TrySetResult(publisher.Value != null));
+        meter.Start();
+        publisher.Value = new object();
+        try
+        {
+            NodeTelemetry.ObserveRetirement(release.Task);
+            Check(publisher.Value != null && !observed.Task.IsCompleted, "Publication context or timing changed.");
+        }
+        finally { publisher.Value = null; }
+        release.SetResult();
+        Check(!await observed.Task.WaitAsync(TimeSpan.FromSeconds(5)),
+            "A deferred retirement measurement retained the publisher's execution context.");
+    }
 }

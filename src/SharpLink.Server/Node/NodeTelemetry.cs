@@ -153,10 +153,13 @@ public static class NodeTelemetry
     internal static void ObserveRetirement(Task release)
     {
         if (!RetireTime.Enabled) return;
-        var started = Stopwatch.GetTimestamp();
-        _ = release.ContinueWith(_ =>
+        // A retirement can outlive the publishing module. Carry only the
+        // timestamp, without the publisher's Activity or other AsyncLocals.
+        // A static callback also avoids a closure on the disabled path.
+        using var flow = ExecutionContext.IsFlowSuppressed() ? default : ExecutionContext.SuppressFlow();
+        _ = release.ContinueWith(static (_, state) =>
         {
-            try { RetireTime.Record(Stopwatch.GetElapsedTime(started).TotalSeconds); } catch (Exception) { }
-        }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+            try { RetireTime.Record(Stopwatch.GetElapsedTime((long)state!).TotalSeconds); } catch (Exception) { }
+        }, Stopwatch.GetTimestamp(), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
     }
 }
