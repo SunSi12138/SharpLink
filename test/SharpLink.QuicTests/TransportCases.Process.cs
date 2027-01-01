@@ -6,7 +6,8 @@ namespace SharpLink.Transport.Quic.Tests;
 
 internal static partial class TransportCases
 {
-    private static async Task RunProcessMatrixAsync(TestCertificates certs, Pressure pressure, CancellationToken token)
+    private static async Task RunProcessMatrixAsync(TestCertificates certs, Pressure pressure,
+        bool sharedMemory, CancellationToken token)
     {
         var name = $"sl-child-{Guid.NewGuid():N}";
         await RunProcessAsync("tcp", new SocketServerTransportListener(new IPEndPoint(IPAddress.Loopback, 0)),
@@ -27,11 +28,8 @@ internal static partial class TransportCases
             using var offer = await pipes.AllocateAsync(token);
             await RunProcessAsync("anonymous", pipes, offer.InHandle, certs, pressure, token, offer);
         }
-        try
-        {
+        if (sharedMemory)
             await RunProcessAsync("shared-memory", new SharedMemoryServerTransportListener(name), name, certs, pressure, token);
-        }
-        catch (PlatformNotSupportedException ex) { Unsupported("shared-memory", ex.Message); }
         if (QuicNodeExtensions.IsSupported)
         {
             var listener = await QuicServerTransportListener.ListenAsync(new IPEndPoint(IPAddress.Loopback, 0), certs.Server, token);

@@ -7,15 +7,37 @@ internal static partial class TransportCases
 {
     internal static async Task RunAsync(TestCertificates certs, CancellationToken token)
     {
+        var sharedMemory = await ProbeSharedMemoryAsync();
         // Each terminal case needs a fresh carrier (and its own anonymous pipe offer).
         foreach (var pressure in new[] { Pressure.CancelBatch, Pressure.DisconnectBatch, Pressure.Race })
         {
-            await RunProcessMatrixAsync(certs, pressure, token);
-            await RunLocalMatrixAsync(certs, pressure, token);
+            await RunProcessMatrixAsync(certs, pressure, sharedMemory, token);
+            await RunLocalMatrixAsync(certs, pressure, sharedMemory, token);
         }
     }
 
-    private static async Task RunLocalMatrixAsync(TestCertificates certs, Pressure pressure, CancellationToken token)
+    // Only the mapping probe can declare the backend unsupported. Once it
+    // succeeds, every transport case must pass, including child-process cases.
+    private static async Task<bool> ProbeSharedMemoryAsync()
+    {
+        const int capacity = SharedMemoryTransportOptions.MinCapacityPerDirectionBytes;
+        var nonce = System.Security.Cryptography.RandomNumberGenerator.GetBytes(SharedMemoryLayout.NonceBytes);
+        try
+        {
+            await using var owner = SharedMemoryMapping.CreateServer(capacity, nonce, out var path);
+            await using var client = SharedMemoryMapping.OpenClient(path, capacity, nonce);
+            return true;
+        }
+        catch (PlatformNotSupportedException error)
+        {
+            Console.WriteLine($"UNSUPPORTED backend=shared-memory mode=separate-process reason={error.Message}");
+            Console.WriteLine($"UNSUPPORTED backend=shared-memory mode=in-process reason={error.Message}");
+            return false;
+        }
+    }
+
+    private static async Task RunLocalMatrixAsync(TestCertificates certs, Pressure pressure,
+        bool sharedMemory, CancellationToken token)
     {
         var name = $"sl-{Guid.NewGuid():N}";
         var tcp = new SocketServerTransportListener(new IPEndPoint(IPAddress.Loopback, 0));
@@ -34,15 +56,9 @@ internal static partial class TransportCases
         var listener = new AnonymousPipeServerTransportListener();
         using var offer = await listener.AllocateAsync(token);
         await ExerciseAsync("anonymous", listener, offer.CreateLocalClientTransportFactory(), pressure, token);
-        try
-        {
+        if (sharedMemory)
             await ExerciseAsync("shared-memory", new SharedMemoryServerTransportListener(name),
                 new SharedMemoryClientTransportFactory(name), pressure, token);
-        }
-        catch (PlatformNotSupportedException unsupported)
-        {
-            if (pressure == Pressure.Race) Console.WriteLine($"UNSUPPORTED shared-memory: {unsupported.Message}");
-        }
 
         // Program exercises the race on its existing authenticated QUIC listener.
         if (pressure != Pressure.Race && QuicNodeExtensions.IsSupported)
