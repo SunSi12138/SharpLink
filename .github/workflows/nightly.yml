@@ -103,22 +103,59 @@ jobs:
         if: runner.os == 'Linux'
         run: ./eng/verify-generated-assembly-dependencies.sh
 
+      - name: Discover all Release tests in the built assemblies
+        id: discovery
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -B eng/release_tests.py discover artifacts/test-results
+
       - name: Unit Tests
-        run: dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release --no-build
+        run: >-
+          dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release --no-build
+          --results-directory "${{ github.workspace }}/artifacts/test-results/unit"
 
       - name: Generator Tests
-        run: dotnet test --project test/SharpLink.Generator.Tests/SharpLink.Generator.Tests.csproj -c Release --no-build
+        if: "!cancelled() && steps.discovery.outcome == 'success'"
+        run: >-
+          dotnet test --project test/SharpLink.Generator.Tests/SharpLink.Generator.Tests.csproj -c Release --no-build
+          --results-directory "${{ github.workspace }}/artifacts/test-results/generator"
 
       - name: Load Test Tests
-        run: dotnet test --project test/SharpLink.LoadTest.Tests/SharpLink.LoadTest.Tests.csproj -c Release --no-build
+        if: "!cancelled() && steps.discovery.outcome == 'success'"
+        run: >-
+          dotnet test --project test/SharpLink.LoadTest.Tests/SharpLink.LoadTest.Tests.csproj -c Release --no-build
+          --results-directory "${{ github.workspace }}/artifacts/test-results/load"
+
+      - name: Stream Load Test Tests
+        if: "!cancelled() && steps.discovery.outcome == 'success'"
+        run: >-
+          dotnet test --project test/SharpLink.StreamLoadTest.Tests/SharpLink.StreamLoadTest.Tests.csproj -c Release --no-build
+          --results-directory "${{ github.workspace }}/artifacts/test-results/stream-load"
 
       - name: Integration Tests
+        if: "!cancelled() && steps.discovery.outcome == 'success'"
+        env:
+          SHARPLINK_PORTABLE_PYTHON: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
+        # TUnit's timeout caps the entire serial session, not each test.
         run: >-
           dotnet run -c Release --no-build
           --project test/SharpLink.IntegrationTests
           --
           --maximum-parallel-tests 1
           --timeout 360s
+          --results-directory "${{ github.workspace }}/artifacts/test-results/integration-${{ runner.os }}"
+
+      - name: Reconcile native TUnit executions and reviewed discovery
+        if: "!cancelled() && steps.discovery.outcome == 'success'"
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -B eng/release_tests.py check artifacts/test-results
+
+      - name: Preserve test discovery and raw results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tunit-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            artifacts/test-results/**/*.json
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Pack
         run: dotnet pack Sharplink.slnx --no-build --no-restore -c Release -o artifacts/nuget -v minimal

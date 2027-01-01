@@ -17,7 +17,7 @@ jobs:
       - uses: ./.github/actions/setup-dotnet
       - name: Check release selection, package conflicts and repeat attempts offline
         run: >-
-          python3 -B -m unittest eng.tests.test_release_promotion eng.tests.test_publication_order
+          python3 -B -m unittest eng.tests.test_release_tests eng.tests.test_release_promotion eng.tests.test_publication_order
           eng.tests.test_release_versions eng.tests.test_verify_release_boundary eng.tests.test_package_pairs
           eng.tests.test_v5_performance eng.tests.test_v5_transport_receipts
       - name: Exercise the Node soak without issuing release evidence
