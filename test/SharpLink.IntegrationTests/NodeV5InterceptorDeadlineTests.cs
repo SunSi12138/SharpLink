@@ -13,6 +13,7 @@ public sealed partial class NodeV5Tests
         var ct = guard.Token;
         var pipe = "n5-intercept-reader-" + Guid.NewGuid().ToString("N");
         await using var server = SharpLinkNode.CreateBuilder().ListenPipe("api", pipe).AllowAnonymous("api").Build();
+        int rejected = 0;
         var counter = new Counter(42);
         await using var service = await server.CreateServiceAsync<INodeV5Counter>(counter, Expose.On("api"), ct);
         await using var client = SharpLinkNode.CreateBuilder().DialPipe("hub", pipe).AllowAnonymous("hub").Build();
@@ -24,6 +25,7 @@ public sealed partial class NodeV5Tests
         await foreach (var item in proxy.Count(1, ct)) results.Add(item);
 
         Check(counter.Produced == 1, "One invocation of next replayed a non-idempotent server stream.");
+        Check(rejected == 1, "The source did not reject exactly one reader.");
         Check(results is [42], "The interceptor did not preserve the winning reader's item.");
 
         async IAsyncEnumerable<int> Probe(IAsyncEnumerable<int> source)
@@ -42,7 +44,7 @@ public sealed partial class NodeV5Tests
                 await start.Task;
                 IAsyncEnumerator<int> reader;
                 try { reader = source.GetAsyncEnumerator(ct); }
-                catch (InvalidOperationException) { return null; }
+                catch (InvalidOperationException) { Interlocked.Increment(ref rejected); return null; }
                 await using (reader)
                 {
                     Check(await reader.MoveNextAsync(), "Missing stream item.");
