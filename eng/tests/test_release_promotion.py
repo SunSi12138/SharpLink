@@ -423,6 +423,12 @@ class PromotionTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 check(first, {**last, **change})
 
+    def test_nightly_chaos_requires_two_hours_of_active_workers(self):
+        nightly = (ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8")
+        step = nightly.split("- name: Two-hour Mixed Chaos", 1)[1].split("- name:", 1)[0]
+        self.assertIn("--duration-seconds 7200", step)
+        self.assertIn("--require-full-workload true", step)
+
     def test_three_required_hosted_soaks_cannot_be_substituted(self):
         nightly = (ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8")
         self.assertIn("inputs.release_soak_1h && '60m' || '10m'", nightly)

@@ -229,6 +229,7 @@ jobs:
           --project test/SharpLink.ChaosTests
           --
           --duration-seconds 7200
+          --require-full-workload true
           --transport sharedmemory
           --concurrency 32
           --restart-interval-seconds 30
