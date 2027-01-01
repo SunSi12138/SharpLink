@@ -312,23 +312,53 @@ public sealed partial class NodeV5Tests
             ActivityStopped = spans.Add
         };
         ActivitySource.AddActivityListener(listener);
-        var measurements = new ConcurrentBag<KeyValuePair<string, object?>[]>();
+        // Hold the deferred measurement across node disposal and collection. Its
+        // execution context must not root the module that published the removal.
+        var publisher = new AsyncLocal<Type?>();
+        var measuring = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var measured = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var resume = new ManualResetEventSlim();
+        var measurements = new ConcurrentBag<(string Name, double Value, KeyValuePair<string, object?>[] Tags)>();
         using var meter = new MeterListener();
         meter.InstrumentPublished = static (instrument, owner) =>
         {
-            if (instrument.Meter.Name == "SharpLink" && instrument.Name is "rpc.calls" or "rpc.attempts")
+            if (instrument.Meter.Name == "SharpLink" && instrument.Name is "rpc.calls" or "rpc.attempts"
+                or "rpc.duration" or "rpc.active.leases" or "rpc.retirement.duration")
                 owner.EnableMeasurementEvents(instrument);
         };
-        meter.SetMeasurementEventCallback<long>((_, _, tags, _) => measurements.Add(tags.ToArray()));
+        meter.SetMeasurementEventCallback<long>((instrument, value, tags, _) =>
+            measurements.Add((instrument.Name, value, tags.ToArray())));
+        meter.SetMeasurementEventCallback<double>((instrument, value, tags, _) =>
+        {
+            measurements.Add((instrument.Name, value, tags.ToArray()));
+            if (instrument.Name != "rpc.retirement.duration") return;
+            measuring.TrySetResult();
+            measured.TrySetResult(resume.Wait(TimeSpan.FromSeconds(20)) && publisher.Value == null);
+        });
         meter.Start();
-        var weak = await RetireObservedStreamAsync();
-        await CheckModuleCollected(weak);
-        Check(spans.Count == 3 && measurements.Count == 3,
-            $"Expected two stream calls and one attempt, got {spans.Count} spans and {measurements.Count} measurements.");
+        try
+        {
+            var weak = await RetireObservedStreamAsync(publisher, measuring.Task);
+            await CheckModuleCollected(weak);
+            Check(!measured.Task.IsCompleted, "The retirement observer exited before module collection.");
+        }
+        finally { resume.Set(); }
+        Check(await measured.Task.WaitAsync(TimeSpan.FromSeconds(5)), "The observer inherited the publishing module.");
+        Check(spans.Count == 3 &&
+            spans.Any(a => a.OperationName == "rpc.attempt" && a.Kind == ActivityKind.Client) &&
+            spans.Any(a => a.OperationName == "rpc.call" && a.Kind == ActivityKind.Client) &&
+            spans.Any(a => a.OperationName == "rpc.call" && a.Kind == ActivityKind.Server) &&
+            measurements.Count == 8 &&
+            measurements.Count(m => m.Name == "rpc.calls") == 2 &&
+            measurements.Count(m => m.Name == "rpc.attempts") == 1 &&
+            measurements.Count(m => m.Name == "rpc.duration") == 2 &&
+            measurements.Count(m => m.Name == "rpc.retirement.duration" && m.Tags.Length == 0) == 1 &&
+            measurements.Where(m => m.Name == "rpc.active.leases").Select(m => m.Value).Order().SequenceEqual([-1d, 1d]),
+            $"Unexpected stream telemetry: {spans.Count} spans and {string.Join(", ", measurements.Select(m => m.Name))}.");
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static async Task<WeakReference> RetireObservedStreamAsync()
+    private static async Task<WeakReference> RetireObservedStreamAsync(AsyncLocal<Type?> publisher, Task measuring)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var ct = timeout.Token;
@@ -358,10 +388,14 @@ public sealed partial class NodeV5Tests
             Check(await reader.MoveNextAsync() && reader.Current == 0, "Initial stream item missing.");
             await implementation.DisposeAsync();
             await dependency.DisposeAsync();
-            removal = await group.RemoveServiceAsync(cancellationToken: ct);
+            publisher.Value = control;
+            try { removal = await group.RemoveServiceAsync(cancellationToken: ct); }
+            finally { publisher.Value = null; }
             var closing = reader.DisposeAsync().AsTask();
             await ((Task)control.GetProperty("ServerOutputCleanupStarted")!.GetValue(null)!).WaitAsync(ct);
-            Check(!removal.Retirement.ReferencesReleased && removal.Retirement.RemainingStreams == 1 &&
+            await server.StopAsync(TimeSpan.Zero, ct);
+            Check(server.State == NodeState.Stopped && !measuring.IsCompleted &&
+                !removal.Retirement.ReferencesReleased && removal.Retirement.RemainingStreams == 1 &&
                 implementation.Usage.Services > 0 && dependency.Usage == new RpcModuleUsage(0, 1, 0, 0),
                 "Service and dependency must survive the physical tail.");
             control.GetMethod("FinishServerOutputCleanup")!.Invoke(null, null);
@@ -369,6 +403,7 @@ public sealed partial class NodeV5Tests
         }
         finally { control.GetMethod("FinishServerOutputCleanup")!.Invoke(null, null); }
         await removal.Retirement.WaitAsync(ct);
+        await measuring.WaitAsync(ct);
         Check(implementation.Usage == default && dependency.Usage == default &&
             (int)control.GetProperty("ServerOutputCleanupCount")!.GetValue(null)! == 1 &&
             (int)control.GetProperty("Disposed")!.GetValue(null)! == 1,
