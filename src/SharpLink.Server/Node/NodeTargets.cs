@@ -33,6 +33,12 @@ public sealed record NodeTargetResolution(long Revision, NodeTargetOptions Optio
 /// <summary>Readiness counts are computed from distinct configured endpoints and live sessions independently.</summary>
 public readonly record struct NodeTargetStatus(int ReadyEndpoints, int ReadySessions, bool IsReady, long Revision);
 
+public sealed partial class PeerSession
+{
+    internal bool IsActiveAt(DateTimeOffset? now) => _state == PeerSessionState.Active && !_closed.IsCancellationRequested &&
+        Authentication?.IsExpiredOn(_node.Clock, now) != true;
+}
+
 public sealed partial class SharpLinkNode
 {
     private readonly Dictionary<string, RpcTarget> _targets = new(StringComparer.Ordinal);
@@ -72,10 +78,11 @@ public sealed partial class SharpLinkNode
     // may have happened much earlier, before the writer acquired its transport turn.
     internal bool CanSubmit(RpcTarget target, BoundRoutes[] cohort, PeerSession selected, IRequestSubmission? submission)
     {
+        var now = Clock.GetUtcNow();
         lock (_gate)
         {
             if (_state != NodeState.Running || target.Removed != null ||
-                !target.Current.MeetsMinimum(cohort.Where(r => !r.Retired).Select(r => r.Session), selected) ||
+                !target.Current.MeetsMinimum(cohort.Where(r => !r.Retired).Select(r => r.Session), selected, now) ||
                 submission?.TrySubmit() == false) return false;
             if (submission != null) target.Current.Pool.Selected();
             return true;
@@ -84,7 +91,8 @@ public sealed partial class SharpLinkNode
 
     internal NodeTargetStatus TargetStatus(RpcTarget target)
     {
-        lock (_gate) return target.Current.Status(target.Version);
+        var now = Clock.GetUtcNow();
+        lock (_gate) return target.Current.Status(target.Version, now);
     }
 
     internal TargetSet PrepareTarget(NodeTargetOptions options, DateTimeOffset? expires, TargetPool pool)
@@ -125,8 +133,13 @@ public sealed partial class SharpLinkNode
     }
 
     internal ChangeReceipt PublishTarget(RpcTarget target, long? revision, TargetSet? candidate, long? sourceRevision,
-        CancellationToken token)
+        CancellationToken token, RpcDeadline deadline = default)
     {
+        // Application clocks can synchronously remove or replace this target.
+        // Sample before validating ownership, then use one instant for both
+        // resolver expiry and the credentials of every candidate session.
+        var now = candidate == null ? default : Clock.GetUtcNow();
+        if (deadline.IsExpired(Clock)) throw new TimeoutException("Target change timed out.");
         lock (_gate)
         {
             token.ThrowIfCancellationRequested();
@@ -138,7 +151,7 @@ public sealed partial class SharpLinkNode
             var old = target.Current;
             if (candidate != null)
             {
-                if (candidate.Expired || !candidate.CanPublish) throw Conflict();
+                if (!candidate.CanPublish(now)) throw Conflict();
                 candidate.Publish();
                 target.Current = candidate;
                 if (sourceRevision.HasValue) target.SourceRevision = sourceRevision.Value;
@@ -251,8 +264,7 @@ public sealed class RpcTarget : IAsyncDisposable
             next = _node.PrepareTarget(options!, snapshot?.ExpiresAt, Current.Pool);
             next.Start();
             await next.WaitForPublicationAsync(token).ConfigureAwait(false);
-            if (deadline.IsExpired(_node.Clock)) throw new TimeoutException("Target change timed out.");
-            var receipt = _node.PublishTarget(this, change.Revision, next, snapshot?.Revision, token);
+            var receipt = _node.PublishTarget(this, change.Revision, next, snapshot?.Revision, token, deadline);
             next = null; // Ownership moved to this target.
             return receipt;
         }
@@ -319,33 +331,35 @@ internal sealed partial class TargetSet(SharpLinkNode node, NodeTargetOptions op
     }
 
     private readonly TaskCompletionSource _publication = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    internal bool Expired => Volatile.Read(ref _expired) != 0 || expires <= node.Clock.GetUtcNow();
-    internal bool CanPublish => options.Endpoints.Count == 0 || Status(0).IsReady;
+    internal bool Expired => ExpiredAt(node.Clock.GetUtcNow());
+    private bool ExpiredAt(DateTimeOffset now) => Volatile.Read(ref _expired) != 0 || expires <= now;
+    internal bool CanPublish(DateTimeOffset now) => !ExpiredAt(now) && (options.Endpoints.Count == 0 || Status(0, now).IsReady);
 
     // The same expiry monitor ends warm-up and supervises the published
     // snapshot. Recheck readiness and expiry under the node lock when swapping.
     internal Task WaitForPublicationAsync(CancellationToken token)
         => options.Endpoints.Count == 0 ? Task.CompletedTask : _publication.Task.WaitAsync(token);
 
-    private bool Eligible(PeerSession session)
-        => session.IsActive && session.CanInvoke && (options.PeerId == null || session.PeerId == options.PeerId) &&
+    private bool Eligible(PeerSession session, DateTimeOffset? now = null)
+        => session.IsActiveAt(now) && session.CanInvoke && (options.PeerId == null || session.PeerId == options.PeerId) &&
            (options.PeerId == null && options.TenantId == null || session.Authentication?.TenantId == options.TenantId) &&
            (options.RequiredScope == null || session.Authentication?.HasScope(options.RequiredScope) == true);
 
-    private PeerSession[] Snapshot() => Volatile.Read(ref _retired) != 0 || Expired || _stop.IsCancellationRequested ? [] :
-        _ready.Where(pair => Eligible(pair.Key) && !pair.Value.Any(route => route.Retired)).Select(pair => pair.Key).ToArray();
+    private PeerSession[] Snapshot(DateTimeOffset now) =>
+        Volatile.Read(ref _retired) != 0 || ExpiredAt(now) || _stop.IsCancellationRequested ? [] :
+        _ready.Where(pair => Eligible(pair.Key, now) && !pair.Value.Any(route => route.Retired)).Select(pair => pair.Key).ToArray();
 
-    internal NodeTargetStatus Status(long revision)
+    internal NodeTargetStatus Status(long revision, DateTimeOffset? now = null)
     {
-        var sessions = Snapshot();
+        var sessions = Snapshot(now ?? node.Clock.GetUtcNow());
         var endpoints = sessions.Select(s => s.EndpointName).Distinct(StringComparer.Ordinal).Count();
         return new(endpoints, sessions.Length, endpoints >= options.MinimumReadyEndpoints &&
             sessions.Length >= options.MinimumReadySessions, revision);
     }
 
-    internal bool MeetsMinimum(IEnumerable<PeerSession> cohort, PeerSession? selected = null)
+    internal bool MeetsMinimum(IEnumerable<PeerSession> cohort, PeerSession? selected = null, DateTimeOffset? now = null)
     {
-        var eligible = Snapshot();
+        var eligible = Snapshot(now ?? node.Clock.GetUtcNow());
         var members = cohort.Where(eligible.Contains).Distinct().ToArray();
         return members.Length > 0 && (selected == null || members.Contains(selected)) &&
             (options.AllowDegraded || members.Length >= options.MinimumReadySessions &&
@@ -354,8 +368,9 @@ internal sealed partial class TargetSet(SharpLinkNode node, NodeTargetOptions op
 
     internal PeerSession[] SelectSessions()
     {
-        var sessions = Snapshot();
-        return MeetsMinimum(sessions) ? sessions : [];
+        var now = node.Clock.GetUtcNow();
+        var sessions = Snapshot(now);
+        return MeetsMinimum(sessions, now: now) ? sessions : [];
     }
 
     internal Retirement Retire(bool unpublished = false)
