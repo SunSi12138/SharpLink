@@ -2,9 +2,10 @@ namespace SharpLink.IntegrationTests;
 
 public sealed partial class NodeV5Tests
 {
-    private sealed class FailingRetirement(IOException error) : IJsonQuotaProbe, IAsyncDisposable
+    private sealed class FailingRetirement(Exception error) : IJsonQuotaProbe, IManifestReadinessControl, IAsyncDisposable
     {
         public ValueTask<int> Hold(int id, CancellationToken cancellationToken) => new(id);
+        public ValueTask<int> ChangeAsync(int phase, CancellationToken cancellationToken) => new(phase);
         public ValueTask DisposeAsync() => ValueTask.FromException(error);
     }
 
@@ -85,5 +86,89 @@ public sealed partial class NodeV5Tests
             await ExpectAsync<IOException>(() => removed.Retirement.WaitAsync(ct), e => ReferenceEquals(e, failure));
             return removed;
         }
+    }
+
+    [Test, NotInParallel]
+    public async Task DeferredSessionDisposalCancellationUsesTheRetirementFailureWindow()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = guard.Token;
+        var node = SharpLinkNode.CreateBuilder().Gateway("api").AllowAnonymous("api").Build();
+        var errors = Enumerable.Range(0, 256).Select(i => new OperationCanceledException($"recent {i}")).ToArray();
+        WeakReference? first = null;
+        int opened = 0;
+        await using var service = await node.CreateServiceAsync<IJsonQuotaProbe>(_ =>
+        {
+            var index = opened++;
+            if (index > errors.Length) return new QuotaProbe();
+            var failure = index == 0 ? new OperationCanceledException("discarded") : errors[index - 1];
+            if (index == 0) first = new(failure);
+            return new FailingRetirement(failure);
+        }, RpcLifetime.Session, Expose.On("api"), ct);
+        await node.StartAsync(ct);
+        var method = node.ResolveContract(typeof(IJsonQuotaProbe)).Contract.Methods.Single().MethodId;
+        for (int i = 0; i < 258; i++)
+        {
+            // Reopening the same identifier is the cleanup barrier. The last
+            // session is healthy and proves all 257 deferred releases exited.
+            await using var lease = await ReopenAsync();
+            if (i == 257) break;
+            var closing = service.CloseGatewaySessionAsync("session");
+            Check(closing.IsCompletedSuccessfully, "Busy gateway disposal waited for its own lease.");
+            await closing;
+        }
+        Check(opened == 258 && first != null, "A replacement session reused a disposed service.");
+        for (int i = 0; i < 20 && first!.IsAlive; ++i)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            await Task.Delay(10, ct);
+        }
+        var reclaimed = !first!.IsAlive;
+        try { await ExpectAsync<AggregateException>(() => node.StopAsync(TimeSpan.FromSeconds(5), ct), HasFailures); }
+        finally { await ExpectAsync<AggregateException>(() => node.DisposeAsync().AsTask(), HasFailures); }
+        Check(reclaimed, "A deferred cleanup held an evicted cancellation exception.");
+
+        bool HasFailures(AggregateException error) => error.InnerExceptions.Count == 257 &&
+            errors.All(error.InnerExceptions.Contains) &&
+            error.InnerExceptions.OfType<SharpLinkNode.RetirementFailureSummary>().Single().Count == 1;
+
+        async Task<RpcServiceCall<IJsonQuotaProbe>> ReopenAsync()
+        {
+            while (true)
+            {
+                try { return await service.AcquireGatewayAsync("api", method, new("session", null), ct); }
+                catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.Unavailable)
+                { await Task.Yield(); }
+            }
+        }
+    }
+
+    [Test]
+    public async Task DeferredSessionReportsBothCancellationAndSiblingFailure()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = guard.Token;
+        var node = SharpLinkNode.CreateBuilder().Gateway("api").AllowAnonymous("api").Build();
+        var cancelled = new OperationCanceledException("session disposal");
+        var failed = new IOException("sibling");
+        await using var a = await node.CreateServiceAsync<IJsonQuotaProbe>(_ => new FailingRetirement(cancelled),
+            RpcLifetime.Session, Expose.On("api"), ct);
+        await using var b = await node.CreateServiceAsync<IManifestReadinessControl>(_ => new FailingRetirement(failed),
+            RpcLifetime.Session, Expose.On("api"), ct);
+        await node.StartAsync(ct);
+        await using var first = await a.AcquireGatewayAsync("api",
+            node.ResolveContract(typeof(IJsonQuotaProbe)).Contract.Methods.Single().MethodId, new("session", null), ct);
+        await using var second = await b.AcquireGatewayAsync("api",
+            node.ResolveContract(typeof(IManifestReadinessControl)).Contract.Methods.Single().MethodId, new("session", null), ct);
+        await a.CloseGatewaySessionAsync("session");
+        await first.DisposeAsync();
+        await second.DisposeAsync();
+        try { await ExpectAsync<AggregateException>(() => node.StopAsync(TimeSpan.FromSeconds(5), ct), HasFailures); }
+        finally { await ExpectAsync<AggregateException>(() => node.DisposeAsync().AsTask(), HasFailures); }
+
+        bool HasFailures(AggregateException error) => error.InnerExceptions.Count == 2 &&
+            error.InnerExceptions.Contains(cancelled) && error.InnerExceptions.Contains(failed);
     }
 }
