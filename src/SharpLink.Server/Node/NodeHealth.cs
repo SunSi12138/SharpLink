@@ -7,15 +7,23 @@ public sealed partial class SharpLinkNode
     // Read the active catalog, not the original host plan. Withdrawal and replacement
     // publish under the same gate. Never activate a service just to test publication.
     internal NodeHealthStage CheckLocalHealth((string Endpoint, Type? Contract)[] requirements)
+        => CheckReadiness(requirements, null, out _, out _);
+
+    internal NodeHealthStage CheckReadiness((string Endpoint, Type? Contract)[] requirements,
+        string? target, out RpcTarget? selected, out long revision)
     {
-        // A dialed callback entry can have an expiring identity. An application
-        // clock may stop the node, so finish that callback before taking the snapshot.
-        DateTimeOffset? now = !ReferenceEquals(Clock, TimeProvider.System) &&
-            requirements.Any(r => _endpoints.TryGetValue(r.Endpoint, out var entry) && entry.Dial != null)
-            ? Clock.GetUtcNow() : null;
+        selected = null;
+        revision = 0;
+        // A clock callback can withdraw a service or stop the node. Sample it
+        // before checking any prerequisite, and share the instant across the
+        // callback entries and target sessions in this catalog revision.
+        var timed = target != null ||
+            requirements.Any(r => _endpoints.TryGetValue(r.Endpoint, out var entry) && entry.Dial != null);
+        DateTimeOffset? now = timed && !ReferenceEquals(Clock, TimeProvider.System) ? Clock.GetUtcNow() : null;
         lock (_gate)
         {
             if (_state != NodeState.Running || Fault != null) return NodeHealthStage.Node;
+            if (timed) now ??= TimeProvider.System.GetUtcNow();
             foreach (var (name, _) in requirements)
             {
                 if (!_endpoints.TryGetValue(name, out var endpoint) || endpoint.OutboundOnly ||
@@ -27,6 +35,12 @@ public sealed partial class SharpLinkNode
                 if (contract != null && !_directory.Any(pair => pair.Value.Exposure.Endpoints.Contains(name) &&
                     pair.Value.Primary[pair.Key].Contract.ContractType == contract))
                     return NodeHealthStage.Service;
+            if (target != null)
+            {
+                if (!_targets.TryGetValue(target, out selected)) return NodeHealthStage.Target;
+                revision = selected.Version;
+                if (!selected.Current.Status(revision, now).IsReady) return NodeHealthStage.Target;
+            }
             return NodeHealthStage.Ready;
         }
     }

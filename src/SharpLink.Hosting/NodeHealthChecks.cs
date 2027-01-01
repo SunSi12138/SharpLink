@@ -54,44 +54,29 @@ public static partial class HostExtensions
         var live = target == null && checkName == null;
         checkName ??= live ? $"sharplink_node:{name}" : $"sharplink_target:{name}:{target}";
         services.AddHealthChecks().Add(new HealthCheckRegistration(checkName,
-            provider => new NodeHealth(provider.GetRequiredService<ISharpLinkNodeAccessor>(), name, local, target, probe),
+            provider => new NodeHealth(provider.GetRequiredService<ISharpLinkNodeAccessor>(), name, local ?? [], target, probe),
             HealthStatus.Unhealthy, [live ? "live" : "ready"]));
     }
 
     private sealed class NodeHealth(ISharpLinkNodeAccessor accessor, string name,
-        (string Endpoint, Type? Contract)[]? local, string? target, Probe? probe) : IHealthCheck
+        (string Endpoint, Type? Contract)[] local, string? target, Probe? probe) : IHealthCheck
     {
         public async Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (!accessor.TryGetNode(name, out var node)) return Blocked(NodeHealthStage.Node);
-            var stage = Check(node, out var selected);
+            var stage = node.CheckReadiness(local, target, out var selected, out var revision);
             if (stage == NodeHealthStage.Ready && probe != null && selected != null)
             {
-                var revision = selected.Revision;
-                stage = await probe(node, selected, cancellationToken).ConfigureAwait(false);
+                var result = await probe(node, selected, cancellationToken).ConfigureAwait(false);
+                // Recheck the prerequisites in order, including when the probe
+                // failed because a prerequisite disappeared while it ran.
+                if (!accessor.TryGetNode(name, out var running) || running != node) return Blocked(NodeHealthStage.Node);
+                stage = node.CheckReadiness(local, target, out var current, out var currentRevision);
                 if (stage == NodeHealthStage.Ready)
-                {
-                    // A successful response from a retired pool cannot certify its replacement.
-                    stage = Check(node, out var current);
-                    if (stage == NodeHealthStage.Ready && (current != selected || selected.Revision != revision))
-                        stage = NodeHealthStage.Target;
-                }
+                    stage = current == selected && currentRevision == revision ? result : NodeHealthStage.Target;
             }
             return stage == NodeHealthStage.Ready ? HealthCheckResult.Healthy() : Blocked(stage);
-        }
-
-        private NodeHealthStage Check(SharpLinkNode node, out RpcTarget? selected)
-        {
-            selected = null;
-            if (local != null)
-            {
-                var stage = node.CheckLocalHealth(local);
-                if (stage != NodeHealthStage.Ready) return stage;
-            }
-            if (target != null && (!node.TryGetTarget(target, out selected) || !selected.Status.IsReady))
-                return NodeHealthStage.Target;
-            return NodeHealthStage.Ready;
         }
 
         private static HealthCheckResult Blocked(NodeHealthStage stage)
