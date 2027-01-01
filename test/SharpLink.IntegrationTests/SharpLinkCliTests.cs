@@ -51,11 +51,12 @@ public sealed class CliCalculator : ICliCalculator
 
 public sealed class CliProduct
 {
-    [RpcMember(3)] public int? Count { get; set; }
+    [RpcMember(3)] public int? Count;
     [RpcMember(8), RpcRequired] public string Label { get; set; } = "";
     [RpcMember(12)] public byte[]? Bytes { get; set; }
     [RpcMember(21)] public Dictionary<string, string?>? Tags { get; set; }
     [RpcMember(22)] public CliState? State { get; set; }
+    [RpcMember(23)] public int get_Count;
 }
 
 [RpcContract, SharpLinkDiscoverable(Version = "ignored\n#error ignored")]

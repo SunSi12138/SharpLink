@@ -100,7 +100,7 @@ internal sealed partial class ContractSource
         return result;
     }
 
-    private void WriteSidecar(SchemaTypeDescriptor type)
+    private void WriteSidecar(int index, SchemaTypeDescriptor type)
     {
         Line();
         var dot = type.Name.LastIndexOf('.');
@@ -109,13 +109,12 @@ internal sealed partial class ContractSource
         Line(indent + "[global::SharpLink.Sdk.RpcCodecAdapter(typeof(global::SharpLink.Serializer.SharpPack.SharpPackRpcCodecAdapter))]");
         Line($"{indent}public sealed class {name}");
         Line(indent + "{");
+        var names = MemberNames(index, type, name);
         foreach (var field in type.Fields!)
         {
-            Identifier(field.Name);
-            Require(field.Name != name, "A member cannot have the name of its DTO.");
             var member = Packed(field.TypeIndex);
-            var initializer = member.Reference && !field.IsNullable ? " = default!;" : "";
-            Line($"{indent}    public {member.Display(field.IsNullable)} {field.Name} {{ get; set; }}{initializer}");
+            var suffix = MemberSuffix(names, field.Name, member.Reference && !field.IsNullable);
+            Line($"{indent}    public {member.Display(field.IsNullable)} {field.Name}{suffix}");
         }
         Line(indent + "}");
         EndNamespace(indent);

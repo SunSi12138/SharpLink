@@ -81,9 +81,9 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
                 if (type.Kind == K.Enum)
                     WriteEnumeration(pair.Key, type);
                 else if (type.Kind == K.Struct)
-                    WriteSidecar(type);
+                    WriteSidecar(pair.Key, type);
                 else
-                    WriteDto(type);
+                    WriteDto(pair.Key, type);
                 if (assembly is not null && assembly.AlreadyDeclared(type.Name,
                     _source.ToString(start, _source.Length - start)))
                     _source.Length = start;
@@ -190,7 +190,7 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
         Line($"{indent}{result} {method.Name}({string.Join(", ", parameters)});");
     }
 
-    private void WriteDto(SchemaTypeDescriptor type)
+    private void WriteDto(int index, SchemaTypeDescriptor type)
     {
         Line();
         var dot = type.Name.LastIndexOf('.');
@@ -199,20 +199,41 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
         var isClass = type.Kind == K.GeneratedClass;
         Line($"{indent}public {(isClass ? "sealed class" : "struct")} {name}");
         Line(indent + "{");
+        var names = MemberNames(index, type, name);
         foreach (var field in type.Fields!)
         {
-            Identifier(field.Name);
-            Require(field.Name != name, "A member cannot have the name of its DTO.");
             // Dto already resolved and checked this tagged member's framing.
             var payload = _payloads[field.TypeIndex];
             Line($"{indent}    [global::SharpLink.Sdk.RpcMember({field.FieldId.ToString(Invariant)})]");
             if (field.IsRequired)
                 Line(indent + "    [global::SharpLink.Sdk.RpcRequired]");
-            var initializer = isClass && payload.Reference && !field.IsNullable ? " = default!;" : "";
-            Line($"{indent}    public {payload.Display(field.IsNullable)} {field.Name} {{ get; set; }}{initializer}");
+            var suffix = MemberSuffix(names, field.Name, isClass && payload.Reference && !field.IsNullable);
+            Line($"{indent}    public {payload.Display(field.IsNullable)} {field.Name}{suffix}");
         }
         Line(indent + "}");
         EndNamespace(indent);
+    }
+
+    private static HashSet<string> MemberNames(int index, SchemaTypeDescriptor type, string name)
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var field in type.Fields!)
+        {
+            var path = $"types[{index}].fields[{field.Slot}].name";
+            Identifier(field.Name, path: path);
+            Require(field.Name != name, "A member cannot have the name of its DTO.", path);
+            names.Add(field.Name);
+        }
+        return names;
+    }
+
+    private static string MemberSuffix(HashSet<string> names, string name, bool initialize)
+    {
+        // A legal source DTO can use fields X and get_X. Synthesizing a property
+        // for X would reserve the other member's name (CS0102).
+        if (names.Contains("get_" + name) || names.Contains("set_" + name))
+            return initialize ? " = default!;" : ";";
+        return initialize ? " { get; set; } = default!;" : " { get; set; }";
     }
 
     private void Line(string text = "")
@@ -263,7 +284,7 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
         "__reftype __refvalue").Split(' '),
         StringComparer.Ordinal);
 
-    private static string Identifier(string name, bool parameter = false)
+    private static string Identifier(string name, bool parameter = false, string? path = null)
     {
         // These names remain restricted in other declarations. Escape only the C# parameter spelling.
         var contextual = name is "global" or "dynamic" or "var" or "nint" or "nuint" or "file" or "record"
@@ -271,13 +292,15 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
         Require(name.Length is > 0 and <= 128 && !char.IsAsciiDigit(name[0]) &&
             name.All(c => c == '_' || char.IsAsciiLetterOrDigit(c)) && !ReservedKeywords.Contains(name) &&
             (parameter || !contextual),
-            "Unsupported C# identifier in contract.");
+            "Unsupported C# identifier in contract.", path);
         return contextual ? "@" + name : name;
     }
 
-    private static void Require(bool condition, string message)
+    private static void Require(bool condition, string message, string? path = null)
     {
-        if (!condition)
-            throw new InvalidDataException(message);
+        if (condition) return;
+        var error = new InvalidDataException(message);
+        if (path is not null) error.Data["SchemaPath"] = path;
+        throw error;
     }
 }

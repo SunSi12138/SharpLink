@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Text;
+using System.Text.Json;
 using System.Xml.Linq;
 using CliProgram = SharpLink.Cli.Program;
 
@@ -13,7 +15,8 @@ public sealed class CliSidecar
 {
     public string Code { get; set; } = "";
     public CliState State { get; set; }
-    public int? Optional { get; set; }
+    public int set_Optional;
+    public int? Optional;
     public Dictionary<string, string?> Labels { get; set; } = [];
     public string[] Items { get; set; } = [];
 }
@@ -109,8 +112,24 @@ public sealed class SharpLinkCliRoundTripTests
         gateway.RegisterService(service, "web");
         var reply = await gateway.HandleMessageAsync(
             """{"jsonrpc":"2.0","id":1,"method":"sharplink.schema.get","params":{"contract":"ICliRoundTrip"}}"""u8.ToArray(), ct);
-        using var parsed = System.Text.Json.JsonDocument.Parse(reply!);
-        Verify(System.Text.Encoding.UTF8.GetBytes(parsed.RootElement.GetProperty("result").GetRawText()));
+        using var parsed = JsonDocument.Parse(reply!);
+        Verify(Encoding.UTF8.GetBytes(parsed.RootElement.GetProperty("result").GetRawText()));
+        foreach (var (label, value) in new[] { ("unset", "null"), ("done", "18446744073709551615") })
+        {
+            var product = $$$"""{"Label":"{{{label}}}","Count":17,"get_Count":42,"Tags":null,"State":{{{value}}},"Bytes":"AP8="}""";
+            var args = $$$"""{"product":{{{product}}}}""";
+            var native = await dynamicClient.InvokeAsync(nameof(ICliRoundTrip.ProductAsync), Encoding.UTF8.GetBytes(args),
+                cancellationToken: ct);
+            var request = $$$"""{"jsonrpc":"2.0","id":2,"method":"ICliRoundTrip.ProductAsync","params":{{{args}}}}""";
+            var remote = await gateway.HandleMessageAsync(Encoding.UTF8.GetBytes(request), ct);
+            using var expected = JsonDocument.Parse(product);
+            using var actual = JsonDocument.Parse(native);
+            using var jsonRpc = JsonDocument.Parse(remote!);
+            if (!JsonElement.DeepEquals(expected.RootElement, actual.RootElement) ||
+                !JsonElement.DeepEquals(expected.RootElement, jsonRpc.RootElement.GetProperty("result")))
+                throw new InvalidDataException("The projected product changed during a round trip.");
+        }
+
         await service.ReplaceServiceAsync(new Store(), cancellationToken: ct);
         var updated = (await session.ListSchemasAsync(ct)).Single();
         if (updated.CatalogRevision <= entry.CatalogRevision || updated.PublisherEpoch != entry.PublisherEpoch)
@@ -150,8 +169,10 @@ public sealed class SharpLinkCliRoundTripTests
             // Compile the pulled declarations and a trusted test driver with one sibling contract.
             // Neither a producer reference nor a package source is available to the consumer.
             PrepareConsumer(directory);
-            await DotnetAsync(directory, ct, "restore", "Probe.csproj", "--configfile", "NuGet.Config");
-            await DotnetAsync(directory, ct, "build", "Probe.csproj", "-c", "Release", "--no-restore");
+            await DotnetAsync(directory, ct, "restore", "Probe.csproj", "--configfile", "NuGet.Config",
+                "--disable-build-servers", "--disable-parallel");
+            await DotnetAsync(directory, ct, "build", "Probe.csproj", "-c", "Release", "--no-restore",
+                "--disable-build-servers", "-m:1", "--tl:off", "-flp:logfile=build.log;verbosity=minimal");
             await DotnetAsync(directory, ct, Path.Combine("bin", "Release", "net10.0", "SharpLink.IntegrationTests.dll"),
                 endpoint.Port.ToString(CultureInfo.InvariantCulture));
             if (Volatile.Read(ref store.Calls) != 7)
@@ -314,16 +335,21 @@ public sealed class SharpLinkCliRoundTripTests
             if (await proxy.StateAsync(CliState.Complete) != CliState.Complete) throw new Exception("enum");
             stage = "Product";
             var unset = await proxy.ProductAsync(new CliProduct { Label = "unset", State = null });
-            var complete = await proxy.ProductAsync(new CliProduct { Label = "done", State = CliState.Complete });
+            var complete = await proxy.ProductAsync(new CliProduct
+            {
+                Label = "done", Count = 17, get_Count = 42, State = CliState.Complete, Bytes = [0, 255]
+            });
             if (unset.Label != "unset" || unset.State != null || complete.Label != "done" ||
-                complete.State != CliState.Complete) throw new Exception("nullable enum");
+                complete.State != CliState.Complete || complete.Count != 17 || complete.get_Count != 42 ||
+                complete.Bytes is not [0, 255]) throw new Exception("product");
             stage = "Packed";
             var packed = await proxy.PackedAsync(new CliSidecar
             {
-                Code = "备货", State = CliState.Complete, Items = items, Labels = new() { ["sku"] = "A", ["note"] = null }
+                Code = "备货", State = CliState.Complete, Items = items, set_Optional = 23,
+                Labels = new() { ["sku"] = "A", ["note"] = null }
             });
             if (packed.Code != "备货" || packed.State != CliState.Complete || packed.Optional != 10 || packed.Labels["note"] != null ||
-                packed.Labels["sku"] != "A" || !packed.Items.SequenceEqual(items)) throw new Exception("sidecar");
+                packed.Labels["sku"] != "A" || packed.set_Optional != 23 || !packed.Items.SequenceEqual(items)) throw new Exception("sidecar");
             stage = "drain";
             await session.InitiateGoAwayAsync(cancellationToken: guard.Token);
             """);
@@ -349,8 +375,15 @@ public sealed class SharpLinkCliRoundTripTests
             await child.WaitForExitAsync(CancellationToken.None);
             throw;
         }
-        if (child.ExitCode != 0)
-            throw new InvalidOperationException($"Consumer exited {child.ExitCode}. {await output} {await error}");
         await Task.WhenAll(output, error);
+        if (child.ExitCode == 0) return;
+
+        var diagnostics = $"{await output}\n{await error}".Trim();
+        var log = Path.Combine(directory, "build.log");
+        if (diagnostics.Length == 0 && arguments[0] == "build" && File.Exists(log))
+            diagnostics = (await File.ReadAllTextAsync(log, CancellationToken.None)).Trim();
+        if (diagnostics.Length == 0) diagnostics = "No diagnostics were emitted.";
+        throw new InvalidOperationException(
+            $"Consumer dotnet {arguments[0]} (PID {child.Id}) exited {child.ExitCode}. {diagnostics}");
     }
 }
