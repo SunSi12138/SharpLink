@@ -93,6 +93,12 @@ public sealed class SharpLinkCliTests
         var types = schema.Types.ToArray();
         var request = types[import.RequestTypeIndex];
         var field = request.Fields!.Single();
+        // A legal identifier cannot silently change the schema under an
+        // existing method signature, including on the named upload slot.
+        var renamed = import with { Streams = [import.Streams!.Single() with { Name = "replacement" }] };
+        Reject(schema with { Methods = schema.Methods.Select(m => m == import ? renamed : m).ToArray() });
+        types[import.RequestTypeIndex] = request with { Fields = [field with { Name = "replacement" }] };
+        Reject(schema with { Types = types });
         foreach (var invalid in new[] { "class", "__arglist", "@file", "record", "0file", "file;", "文件", new string('a', 129) })
         {
             // The stream already owns the unescaped name "record".

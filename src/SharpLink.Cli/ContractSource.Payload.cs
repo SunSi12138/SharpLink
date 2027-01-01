@@ -175,20 +175,6 @@ internal sealed partial class ContractSource
         return new Payload("global::" + type.Name, type.Name, Hash(parts), Reference: reference, ManagedStruct: !reference);
     }
 
-    // Mirrors RpcGenerator.RpcIdentity, CodecIdentity and DtoModels. Verify from the
-    // proposed source model instead of trusting remote codec or method hash inputs.
-    private static List<string> MethodParts(SchemaMethodDescriptor method, bool inputStream, bool outputStream, int count)
-        => [
-            "method/v1", method.MethodId.ToString(Invariant),
-            outputStream ? inputStream ? "DuplexStreaming" : "ServerStreaming" :
-                method.IsOneWay ? "OneWay" : inputStream ? "ClientStreaming" : "Unary",
-            method.HasCancellationToken ? "cancellable" : "non-cancellable",
-            method.IsIdempotent ? "idempotent" : "non-idempotent",
-            method.HasTimeoutAttribute ? "timeout" : "no-timeout",
-            method.TimeoutTicks?.ToString(Invariant) ?? "",
-            count.ToString(Invariant)
-        ];
-
     private static string Hash(IEnumerable<string> parts)
     {
         var canonical = new StringBuilder();

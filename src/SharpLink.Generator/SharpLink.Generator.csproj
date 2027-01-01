@@ -20,6 +20,7 @@
     </PropertyGroup>
 
     <ItemGroup>
+        <Compile Include="../SharpLink.Shared/RpcMethodSignature.cs" Link="Shared/RpcMethodSignature.cs" />
         <Compile Include="../SharpLink.Shared/SchemaTypeKind.cs" Link="Shared/SchemaTypeKind.cs" />
         <Compile Include="../SharpLink.Shared/GeneratedContractVersion.cs" Link="Shared/GeneratedContractVersion.cs" />
         <PackageReference Include="Microsoft.CodeAnalysis.Analyzers">

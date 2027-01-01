@@ -107,7 +107,10 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
         var parameters = new List<string>();
         var identities = new List<string>();
         var outputStream = method.Kind is SchemaMethodKind.ServerStream or SchemaMethodKind.Duplex || method.HasStreamResponse;
-        var semantic = MethodParts(method, streams.Count > 0, outputStream, layout.Length);
+        var methodKind = outputStream ? streams.Count > 0 ? "DuplexStreaming" : "ServerStreaming" :
+            method.IsOneWay ? "OneWay" : streams.Count > 0 ? "ClientStreaming" : "Unary";
+        var semantic = RpcMethodSignature.Begin(method.MethodId, methodKind, method.HasCancellationToken,
+            method.IsIdempotent, method.HasTimeoutAttribute, method.TimeoutTicks, layout.Length);
         var valueIndex = 0;
         var streamIndex = 0;
         foreach (var kind in layout)
@@ -121,10 +124,7 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
             var type = payload.Display(field.IsNullable);
             parameters.Add((stream ? $"global::{AsyncSequence}<{type}>" : type) + " " + parameterName);
             identities.Add(stream ? $"{AsyncSequence}<{payload.Identity}>" : payload.Identity);
-            semantic.Add((parameters.Count - 1).ToString(Invariant));
-            semantic.Add(stream ? "stream" : "unary");
-            semantic.Add(field.IsNullable ? "nullable" : "non-nullable");
-            semantic.Add(payload.Codec);
+            RpcMethodSignature.AddParameter(semantic, parameters.Count - 1, field.Name, stream, field.IsNullable, payload.Codec);
         }
 
         Require(Id(method.Name + "(" + string.Join(",", identities) + ")") == method.MethodId,
@@ -135,9 +135,7 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
             var response = Resolve(method.ResponseTypeIndex);
             var type = response.Display(method.ResponseNullable);
             result = outputStream ? $"global::{AsyncSequence}<{type}>" : $"{result}<{type}>";
-            semantic.Add(outputStream ? "response:stream" : "response:unary");
-            semantic.Add(method.ResponseNullable ? "nullable" : "non-nullable");
-            semantic.Add(response.Codec);
+            RpcMethodSignature.AddResponse(semantic, outputStream, method.ResponseNullable, response.Codec);
         }
         else
         {

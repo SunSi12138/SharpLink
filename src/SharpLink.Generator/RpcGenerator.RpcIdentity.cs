@@ -80,17 +80,8 @@ public partial class RpcGenerator
         var payloadParameters = method.Parameters
             .Where(static parameter => !parameter.IsControl)
             .ToArray();
-        var parts = new List<string>
-        {
-            "method/v2",
-            method.Hash.ToString(InvariantCulture),
-            GetMethodKind(method),
-            method.HasCancellationToken ? "cancellable" : "non-cancellable",
-            method.IsIdempotent ? "idempotent" : "non-idempotent",
-            method.HasTimeoutAttribute ? "timeout" : "no-timeout",
-            method.TimeoutTicks?.ToString(InvariantCulture) ?? string.Empty,
-            payloadParameters.Length.ToString(InvariantCulture)
-        };
+        var parts = RpcMethodSignature.Begin(method.Hash, GetMethodKind(method), method.HasCancellationToken,
+            method.IsIdempotent, method.HasTimeoutAttribute, method.TimeoutTicks, payloadParameters.Length);
         for (var index = 0; index < payloadParameters.Length; index++)
         {
             var parameter = payloadParameters[index];
@@ -98,13 +89,8 @@ public partial class RpcGenerator
                 ? parameter.StreamItemType ?? throw new InvalidOperationException(
                     $"Streaming RPC parameter '{parameter.Name}' has no item type.")
                 : parameter.Type;
-            parts.Add(index.ToString(InvariantCulture));
-            // Named callers bind slots by their exact schema names. Reordering
-            // equal-typed slots must invalidate the old plan while retaining MethodId.
-            parts.Add(parameter.Name);
-            parts.Add(parameter.IsStream ? "stream" : "unary");
-            parts.Add(parameter.PayloadNullable ? "nullable" : "non-nullable");
-            parts.Add(GetRequiredCodecHash(payloadType, codecHashes).ToHex());
+            RpcMethodSignature.AddParameter(parts, index, parameter.Name, parameter.IsStream,
+                parameter.PayloadNullable, GetRequiredCodecHash(payloadType, codecHashes).ToHex());
         }
 
         if (method.IsVoid)
@@ -118,9 +104,8 @@ public partial class RpcGenerator
                     $"Streaming RPC method '{method.Name}' has no item type.")
                 : method.GenericArgumentType ?? throw new InvalidOperationException(
                     $"RPC method '{method.Name}' has no response payload type.");
-            parts.Add(method.IsStreamReturn ? "response:stream" : "response:unary");
-            parts.Add(method.ResponseNullable ? "nullable" : "non-nullable");
-            parts.Add(GetRequiredCodecHash(responseType, codecHashes).ToHex());
+            RpcMethodSignature.AddResponse(parts, method.IsStreamReturn, method.ResponseNullable,
+                GetRequiredCodecHash(responseType, codecHashes).ToHex());
         }
 
         return Hashing.GetSemanticHash(parts.ToArray());
