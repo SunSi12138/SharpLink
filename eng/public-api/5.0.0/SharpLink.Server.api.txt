@@ -95,6 +95,7 @@ namespace SharpLink
         public int MaxRoutes { get; init; }
         public int MaxSchemaListBytes { get; init; }
         public int MaxSessions { get; init; }
+        public int MaxTargetSurgeSessions { get; init; }
         public int ReceiveBytes { get; init; }
         public int ResponseReserve { get; init; }
         public int SendBytes { get; init; }
@@ -113,6 +114,8 @@ namespace SharpLink
     {
         public NodeTargetOptions(System.Collections.Generic.IReadOnlyList<string> Endpoints) { }
         public bool AllowDegraded { get; init; }
+        public System.TimeSpan CircuitOpenDuration { get; init; }
+        public int DialFailureThreshold { get; init; }
         public System.Collections.Generic.IReadOnlyList<string> Endpoints { get; init; }
         public int MinimumReadyEndpoints { get; init; }
         public int MinimumReadySessions { get; init; }
@@ -128,6 +131,17 @@ namespace SharpLink
         public System.DateTimeOffset? ExpiresAt { get; init; }
         public SharpLink.NodeTargetOptions Options { get; init; }
         public long Revision { get; init; }
+    }
+    public readonly struct NodeTargetStatistics : System.IEquatable<SharpLink.NodeTargetStatistics>
+    {
+        public NodeTargetStatistics(long Selections, int ActiveDials, int PeakConcurrentDials, int DrainingSessions, long DrainedSessions, long ReadyWaits, System.TimeSpan ReadyWaitDuration) { }
+        public int ActiveDials { get; init; }
+        public long DrainedSessions { get; init; }
+        public int DrainingSessions { get; init; }
+        public int PeakConcurrentDials { get; init; }
+        public System.TimeSpan ReadyWaitDuration { get; init; }
+        public long ReadyWaits { get; init; }
+        public long Selections { get; init; }
     }
     public readonly struct NodeTargetStatus : System.IEquatable<SharpLink.NodeTargetStatus>
     {
@@ -343,6 +357,7 @@ namespace SharpLink
         public string Name { get; }
         public System.Guid RegistrationId { get; }
         public long Revision { get; }
+        public SharpLink.NodeTargetStatistics Statistics { get; }
         public SharpLink.NodeTargetStatus Status { get; }
         public SharpLink.Abstractions.RpcProxy<T> CreateProxy<T>(SharpLink.Abstractions.RpcProxyOptions? options = null)
             where T : SharpLink.Sdk.IService { }

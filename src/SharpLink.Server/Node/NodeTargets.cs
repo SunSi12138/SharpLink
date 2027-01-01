@@ -11,6 +11,10 @@ public sealed record NodeTargetOptions(IReadOnlyList<string> Endpoints)
     public int MinimumReadyEndpoints { get; init; } = 1;
     /// <summary>Minimum total eligible sessions.</summary>
     public int MinimumReadySessions { get; init; } = 1;
+    /// <summary>Consecutive failed connections per endpoint before suspending dials. Zero disables the circuit.</summary>
+    public int DialFailureThreshold { get; init; }
+    /// <summary>Time before one probe may connect and bind, from one millisecond to one day.</summary>
+    public TimeSpan CircuitOpenDuration { get; init; } = TimeSpan.FromSeconds(30);
     /// <summary>Allow selection below the readiness threshold.</summary>
     public bool AllowDegraded { get; init; }
     /// <summary>Optional exact remote subject.</summary>
@@ -37,7 +41,7 @@ public sealed partial class SharpLinkNode
     public ValueTask<RpcTarget> CreateTargetAsync(string name, NodeTargetOptions options, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
-        var set = PrepareTarget(options, null);
+        var set = PrepareTarget(options, null, new TargetPool(Limits));
         lock (_gate)
         {
             if (cancellationToken.IsCancellationRequested || _state != NodeState.Running || _targets.ContainsKey(name))
@@ -49,7 +53,7 @@ public sealed partial class SharpLinkNode
             }
             var target = new RpcTarget(this, name, set);
             _targets.Add(name, target);
-            set.Start();
+            set.Start(initial: true);
             return new(target);
         }
     }
@@ -69,14 +73,26 @@ public sealed partial class SharpLinkNode
     internal bool CanSubmit(RpcTarget target, BoundRoutes[] cohort, PeerSession selected, IRequestSubmission? submission)
     {
         lock (_gate)
-            return _state == NodeState.Running && target.Removed == null &&
-                target.Current.MeetsMinimum(cohort.Where(r => !r.Retired).Select(r => r.Session), selected) &&
-                submission?.TrySubmit() != false;
+        {
+            if (_state != NodeState.Running || target.Removed != null ||
+                !target.Current.MeetsMinimum(cohort.Where(r => !r.Retired).Select(r => r.Session), selected) ||
+                submission?.TrySubmit() == false) return false;
+            if (submission != null) target.Current.Pool.Selected();
+            return true;
+        }
     }
 
-    internal TargetSet PrepareTarget(NodeTargetOptions options, DateTimeOffset? expires)
+    internal NodeTargetStatus TargetStatus(RpcTarget target)
+    {
+        lock (_gate) return target.Current.Status(target.Version);
+    }
+
+    internal TargetSet PrepareTarget(NodeTargetOptions options, DateTimeOffset? expires, TargetPool pool)
     {
         ArgumentNullException.ThrowIfNull(options);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.DialFailureThreshold);
+        if (options.CircuitOpenDuration < TimeSpan.FromMilliseconds(1) || options.CircuitOpenDuration > TimeSpan.FromDays(1))
+            throw new ArgumentOutOfRangeException(nameof(options.CircuitOpenDuration));
         var names = options.Endpoints.ToArray();
         var contracts = options.RequiredContracts.ToArray();
         if (names.Distinct(StringComparer.Ordinal).Count() != names.Length ||
@@ -94,7 +110,7 @@ public sealed partial class SharpLinkNode
                 var (contract, _) = ResolveContract(type);
                 return new ContractView(contract.ContractId, default, contract.Methods);
             }).ToArray(), StringComparer.Ordinal);
-        return new(this, options with { Endpoints = names, RequiredContracts = contracts }, views, expires, _stopping.Token);
+        return new(this, options with { Endpoints = names, RequiredContracts = contracts }, views, expires, _stopping.Token, pool);
     }
 
     internal TargetChange BeginTargetChange(RpcTarget target, long? expectedRevision)
@@ -123,6 +139,7 @@ public sealed partial class SharpLinkNode
             if (candidate != null)
             {
                 if (candidate.Expired || !candidate.CanPublish) throw Conflict();
+                candidate.Publish();
                 target.Current = candidate;
                 if (sourceRevision.HasValue) target.SourceRevision = sourceRevision.Value;
             }
@@ -155,12 +172,15 @@ public sealed class RpcTarget : IAsyncDisposable
     /// <summary>Latest successful local revision.</summary>
     public long Revision => Volatile.Read(ref Version);
     /// <summary>Current qualified session and endpoint counts.</summary>
-    public NodeTargetStatus Status => Current.Status(Revision);
+    public NodeTargetStatus Status => _node.TargetStatus(this);
+    /// <summary>Local counters across all revisions of this registration.</summary>
+    public NodeTargetStatistics Statistics => Current.Pool.Statistics;
 
     /// <summary>Waits for both endpoint and session minima within a single timeout.</summary>
     public async Task WaitForReadyAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
     {
         using var limit = new CancellationTokenSource(timeout, _node.Clock);
+        var started = _node.Clock.GetTimestamp();
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(limit.Token, cancellationToken);
         try
         {
@@ -172,6 +192,7 @@ public sealed class RpcTarget : IAsyncDisposable
         }
         catch (OperationCanceledException) when (limit.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         { throw new TimeoutException("Target readiness timed out."); }
+        finally { Current.Pool.Waited(_node.Clock.GetElapsedTime(started)); }
     }
 
     /// <summary>Creates a prepared target proxy. New calls cannot escape this target's qualified session set.</summary>
@@ -227,7 +248,7 @@ public sealed class RpcTarget : IAsyncDisposable
             }
             if (deadline.IsExpired(_node.Clock)) throw new TimeoutException("Target change timed out.");
             token.ThrowIfCancellationRequested();
-            next = _node.PrepareTarget(options!, snapshot?.ExpiresAt);
+            next = _node.PrepareTarget(options!, snapshot?.ExpiresAt, Current.Pool);
             next.Start();
             await next.WaitForPublicationAsync(token).ConfigureAwait(false);
             if (deadline.IsExpired(_node.Clock)) throw new TimeoutException("Target change timed out.");
@@ -273,8 +294,8 @@ internal sealed class TargetChange(long revision, CancellationToken lifetime) : 
     public void Dispose() => _completion.TrySetResult(Tail);
 }
 
-internal sealed class TargetSet(SharpLinkNode node, NodeTargetOptions options,
-    Dictionary<string, ContractView[]> requirements, DateTimeOffset? expires, CancellationToken stopping)
+internal sealed partial class TargetSet(SharpLinkNode node, NodeTargetOptions options,
+    Dictionary<string, ContractView[]> requirements, DateTimeOffset? expires, CancellationToken stopping, TargetPool pool)
 {
     private readonly CancellationTokenSource _stop = CancellationTokenSource.CreateLinkedTokenSource(stopping);
     private readonly ConcurrentDictionary<PeerSession, BoundRoutes[]> _ready = [];
@@ -294,37 +315,14 @@ internal sealed class TargetSet(SharpLinkNode node, NodeTargetOptions options,
         return change;
     }
 
-    internal readonly TaskCompletionSource Ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    internal bool Expired => expires <= node.Clock.GetUtcNow();
+    private readonly TaskCompletionSource _publication = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal bool Expired => Volatile.Read(ref _expired) != 0 || expires <= node.Clock.GetUtcNow();
     internal bool CanPublish => options.Endpoints.Count == 0 || Status(0).IsReady;
 
-    internal async Task WaitForPublicationAsync(CancellationToken token)
-    {
-        if (options.Endpoints.Count == 0) return;
-        if (expires is not { } expiry)
-        {
-            await Ready.Task.WaitAsync(token).ConfigureAwait(false);
-            return;
-        }
-        while (true)
-        {
-            var remaining = expiry - node.Clock.GetUtcNow();
-            if (remaining <= TimeSpan.Zero) throw new RpcChangeException(RpcChangeCode.Conflict, "Target snapshot expired.");
-            var slice = TimeSpan.FromDays(30);
-            try
-            {
-                await Ready.Task.WaitAsync(remaining > slice ? slice : remaining, node.Clock, token).ConfigureAwait(false);
-                return;
-            }
-            catch (TimeoutException) { /* Recheck wall-clock expiry after the timer fires. */ }
-        }
-    }
-
-    internal void Start()
-    {
-        _workers = Task.WhenAll(options.Endpoints.SelectMany(name =>
-            Enumerable.Range(0, options.SessionsPerEndpoint).Select(_ => Task.Run(() => SuperviseAsync(name)))));
-    }
+    // The same expiry monitor ends warm-up and supervises the published
+    // snapshot. Recheck readiness and expiry under the node lock when swapping.
+    internal Task WaitForPublicationAsync(CancellationToken token)
+        => options.Endpoints.Count == 0 ? Task.CompletedTask : _publication.Task.WaitAsync(token);
 
     private bool Eligible(PeerSession session)
         => session.IsActive && session.CanInvoke && (options.PeerId == null || session.PeerId == options.PeerId) &&
@@ -357,68 +355,15 @@ internal sealed class TargetSet(SharpLinkNode node, NodeTargetOptions options,
         return MeetsMinimum(sessions) ? sessions : [];
     }
 
-    private async Task SuperviseAsync(string name)
-    {
-        var contracts = requirements[name];
-        var token = _stop.Token;
-        var delay = 25;
-        while (!token.IsCancellationRequested && !Expired)
-        {
-            PeerSession? peer = null;
-            try
-            {
-                peer = await node.OpenSessionAsync(name, token).ConfigureAwait(false);
-                while (Eligible(peer) && !Expired && !token.IsCancellationRequested)
-                {
-                    // Join all the observers even on cancellation. A later
-                    // contract can fail while earlier exchanges are in flight.
-                    var routes = await Task.WhenAll(contracts.Select(view => peer.RequireBindingAsync(view, token)))
-                        .ConfigureAwait(false);
-                    if (!Eligible(peer)) break;
-                    _ready[peer] = routes;
-                    node.SessionsChanged();
-                    if (Status(0).IsReady) Ready.TrySetResult();
-                    delay = 25;
-                    while (Eligible(peer) && !Expired && !routes.Any(r => r.Retired))
-                        await Task.Delay(TimeSpan.FromMilliseconds(50), node.Clock, token).ConfigureAwait(false);
-                    _ready.TryRemove(peer, out _);
-                }
-            }
-            catch (Exception) when (token.IsCancellationRequested) { return; }
-            catch (Exception error) { System.Diagnostics.Trace.TraceInformation("Dial failed: {0}", error.GetType().Name); }
-            finally
-            {
-                if (peer != null)
-                {
-                    _ready.TryRemove(peer, out _);
-                    try
-                    {
-                        await peer.DrainAsync().WaitAsync(node.Limits.CallTimeout, node.Clock, _discard.Token)
-                            .ConfigureAwait(false);
-                    }
-                    catch (Exception) { peer.Abort(); }
-                    try { await peer.Completion.ConfigureAwait(false); }
-                    catch (Exception error)
-                    {
-                        System.Diagnostics.Trace.TraceError("Target peer cleanup failed for {0}: {1}", name, error.GetType().Name);
-                        if (token.IsCancellationRequested) throw;
-                    }
-                }
-            }
-            if (token.IsCancellationRequested) return;
-            try { await Task.Delay(TimeSpan.FromMilliseconds(Random.Shared.Next(delay, delay * 2)), node.Clock, token).ConfigureAwait(false); }
-            catch (OperationCanceledException) { return; }
-            delay = Math.Min(5000, delay * 2);
-        }
-    }
-
     internal Retirement Retire(bool unpublished = false)
     {
         // Failed candidates have no submitted target work to drain. Abort even
         // if a half-open peer never answers GoAway and the clock is frozen.
-        if (Interlocked.Exchange(ref _retired, 1) == 0) _ = Task.Run(async () =>
+        if (Interlocked.Exchange(ref _retired, 1) != 0) return new([_drain], node.Clock);
+        _capacity.Retire();
+        _ = Task.Run(async () =>
         {
-            Ready.TrySetCanceled();
+            _publication.TrySetCanceled();
             try
             {
                 if (unpublished) _discard.Cancel();

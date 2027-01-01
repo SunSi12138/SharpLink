@@ -5,6 +5,11 @@ public sealed record NodeLimits
 {
     /// <summary>Maximum active and negotiating sessions.</summary>
     public int MaxSessions { get; init; } = 256;
+    /// <summary>
+    /// Extra sessions permitted per target registration during a replacement, within MaxSessions.
+    /// Zero disables overlapping warm-up. By default only the node-wide limit applies.
+    /// </summary>
+    public int MaxTargetSurgeSessions { get; init; } = int.MaxValue;
     /// <summary>Maximum simultaneous connection attempts.</summary>
     public int MaxHandshakes { get; init; } = 32;
     /// <summary>Maximum simultaneous business executions.</summary>
@@ -48,7 +53,7 @@ public sealed record NodeLimits
 
     internal void Validate()
     {
-        if (MaxSessions < 1 || MaxHandshakes < 1 || MaxCalls < 1 || MaxCallsPerIdentity < 1 ||
+        if (MaxSessions < 1 || MaxTargetSurgeSessions < 0 || MaxHandshakes < 1 || MaxCalls < 1 || MaxCallsPerIdentity < 1 ||
             MaxSchemaListBytes < 1 || MaxQueuedCalls < 0 || MaxCallsPerMethod < 1 || MaxCallsPerContract < 1 || MaxRoutes is < 1 or > 0xFFFFFF || MaxPayloadBytes < 256 ||
             MaxDecoders < 1 || MaxCompressedBytes < 1 || MaxExpandedBytes < 1 ||
             ReceiveBytes < MaxPayloadBytes || ControlReserve < 64 || ResponseReserve < 64 ||
