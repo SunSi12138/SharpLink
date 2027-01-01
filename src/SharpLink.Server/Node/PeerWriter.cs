@@ -21,7 +21,8 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
     private const int BatchBytes = 4096;
     // A stream producer can be suspended between two items. Keep its hold
     // until it stops enqueueing, plus one for every accepted physical write.
-    // Only the producer awaits the result, once, before any terminal frame.
+    // The producer or deadline owner closes the hold once. Both can
+    // observe the same receipt before publishing a terminal frame.
     internal sealed class ItemWindow() : TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
     {
         private int _remaining = 1;
@@ -131,6 +132,37 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
         return Enqueue(frame, withdraw, deadline, selection, attempt, submission, null);
     }
 
+    // A successful result can still turn into a capacity failure. Reserve
+    // first, then settle the logical outcome before making the reply visible.
+    // Neither candidate suspension (which can enqueue Invalidate) nor a
+    // diagnostics callback may run under the writer lock.
+    internal Task SendReply(PeerFrame frame, Action accepted)
+    {
+        if (frame.Kind != PeerOp.Response) throw new ArgumentException("Expected a reply.", nameof(frame));
+        var size = frame.Size;
+        lock (_gate)
+        {
+            if (_closed) throw PeerSession.Unavailable();
+            if (frame.BodySize > maxPayload || size > Limit(frame.Lane) - _bytes || _waiting != null) throw Capacity();
+            _bytes += size;
+        }
+        try { accepted(); }
+        catch
+        {
+            bool wake;
+            lock (_gate)
+            {
+                _bytes -= size;
+                var idle = _pending == 0;
+                if (!_closed) AdmitWaiting();
+                wake = idle && _pending != 0;
+            }
+            if (wake) _ready.Release();
+            throw;
+        }
+        return Enqueue(frame, default, null, null, null, null, null, reserved: true);
+    }
+
     internal Task SendWhenReady(PeerOp kind, byte origin, long id, int bodySize, Func<byte[]> encode,
         CancellationToken withdraw = default)
     {
@@ -198,17 +230,20 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
 
     private Task Enqueue(PeerFrame frame, CancellationToken withdraw, RpcDeadline? deadline, RouteSelection? selection,
         NodeTelemetry.Scope? attempt, IRequestSubmission? submission, ItemWindow? window, Deferred? deferred = null,
-        bool canDefer = false)
+        bool canDefer = false, bool reserved = false)
     {
         bool wake;
         Task receipt;
         lock (_gate)
         {
+            // Transfer the reservation to the published work or refund it
+            // on shutdown. A later waiter cannot displace an accepted reply.
+            if (reserved) _bytes -= frame.Size;
             if (_closed) throw PeerSession.Unavailable();
             int lane = frame.Lane;
             int size = deferred?.Size ?? frame.Size;
             if (frame.BodySize > maxPayload || size > Limit(lane)) throw Capacity();
-            var wait = size > Limit(lane) - _bytes || _waiting != null;
+            var wait = !reserved && (size > Limit(lane) - _bytes || _waiting != null);
             if (wait)
             {
                 if (deferred == null && !canDefer) throw Capacity();
@@ -231,19 +266,23 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
             receipt = completion.Task;
             if (wait)
             {
-                // At least one admitted write owns the pump whenever a
-                // waiter exists. Its release will retry admission.
+                // Admitted work or a reserved response will drive the
+                // pump on publication and retry admission on release.
+                var idle = _pending == 0;
                 _waiting![lane].Enqueue(work);
                 AdmitWaiting();
-                return completion.Task;
+                wake = idle && _pending != 0;
             }
-            frame.Tail?.Retain();
-            window?.AddItem();
-            _bytes += size;
-            _lanes[lane].Enqueue(work);
-            // Only an idle pump needs a wakeup. The in-flight turn remains
-            // counted until its physical completion or withdrawal.
-            wake = ++_pending == 1;
+            else
+            {
+                frame.Tail?.Retain();
+                window?.AddItem();
+                _bytes += size;
+                _lanes[lane].Enqueue(work);
+                // Only an idle pump needs a wakeup. The in-flight turn remains
+                // counted until its physical completion or withdrawal.
+                wake = ++_pending == 1;
+            }
         }
         // Schedule the pump outside the queue lock. A second producer can
         // append to this turn without competing with the semaphore wakeup.

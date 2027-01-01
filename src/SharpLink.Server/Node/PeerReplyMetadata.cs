@@ -37,6 +37,17 @@ internal sealed class PeerReplyMetadata(long id, bool stream, int maxBody) : IRe
         return length;
     }
 
+    // Encoding can still lose to the deadline. Both paths may read the
+    // sealed value, but only the terminal owner clears it with Close.
+    internal SharpLinkMetadata? Seal()
+    {
+        lock (_gate)
+        {
+            _closed = true;
+            return _value;
+        }
+    }
+
     internal SharpLinkMetadata? Close()
     {
         lock (_gate)

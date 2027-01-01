@@ -199,10 +199,12 @@ public sealed partial class SharpLinkNode
 
     internal async ValueTask<RpcServiceCall<T>> AcquireAsync<T>(RpcRegistration? registration, string endpoint,
         SharpLinkAuthenticationContext? auth, string sessionId, long contract, long methodId, long? generation, CancellationToken token,
-        DeadlineCancellation? cancellation = null)
+        DeadlineCancellation? cancellation = null, NodeTelemetry.AdmissionTiming? timing = null)
     {
         var queued = false;
-        var started = NodeTelemetry.Queued();
+        // Gateway admission runs on the caller. Native requests capture
+        // their timestamps here and report after leaving the session reader.
+        var started = registration == null ? 0 : NodeTelemetry.Queued();
         try
         {
             while (true)
@@ -234,7 +236,8 @@ public sealed partial class SharpLinkNode
         finally
         {
             if (queued) lock (_gate) --_queued;
-            NodeTelemetry.FinishQueue(started, "admission");
+            timing?.Stop();
+            if (started != 0) NodeTelemetry.FinishQueue(started, "admission");
         }
     }
 

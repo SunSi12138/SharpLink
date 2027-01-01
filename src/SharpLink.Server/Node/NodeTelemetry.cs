@@ -21,14 +21,15 @@ public static class NodeTelemetry
     internal sealed class Scope
     {
         private readonly Activity? _activity;
-        private readonly long _started = Stopwatch.GetTimestamp();
+        private readonly long _started;
         private readonly bool _attempt;
         private readonly string _direction, _kind;
         private string? _role;
         private volatile bool _submitted;
 
-        internal Scope(bool inbound, RpcMethodDescriptor method, PeerTransportRole? role, bool attempt)
+        internal Scope(bool inbound, RpcMethodDescriptor method, PeerTransportRole? role, bool attempt, long started)
         {
+            _started = started != 0 ? started : Stopwatch.GetTimestamp();
             _attempt = attempt;
             _direction = inbound ? "inbound" : "outbound";
             _kind = method.Kind.ToString();
@@ -81,8 +82,9 @@ public static class NodeTelemetry
                 }
                 else
                 {
-                    Calls.Add(1, tags);
-                    Duration.Record(Stopwatch.GetElapsedTime(_started).TotalSeconds, tags);
+                    var elapsed = Stopwatch.GetElapsedTime(_started).TotalSeconds;
+                    SharpLinkTelemetryObserverIsolation.Add(Calls, 1, tags);
+                    SharpLinkTelemetryObserverIsolation.Record(Duration, elapsed, tags);
                 }
             }
             catch (Exception) { /* Diagnostics callbacks cannot change call completion. */ }
@@ -90,16 +92,34 @@ public static class NodeTelemetry
         }
     }
 
-    internal static Scope? Begin(bool inbound, RpcMethodDescriptor method, PeerTransportRole? role = null, bool attempt = false)
+    internal static Scope? Begin(bool inbound, RpcMethodDescriptor method, PeerTransportRole? role = null,
+        bool attempt = false, long started = 0)
         => (attempt ? Attempts.Enabled : Calls.Enabled || Duration.Enabled) || ActivitySource.HasListeners()
-            ? new(inbound, method, role, attempt) : null;
+            ? new(inbound, method, role, attempt, started) : null;
+
+    // Capture both endpoints on the admission path. The synchronous fast
+    // path can run on the sole session reader, so publish only on dispatch.
+    internal sealed class AdmissionTiming
+    {
+        internal readonly long Started = Stopwatch.GetTimestamp();
+        private long _ended;
+
+        internal void Stop() => _ended = Stopwatch.GetTimestamp();
+        internal void Publish() => FinishQueue(Started, "admission", _ended);
+    }
+
+    internal static AdmissionTiming? StartAdmission() => QueueTime.Enabled || Duration.Enabled ? new() : null;
 
     internal static long Queued() => QueueTime.Enabled ? Stopwatch.GetTimestamp() : 0;
 
-    internal static void FinishQueue(long started, string stage)
+    internal static void FinishQueue(long started, string stage, long ended = 0)
     {
         if (started == 0) return;
-        try { QueueTime.Record(Stopwatch.GetElapsedTime(started).TotalSeconds, new KeyValuePair<string, object?>("rpc.stage", stage)); }
+        try
+        {
+            var elapsed = Stopwatch.GetElapsedTime(started, ended == 0 ? Stopwatch.GetTimestamp() : ended);
+            QueueTime.Record(elapsed.TotalSeconds, new KeyValuePair<string, object?>("rpc.stage", stage));
+        }
         catch (Exception) { }
     }
 
