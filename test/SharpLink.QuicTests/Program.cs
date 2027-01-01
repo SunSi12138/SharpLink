@@ -76,6 +76,12 @@ internal static partial class Smoke
         await VerifyDisconnectAsync(certs, true, token);
         Progress("VerifyPoolAsync");
         await VerifyPoolAsync(certs, token);
+        Progress("VerifyNativeOpenAsync");
+        await VerifyNativeOpenAsync(certs, token);
+        Progress("VerifyFullQueueShutdownAsync");
+        await VerifyFullQueueShutdownAsync(certs, token);
+        Progress("VerifyParentReplacementAsync");
+        await VerifyParentReplacementAsync(certs, token);
         Progress("VerifyNodeAsync");
         await VerifyNodeAsync(certs, token);
         await using var listener = await QuicServerTransportListener.ListenAsync(

@@ -23,6 +23,7 @@ public sealed class QuicClientTransportFactory : IClientTransportFactory
     private int _connections;
     private int _streams;
 
+    internal int AvailableSessions => _capacity.CurrentCount;
     internal CancellationToken Stopping => _stop.Token;
 
     /// <summary>Total physical connections established by this pool.</summary>

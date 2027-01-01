@@ -14,6 +14,9 @@ public sealed class QuicServerTransportListener : IServerTransportListener
     private int _accepted;
     private int _rejected;
 
+    // A full handoff queue must be observable without guessing when UDP packets arrive.
+    internal TaskCompletionSource? ReadyWriterBlocked { private get; set; }
+
     private QuicServerTransportListener(QuicListener listener, QuicTransportOptions options)
     {
         _listener = listener;
@@ -127,7 +130,10 @@ public sealed class QuicServerTransportListener : IServerTransportListener
                 try
                 {
                     token.ThrowIfCancellationRequested();
-                    await _ready.Writer.WriteAsync(session, token).ConfigureAwait(false);
+                    var handoff = _ready.Writer.WriteAsync(session, token);
+                    if (!handoff.IsCompleted)
+                        ReadyWriterBlocked?.TrySetResult();
+                    await handoff.ConfigureAwait(false);
                 }
                 catch
                 {

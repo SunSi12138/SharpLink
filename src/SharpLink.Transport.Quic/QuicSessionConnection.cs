@@ -45,12 +45,14 @@ public sealed class QuicSessionConnection : IMultiplexedSessionTransport, IVecto
         ReadOnlyMemory<ReadOnlyMemory<byte>> segments, CancellationToken cancellationToken)
         => ((SessionWriter)Output).WriteVectoredAsync(segments, cancellationToken);
 
+    internal QuicConnection ParentConnection => _parent.Connection;
+
     /// <summary>Negotiated TLS version.</summary>
-    public SslProtocols SslProtocol => _parent.Connection.SslProtocol;
+    public SslProtocols SslProtocol => ParentConnection.SslProtocol;
     /// <summary>Negotiated application protocol.</summary>
-    public SslApplicationProtocol NegotiatedProtocol => _parent.Connection.NegotiatedApplicationProtocol;
+    public SslApplicationProtocol NegotiatedProtocol => ParentConnection.NegotiatedApplicationProtocol;
     /// <summary>TLS cipher suite selected for the parent.</summary>
-    public TlsCipherSuite NegotiatedCipherSuite => _parent.Connection.NegotiatedCipherSuite;
+    public TlsCipherSuite NegotiatedCipherSuite => ParentConnection.NegotiatedCipherSuite;
 
     /// <inheritdoc />
     public ValueTask CompleteWritesAsync(CancellationToken cancellationToken = default)
