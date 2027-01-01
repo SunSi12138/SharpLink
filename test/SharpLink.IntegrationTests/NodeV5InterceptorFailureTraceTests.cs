@@ -28,13 +28,21 @@ public sealed partial class NodeV5Tests
 
     [Test]
     [NotInParallel]
-    [Arguments("deadline", false, false)]
-    [Arguments("caller", false, false)]
-    [Arguments("deadline-then-caller", false, false)]
-    [Arguments("deadline", true, false)]
-    [Arguments("deadline", true, true)]
-    [Arguments("caller", true, true)]
-    public async Task AttemptReportsTheWinningInterceptorBudgetCause(string cause, bool meterOnly, bool stream)
+    [Arguments("deadline")]
+    [Arguments("caller")]
+    [Arguments("deadline-then-caller")]
+    public Task AttemptReportsTheWinningInterceptorBudgetCause(string cause)
+        => CheckInterceptorBudgetCause(cause, false, false);
+
+    [Test]
+    [NotInParallel]
+    [Arguments("deadline", false)]
+    [Arguments("deadline", true)]
+    [Arguments("caller", true)]
+    public Task AttemptMeterOnlyReportsTheWinningInterceptorBudgetCause(string cause, bool stream)
+        => CheckInterceptorBudgetCause(cause, true, stream);
+
+    private static async Task CheckInterceptorBudgetCause(string cause, bool meterOnly, bool stream)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var caller = new CancellationTokenSource();
