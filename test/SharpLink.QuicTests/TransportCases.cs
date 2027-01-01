@@ -3,10 +3,11 @@ using SharpLink.Runtime;
 
 namespace SharpLink.Transport.Quic.Tests;
 
-internal static class TransportCases
+internal static partial class TransportCases
 {
     internal static async Task RunAsync(TestCertificates certs, CancellationToken token)
     {
+        await RunProcessMatrixAsync(certs, token);
         var name = $"sl-{Guid.NewGuid():N}";
         var tcp = new SocketServerTransportListener(new IPEndPoint(IPAddress.Loopback, 0));
         await ExerciseAsync("tcp", tcp, new SocketClientTransportFactory(tcp.LocalEndPoint!), token);
@@ -40,60 +41,22 @@ internal static class TransportCases
     {
         await using var server = listener;
         await using var client = factory;
-        Smoke.Progress($"{name} accept");
-        var pending = AcceptAsync(server, token);
-        Smoke.Progress($"{name} connect");
-        await using var caller = await client.ConnectAsync(token);
-        ReadOnlyMemory<byte>[] segments = [new byte[] { 1 }, default, new byte[] { 2, 3 }];
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var close = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Smoke.Progress($"{name} in-process");
+        var peer = Task.Run(() => RunCallerAsync(client, () =>
+        {
+            held.TrySetResult();
+            return close.Task.WaitAsync(lifetime.Token);
+        }, lifetime.Token), lifetime.Token);
         try
         {
-            await caller.WriteBatchAsync(segments, 2, token);
-            throw new InvalidDataException("An oversized batch was submitted.");
+            var exercise = RunServerAsync(server, held.Task, () => close.TrySetResult(), lifetime.Token);
+            await JoinAsync(exercise, peer, lifetime);
         }
-        catch (SharpLinkException failure) when (failure.Code == SharpLinkErrorCode.ResourceExhausted) { }
-        Smoke.Progress($"{name} batch");
-        // QUIC exposes the accepted stream after the first write. Windows pipe
-        // flushes may wait for the peer to drain it. Drive both halves concurrently.
-        var writing = Task.Run(async () => await caller.WriteBatchAsync(segments, 3, token), token);
-        Smoke.Progress($"{name} await peer");
-        await using var remote = await pending.WaitAsync(token);
-        Smoke.Progress($"{name} read");
-        await ReadExactlyAsync(remote, new byte[] { 1, 2, 3 }, token);
-        var flush = await writing.WaitAsync(token);
-        if (flush.IsCanceled || flush.IsCompleted) throw new InvalidDataException("Premature flush termination.");
-        Smoke.Progress($"{name} release listener");
-        await server.DisposeAsync();
-        Smoke.Progress($"{name} release factory");
-        await client.DisposeAsync();
-        Smoke.Progress($"{name} reply");
-        foreach (var value in new byte[] { 42, 8, 16, 32 })
-        {
-            await ReplyAsync(remote, caller, value, token);
-        }
-        Smoke.Progress($"{name} half-close");
-        if (caller is IHalfCloseTransport half)
-        {
-            var finishing = Task.Run(async () => await half.CompleteWritesAsync(token), token);
-            var end = await remote.Input.ReadAsync(token);
-            var closed = end.IsCompleted && end.Buffer.IsEmpty;
-            remote.Input.AdvanceTo(end.Buffer.End);
-            if (!closed) throw new InvalidDataException("Missing half-close.");
-            await finishing.WaitAsync(token);
-            await ReplyAsync(remote, caller, 9, token);
-        }
-        Smoke.Progress($"{name} release caller");
-        await caller.DisposeAsync();
-        Smoke.Progress($"{name} release peer");
-        await remote.DisposeAsync();
-        Console.WriteLine($"TRANSPORT_PASS backend={name} mode=in-process");
-    }
-
-    private static async Task ReplyAsync(ITransportConnection remote, ITransportConnection caller, byte value, CancellationToken token)
-    {
-        var reading = Task.Run(() => ReadExactlyAsync(caller, new[] { value }, token), token);
-        var flush = await remote.Output.WriteAsync(new[] { value }, token);
-        if (flush.IsCanceled || flush.IsCompleted) throw new InvalidDataException("Premature reply termination.");
-        await reading.WaitAsync(token);
+        finally { await lifetime.CancelAsync(); }
+        Passed(name, "in-process");
     }
 
     private static async Task<ITransportConnection> AcceptAsync(IServerTransportListener listener, CancellationToken token)
