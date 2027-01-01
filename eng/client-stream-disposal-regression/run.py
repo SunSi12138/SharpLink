@@ -17,8 +17,8 @@ INTEGRATION = "test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj
 FIXTURE = "test/SharpLink.UnitTests/Client/ClientStreamProducerDeadlineTests.cs"
 FILTER = "/*/*/ClientStreamProducerDeadlineTests/ClientStreamTerminalShouldWaitForEnumeratorDisposal"
 FAILURE = "no clean or error stream terminal may be published while disposal is pending"
-FULL_COUNT = 3549
-INTEGRATION_COUNT = 1876
+FULL_COUNT = 3552
+INTEGRATION_COUNT = 1890
 HISTORICAL_RESTORE_PATCH = {
     "path": "Directory.Packages.props",
     "package": "System.Text.Json",
