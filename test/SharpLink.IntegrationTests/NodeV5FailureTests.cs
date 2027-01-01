@@ -66,6 +66,36 @@ public sealed partial class NodeV5Tests
 
     [Test]
     [NotInParallel]
+    [Arguments(SharpLinkErrorCode.AuthorizationDenied)]
+    [Arguments(SharpLinkErrorCode.DeadlineExceeded)]
+    public async Task SharedRemoteBindingFailureDoesNotStartAnAttempt(SharpLinkErrorCode status)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var incoming = new Pipe();
+        var outgoing = new Pipe();
+        await using var remote = new DrainPipe(outgoing, incoming);
+        await using var node = SharpLinkNode.CreateBuilder()
+            .Dial("wire", () => new DrainPipeFactory(new DrainPipe(incoming, outgoing))).AllowAnonymous("wire").Build();
+        var wire = new WirePeer(remote, ct);
+        await using var peer = await OpenBudgetPeerAsync(node, wire, ct);
+        var contract = node.ResolveContract(typeof(INodeV5Counter)).Contract;
+        using var samples = new FailureSamples();
+        var first = peer.GetProxy<INodeV5Counter>().Add(1, ct).AsTask();
+        (await wire.ReadAsync(2, 0, 1)).End(WireView(contract.ContractId, contract.Methods.ToArray()));
+        var second = peer.GetProxy<INodeV5Counter>().Add(2, ct).AsTask();
+        await wire.WriteAsync(3, 0, 1, PeerFrame.Result(new SharpLinkException(status, 321, "private")));
+        foreach (var call in new[] { first, second })
+            await ExpectAsync<SharpLinkException>(() => call.WaitAsync(ct),
+                error => error.Code == status && error.DetailCode == 321 && error.Data.Count == 0);
+        Check(samples.Attempts.Length == 0 && samples.Calls.Length == 2, "A binding started a business attempt.");
+        foreach (var span in samples.Calls)
+            CheckFailureEvent(span, status, "Prepare", "remote", false, 321, 0, false);
+        peer.Abort();
+    }
+
+    [Test]
+    [NotInParallel]
     [Arguments(false)]
     [Arguments(true)]
     public async Task SubmittedRequestsKeepThePeerRejectionThatWonTheTerminal(bool notification)
