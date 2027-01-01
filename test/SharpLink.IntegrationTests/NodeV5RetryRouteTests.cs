@@ -108,10 +108,16 @@ public sealed partial class NodeV5Tests
     }
 
     [Test]
-    [Arguments(false, false)]
-    [Arguments(true, false)]
-    [Arguments(true, true)]
-    public async Task SubmittedRetryCanReselectButCannotWaitForReconnect(bool replacementDuringBackoff, bool strict)
+    [Arguments(false)]
+    [Arguments(true)]
+    public Task SubmittedRetryCanReselectButCannotWaitForReconnect(bool replacementDuringBackoff)
+        => CheckSubmittedRetryAsync(replacementDuringBackoff, strict: false);
+
+    [Test]
+    public Task SubmittedStrictRetryKeepsUncertainDeliveryWithAnUnpreparedReplacement()
+        => CheckSubmittedRetryAsync(replacementDuringBackoff: true, strict: true);
+
+    private static async Task CheckSubmittedRetryAsync(bool replacementDuringBackoff, bool strict)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
