@@ -23,21 +23,24 @@ public sealed class SharpLinkEmitClient : IDynamicExecution
         private int _leases = 1;
         internal readonly SharpLinkDynamicClient Client;
         internal readonly Codec?[] Codecs;
-        internal readonly Dictionary<string, IRpcCodec<object?>[]> Inputs = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, RequestCodec> _methods = new(StringComparer.Ordinal);
 
         internal State(SharpLinkDynamicClient client, AssemblyLoadContext context, Codec?[] codecs,
             IEnumerable<string> methods)
         {
             (Client, _context, Codecs) = (client, context, codecs);
             foreach (var name in methods)
-                Inputs.Add(name, client.Lookup(name).Streams?.Select(f => (IRpcCodec<object?>)
-                    new StreamItem(At(this, f.TypeIndex), f.IsNullable)).ToArray() ?? []);
+            {
+                var schema = client.Lookup(name);
+                var request = schema.RequestTypeIndex < 0 ? Codec.Empty : At(this, schema.RequestTypeIndex);
+                _methods.Add(name, new(request, this, schema.Streams?.Select(f => (IRpcCodec<object?>)
+                    new StreamItem(At(this, f.TypeIndex), f.IsNullable)).ToArray() ?? []));
+            }
         }
 
-        internal void Check(string name)
-        {
-            if (!Inputs.ContainsKey(name)) throw new NotSupportedException("Method outside this Emit plan.");
-        }
+        internal RequestCodec Method(string name)
+            => _methods.TryGetValue(name, out var method) ? method :
+                throw new NotSupportedException("Method outside this Emit plan.");
 
         public void Retain()
         {
@@ -52,6 +55,30 @@ public sealed class SharpLinkEmitClient : IDynamicExecution
         public void Release()
         {
             if (Interlocked.Decrement(ref _leases) == 0) _context.Unload();
+        }
+    }
+
+    // A scalar call can return cancellation before its interceptor exits.
+    // Keep the plan alive for the actual chain, including a delayed next.
+    private sealed class RequestCodec(Codec codec, State state, IRpcCodec<object?>[] inputs)
+        : IRpcCodec<object?>, IRpcGeneratedUnaryClientRequest<object?>
+    {
+        internal Codec Payload => codec;
+        internal IRpcCodec<object?>[] Inputs => inputs;
+        public void Serialize(in object? value, IBufferWriter<byte> buffer) => codec.Serialize(value, buffer);
+        public object? Deserialize(in ReadOnlySequence<byte> buffer) => codec.Deserialize(buffer);
+
+        public async ValueTask<TResponse> InterceptAsync<TResponse, TTerminal>(RpcGeneratedUnaryInterceptors chain,
+            object? request, SharpLinkUnaryCallContext context, TTerminal terminal)
+            where TTerminal : struct, IRpcGeneratedUnaryTerminal<object?, TResponse>
+        {
+            state.Retain();
+            try
+            {
+                return await chain.InvokeAsync<object?, TResponse, TTerminal>(request, context, terminal)
+                    .ConfigureAwait(false);
+            }
+            finally { state.Release(); }
         }
     }
 
@@ -227,7 +254,7 @@ public sealed class SharpLinkEmitClient : IDynamicExecution
     public DynamicMethodPlan BindMethod(string name)
     {
         var state = Current;
-        state.Check(name);
+        _ = state.Method(name);
         return new(state.Client, state.Client.Lookup(name), this, null);
     }
 
@@ -254,7 +281,7 @@ public sealed class SharpLinkEmitClient : IDynamicExecution
             var (channel, method, schema) = state.Client.ResolveNative(name, streams is not null, false, token);
             var request = Request(state, schema, arguments);
             var inputs = streams is null ? default :
-                NativeStreams<object?>.Bind(schema, streams, state.Inputs[name], state);
+                NativeStreams<object?>.Bind(schema, streams, request.Inputs, state);
             object? value = arguments;
             if (method.Kind == RpcMethodKind.OneWay)
             {
@@ -302,14 +329,14 @@ public sealed class SharpLinkEmitClient : IDynamicExecution
         var request = Request(state, schema, arguments);
         var response = At(state, schema.ResponseTypeIndex);
         var inputs = streams is null ? default :
-            NativeStreams<object?>.Bind(schema, streams, state.Inputs[name], state);
+            NativeStreams<object?>.Bind(schema, streams, request.Inputs, state);
         // Creating the native stream captures the same monotonic deadline as
         // generated proxies and the interpreter. It does not send a request.
         object? value = arguments;
         var codec = SchemaChannelProjection.StreamOutput(state.Client.Schema, schema.ResponseTypeIndex, Transport(response));
         var output = streams is null
-            ? channel.InvokeServerStreamingAsync(method, value, request, codec, metadata, token)
-            : channel.InvokeDuplexStreamingAsync(method, value, request, codec, inputs, metadata, token);
+            ? channel.InvokeServerStreamingAsync(method, value, request.Payload, codec, metadata, token)
+            : channel.InvokeDuplexStreamingAsync(method, value, request.Payload, codec, inputs, metadata, token);
         var reader = new OutputReader(this);
         _pending.Add(reader, new(output, response.ImmutableResponse is not null, method.ResponseNullable));
         // Dispose might have cleared the table before this insertion.
@@ -321,13 +348,13 @@ public sealed class SharpLinkEmitClient : IDynamicExecution
         return new SingleReader<object?>(reader);
     }
 
-    private static Codec Request(State state, SchemaMethodDescriptor schema, ITuple? arguments)
+    private static RequestCodec Request(State state,
+        SchemaMethodDescriptor schema, ITuple? arguments)
     {
-        state.Check(schema.Name);
-        var request = schema.RequestTypeIndex < 0 ? Codec.Empty : At(state, schema.RequestTypeIndex);
-        if (schema.RequestTypeIndex < 0 ? arguments is not null : arguments?.GetType() != request.ValueType)
+        var method = state.Method(schema.Name);
+        if (schema.RequestTypeIndex < 0 ? arguments is not null : arguments?.GetType() != method.Payload.ValueType)
             throw Codec.Invalid("Expected this method's argument vector from the same Emit client.");
-        return request;
+        return method;
     }
 
     private static IRpcCodec<object?> Transport(Codec response)

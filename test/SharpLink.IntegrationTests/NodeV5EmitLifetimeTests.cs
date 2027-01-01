@@ -313,4 +313,57 @@ public sealed partial class NodeV5Tests
             yield break;
         }
     }
+
+    private sealed class HeldEmitInterceptor : ISharpLinkInterceptor
+    {
+        internal readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(TRequest request,
+            SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+        {
+            Entered.TrySetResult();
+            await Resume.Task;
+            return await next.InvokeAsync(request);
+        }
+    }
+
+    [Test]
+    [Arguments(nameof(IEmitV5.ProductAsync))]
+    [Arguments(nameof(IEmitV5.SumAsync))]
+    [Arguments(nameof(IEmitV5.PostAsync))]
+    public Task EmitScalarLeaseWaitsForCancelledInterceptorExit(string method)
+        => WithEmitView(async (view, service, client, _, ct) =>
+    {
+        var held = new HeldEmitInterceptor();
+        await client.ReplaceInterceptorsAsync([SharpLinkInterceptorRegistration.Around(held)],
+            outbound: true, cancellationToken: ct);
+        using var cancel = new CancellationTokenSource();
+        using var plan = view.CreatePlan(DynamicExecutionPolicy.EmitRequired, new SharpLinkEmitProvider());
+        var lifetime = ObserveEmitPlan(plan.BindMethod("ProductAsync"));
+        var bound = plan.BindMethod(method);
+        var call = (method switch
+        {
+            nameof(IEmitV5.SumAsync) => bound.InvokeClientStreamingAsync(bound.CreateArguments(5),
+                OutputInputs(Empty(), Empty()), cancel.Token),
+            nameof(IEmitV5.PostAsync) => bound.InvokeClientStreamingAsync(null,
+                new Dictionary<string, IAsyncEnumerable<object?>> { ["values"] = Empty() }, cancel.Token),
+            _ => bound.InvokeAsync(cancellationToken: cancel.Token)
+        }).AsTask();
+        try
+        {
+            await held.Entered.Task.WaitAsync(ct);
+            plan.Dispose();
+            await cancel.CancelAsync();
+            await ExpectAsync<OperationCanceledException>(() => call.WaitAsync(ct),
+                error => error.CancellationToken == cancel.Token);
+            Check(!lifetime.Unloading.IsCompleted, "Emit unloaded before the cancelled scalar interceptor exited.");
+        }
+        finally { held.Resume.TrySetResult(); }
+        await lifetime.Unloading.WaitAsync(ct);
+        await CollectEmitReferences(() => lifetime.Alive, ct);
+        Check(!lifetime.Alive && !service.Posted.Task.IsCompleted, "The late continuation retained or sent the call.");
+
+        static async IAsyncEnumerable<object?> Empty() { await Task.Yield(); yield break; }
+    });
 }
