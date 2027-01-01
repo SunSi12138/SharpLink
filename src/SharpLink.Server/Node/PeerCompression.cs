@@ -171,22 +171,28 @@ public sealed partial class PeerSession
         if (payload.Length != 9 || payload[8] > 1) throw PeerFrame.Protocol();
         var revision = BinaryPrimitives.ReadInt64LittleEndian(payload);
         if (revision <= 0) throw PeerFrame.Protocol();
+        bool enabled = payload[8] == 1;
+        var receipt = new byte[sizeof(long)];
         lock (_preferenceGate)
         {
+            // The receipt identifies the effective setting by revision alone.
+            // Only an identical replay can acknowledge the same revision.
+            if (revision == _appliedPreference && enabled != _allowResponses) throw PeerFrame.Protocol();
             if (revision > _appliedPreference)
             {
-                _allowResponses = payload[8] == 1;
+                _allowResponses = enabled;
                 _appliedPreference = revision;
             }
-            return PeerFrame.Encode(w => w.Write(_appliedPreference));
+            BinaryPrimitives.WriteInt64LittleEndian(receipt, _appliedPreference);
         }
+        return receipt;
     }
 
     private CompressionSendPolicySnapshot? CapturePolicy(bool response)
     {
         if (_compression == null) return null;
-        if (response) lock (_preferenceGate) if (!_allowResponses) return null;
-        return _node.SendPolicy(response);
+        if (!response) return _node.SendPolicy(false);
+        lock (_preferenceGate) return _allowResponses ? _node.SendPolicy(true) : null;
     }
 
     private static bool MayCompress(int length,

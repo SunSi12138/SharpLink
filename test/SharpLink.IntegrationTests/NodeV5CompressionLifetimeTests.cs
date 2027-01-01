@@ -36,11 +36,31 @@ public sealed partial class NodeV5Tests
 
         async Task UpdateAsync(bool enabled, long revision)
         {
-            long applied = peerPreference
-                ? await peer.SetResponseCompressionAsync(enabled, ct)
-                : (await sender.UpdateCompressionAsync(new() { MinimumPayloadBytes = enabled ? 1024 : size * 2 },
-                    responses: true, expectedRevision: revision - 1, cancellationToken: ct)).Revision;
-            Check(applied == revision, "The response compression update was not acknowledged.");
+            if (!peerPreference)
+            {
+                var receipt = await sender.UpdateCompressionAsync(new() { MinimumPayloadBytes = enabled ? 1024 : size * 2 },
+                    responses: true, expectedRevision: revision - 1, cancellationToken: ct);
+                Check(receipt.Revision == revision, "The response compression update was not acknowledged.");
+                return;
+            }
+
+            // Either control update may be applied first. Replay it after
+            // both receipts to force a stale delivery regardless of scheduling.
+            long latest = 2 * revision;
+            var first = peer.SetResponseCompressionAsync(!enabled, ct).AsTask();
+            var second = peer.SetResponseCompressionAsync(enabled, ct).AsTask();
+            var replies = await Task.WhenAll(first, second).WaitAsync(ct);
+            Check((replies[0] == latest - 1 || replies[0] == latest) && replies[1] == latest,
+                "Concurrent preferences did not acknowledge the effective revision.");
+
+            Task<byte[]> ReplayAsync(long version, bool allow)
+                => peer.QueryAsync(6, [.. I64(version), (byte)(allow ? 1 : 0)], ct);
+
+            Check((await ReplayAsync(latest - 1, !enabled)).SequenceEqual(I64(latest)) &&
+                (await ReplayAsync(latest, enabled)).SequenceEqual(I64(latest)),
+                "A late or repeated preference changed the effective revision.");
+            await ExpectAsync<SharpLinkException>(() => ReplayAsync(latest, !enabled),
+                e => e.Code == SharpLinkErrorCode.ProtocolViolation);
         }
 
         async Task ReadAsync(IAsyncEnumerator<byte[]> stream, int count, bool compressed)

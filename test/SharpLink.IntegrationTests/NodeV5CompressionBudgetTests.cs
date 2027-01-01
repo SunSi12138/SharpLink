@@ -106,12 +106,12 @@ public sealed partial class NodeV5Tests
         var peer = await client.OpenSessionAsync("dial", ct);
         Check((peer.CompressionProfile != null) == negotiated, "Unexpected compression negotiation.");
         if (!negotiated)
+        {
             await ExpectAsync<SharpLinkException>(() => peer.SetResponseCompressionAsync(true, ct).AsTask(),
                 e => e.Code == SharpLinkErrorCode.FailedPrecondition);
-
-        // The byte[] codec prefixes four length bytes (three RLE runs for
-        // these sizes). RLE uses eight fixed bytes and two per run. The
-        // compression envelope adds five more bytes to each candidate.
+            Check(await peer.SetResponseCompressionAsync(false, ct) == 1, "Raw mode could not acknowledge a disabled preference.");
+        }
+        // These byte[] lengths add three runs. RLE costs 8 + 2 per run, plus a 5-byte envelope.
         static byte[] Runs(int count, int runs) =>
             Enumerable.Range(0, count).Select(i => (byte)(1 + (i * runs / count) % 2)).ToArray();
 
