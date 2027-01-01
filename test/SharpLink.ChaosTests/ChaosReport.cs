@@ -96,6 +96,8 @@ internal sealed record MemorySample(
     long GcHeapSizeBytes,
     long GcTotalCommittedBytes,
     long GcFragmentedBytes,
+    long FullGcIndex,
+    long TotalMemoryEstimateBytes,
     int Gen0Collections,
     int Gen1Collections,
     int Gen2Collections,

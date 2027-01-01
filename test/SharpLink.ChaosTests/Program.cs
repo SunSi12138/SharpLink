@@ -829,9 +829,15 @@ public static partial class Program
     {
         GC.Collect();
         GC.WaitForPendingFinalizers();
-        GC.Collect();
-        var retainedBytes = GC.GetTotalMemory(forceFullCollection: false);
-        var gc = GC.GetGCMemoryInfo();
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
+        // Other workers keep allocating. GetTotalMemory(false) is a live
+        // estimate, which can even go negative during concurrent churn.
+        // Use one completed full GC for both sides of the retained measurement.
+        var gc = GC.GetGCMemoryInfo(GCKind.FullBlocking);
+        if (gc.Index <= 0 || gc.Generation != GC.MaxGeneration || gc.Concurrent ||
+            gc.FragmentedBytes < 0 || gc.HeapSizeBytes <= gc.FragmentedBytes)
+            throw new InvalidOperationException("No valid full GC snapshot for retained memory.");
+        var retainedBytes = gc.HeapSizeBytes - gc.FragmentedBytes;
         using var process = Process.GetCurrentProcess();
         process.Refresh();
         return new MemorySample(
@@ -843,6 +849,8 @@ public static partial class Program
             gc.HeapSizeBytes,
             gc.TotalCommittedBytes,
             gc.FragmentedBytes,
+            gc.Index,
+            GC.GetTotalMemory(forceFullCollection: false),
             GC.CollectionCount(0),
             GC.CollectionCount(1),
             GC.CollectionCount(2),

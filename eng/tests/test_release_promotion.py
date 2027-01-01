@@ -22,6 +22,47 @@ with patch.object(sys, "path", [str(ROOT / "eng"), *sys.path]):
 SHA = "a" * 40
 
 
+def memory_fixture(length=3600):
+    """Small synthetic full GC series for the offline evidence validator."""
+    samples = [dict(ElapsedSeconds=i, FullGcIndex=2 + i, RetainedBytes=1000,
+                    GcHeapSizeBytes=1200, GcFragmentedBytes=200, TotalMemoryEstimateBytes=-24)
+               for i in range(0, length + 1, 600)]
+    return dict(CheckpointIntervalSeconds=600, MemorySamples=samples, RetainedMemoryStart=1000,
+                RetainedMemoryEnd=1000, RetainedMemoryGrowthPercent=0,
+                LastSixHoursRetainedMemoryGrowthPercent=None if length < 21600 else 0)
+
+
+class ChaosMemoryTests(unittest.TestCase):
+    verify = staticmethod(runpy.run_path(str(ROOT / "eng/check_chaos_memory.py"))["check"])
+
+    def test_live_estimate_is_not_a_post_gc_measurement(self):
+        report = dict(ActualElapsedSeconds=3600, **memory_fixture())
+        self.verify(report)
+        for field, change in (("RetainedBytes", -24), ("RetainedBytes", 1001), ("GcFragmentedBytes", -1),
+                              ("GcHeapSizeBytes", 0), ("FullGcIndex", 2), ("ElapsedSeconds", float("nan"))):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "chaos memory"):
+                other = dict(ActualElapsedSeconds=3600, **memory_fixture())
+                other["MemorySamples"][1][field] = change
+                self.verify(other)
+        for change in (dict(ActualElapsedSeconds=3601), dict(MemorySamples=report["MemorySamples"][::6]),
+                       dict(RetainedMemoryGrowthPercent=10), dict(LastSixHoursRetainedMemoryGrowthPercent=0)):
+            with self.assertRaisesRegex(ValueError, "chaos memory"):
+                self.verify(report | change)
+
+    def test_six_hour_threshold_still_applies(self):
+        report = dict(ActualElapsedSeconds=21600, **memory_fixture(21600))
+        for growth in (5, 6):
+            size = 1000 + growth * 10
+            report["MemorySamples"][-1].update(GcHeapSizeBytes=size+200, RetainedBytes=size)
+            report.update(RetainedMemoryEnd=size, RetainedMemoryGrowthPercent=growth,
+                          LastSixHoursRetainedMemoryGrowthPercent=growth)
+            if growth == 5:
+                self.verify(report)
+            else:
+                with self.assertRaisesRegex(ValueError, "six-hour growth"):
+                    self.verify(report)
+
+
 class ReleaseWiringTests(unittest.TestCase):
     workflow = (ROOT / ".github/workflows/release-gate.yml").read_text(encoding="utf-8")
 
@@ -476,7 +517,7 @@ class PromotionTests(unittest.TestCase):
                                UnexpectedFailures=0, UnobservedTaskExceptions=0, WorkingTreeDirty=False,
                                Phase="Completed", TerminalFailure=None, RestartCount=1, ExpectedFailures=1,
                                OperationAttempts=operations, Drain=drain, FinalMetrics=idle, ActiveCallBreakdown={},
-                               ClientErrors=[], ServerErrors=[]))
+                               ClientErrors=[], ServerErrors=[], **memory_fixture()))
         (self.root / "abi").mkdir()
         path = self.root / "abi/summary.txt"
         path.write_text(f"commit={SHA}\nrun=12\nattempt=3\nduration_seconds=3600\nrounds=1\ntest_processes=10\n")

@@ -300,6 +300,9 @@ jobs:
           --restart-interval-seconds 30
           --json-output artifacts/chaos/nightly-2h.json
 
+      - name: Reconcile retained bytes with each full GC
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -B eng/check_chaos_memory.py artifacts/chaos/nightly-2h.json
+
       - name: Upload Chaos Report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
