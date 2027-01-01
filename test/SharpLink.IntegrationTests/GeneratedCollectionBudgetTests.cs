@@ -22,6 +22,37 @@ public sealed class GeneratedCollectionBudgetTests
     }
 
     [Test]
+    public void GeneratedCollectionCountsRequireTheShortestRepresentationAcrossSegments()
+    {
+        using var context = new SharpLinkRuntimeContextBuilder().Build();
+        var codec = context.Codecs.GetCodec<int[][]>();
+        byte[][] valid = [[0], [1], Rows(1)];
+        foreach (var bytes in valid)
+        {
+            var decoded = codec.Deserialize(new ReadOnlySequence<byte>(bytes));
+            using var writer = new PooledByteBufferWriter();
+            codec.Serialize(decoded, writer);
+            if (!writer.WrittenSpan.SequenceEqual(bytes))
+                throw new InvalidDataException("A canonical generated count changed on round-trip.");
+
+            byte[] overlong = [(byte)(bytes[0] | 0x80), 0, .. bytes[1..]];
+            for (var split = 0; split <= 2; split++)
+            {
+                try { codec.Deserialize(split == 0 ? new ReadOnlySequence<byte>(overlong) : Split(overlong, split)); }
+                catch (SharpLinkException e) when (e.Code == SharpLinkErrorCode.DataLoss) { continue; }
+                throw new InvalidDataException("A redundant terminal count byte was accepted.");
+            }
+        }
+
+        // 128 is a genuine two-byte marker for 127 elements.
+        using var many = new PooledByteBufferWriter();
+        codec.Serialize(Enumerable.Repeat(Array.Empty<int>(), 127).ToArray(), many);
+        if (!many.WrittenSpan.StartsWith((ReadOnlySpan<byte>)[128, 1]) ||
+            codec.Deserialize(Split(many.WrittenMemory, 1)) is not { Length: 127 })
+            throw new InvalidDataException("A minimal multi-byte count did not round-trip.");
+    }
+
+    [Test]
     public void JaggedArraysShareOneReadBudget()
     {
         using var context = new SharpLinkRuntimeContextBuilder().Build();

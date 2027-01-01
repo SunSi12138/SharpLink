@@ -453,7 +453,9 @@ public static class RpcGeneratedCodecWire
     /// <summary>Reads a collection count; -1 represents null.</summary>
     public static int ReadCollectionCount(ref SequenceReader<byte> reader)
     {
-        var marker = ReadVarUInt32(ref reader, "collection count");
+        // Unlike extensible DTO keys, counts have one spelling in every
+        // generated backend, including the null and empty markers.
+        var marker = ReadVarUInt32(ref reader, "collection count", canonical: true);
         if (marker == 0)
             return -1;
         var count = marker - 1;
@@ -527,13 +529,15 @@ public static class RpcGeneratedCodecWire
         writer.Advance(written);
     }
 
-    private static uint ReadVarUInt32(ref SequenceReader<byte> reader, string fieldName)
+    private static uint ReadVarUInt32(ref SequenceReader<byte> reader, string fieldName, bool canonical = false)
     {
         uint value = 0;
         for (var index = 0; index < 5; index++)
         {
             if (!reader.TryRead(out var current))
                 throw DataLoss($"Generated {fieldName} is truncated.");
+            if (canonical && index != 0 && current == 0)
+                throw DataLoss($"Generated {fieldName} has a redundant terminal byte.");
             if (index == 4 && (current & 0xF0) != 0)
                 throw DataLoss($"Generated {fieldName} overflows UInt32.");
             value |= (uint)(current & 0x7F) << (index * 7);
