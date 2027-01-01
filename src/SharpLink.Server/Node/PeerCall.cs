@@ -375,7 +375,9 @@ public sealed partial class PeerSession
         ReadOnlyMemory<byte> body = frame.Tail == null ? frame.Body : frame.Tail.Bytes;
         try
         {
-            if (!IsActive) throw Unavailable();
+            var customClock = !ReferenceEquals(_node.Clock, TimeProvider.System);
+            if (_state != PeerSessionState.Active || _closed.IsCancellationRequested ||
+                !customClock && Authentication?.IsExpiredOn(TimeProvider.System) == true) throw Unavailable();
             if (body.Length is > 8 and < PeerRequest.Prefix) throw PeerFrame.Protocol();
             var route = BinaryPrimitives.ReadUInt64LittleEndian(body.Span);
             var remaining = body.Length == 8 ? _node.Limits.CallTimeout :
@@ -403,11 +405,17 @@ public sealed partial class PeerSession
             reserved = true;
             if (Interlocked.Add(ref _buffered, body.Length) > _node.Limits.ReceiveBytes)
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Request buffer capacity exhausted.");
-            var deadline = RpcDeadline.Create(remaining, _node.Clock);
-            var call = new PeerCall(this, Remote, frame.Id, target.Method, remaining, default, CapturePolicy(true));
+            // Register before the reader can encounter Cancel, Credit or End,
+            // and before GoAway can publish the boundary. A custom clock can
+            // reenter drain even from the first timestamp or timer creation.
+            var deadline = RpcDeadline.Create(remaining, TimeProvider.System);
+            var call = new PeerCall(this, Remote, frame.Id, target.Method,
+                customClock ? Timeout.InfiniteTimeSpan : remaining, default, CapturePolicy(true));
             var dispatch = _inbound!.Register(this, call);
             var timing = NodeTelemetry.StartAdmission();
-            var pending = _node.AcquireAsync<object>(null, EndpointName, Authentication, SessionId, target.Contract,
+            ValueTask<RpcServiceCall<object>> pending = default;
+            if (customClock) dispatch.DeferAdmission(target.Contract, target.Generation, probe);
+            else pending = _node.AcquireAsync<object>(null, EndpointName, Authentication, SessionId, target.Contract,
                 target.Method.MethodId, target.Generation, call.Token, call.Cancellation, timing, dispatch.Lease, probe);
             frame.Tail?.Retain();
             dispatch.Queue(call, new(pending, args, body.Length, deadline, metadata, timing, frame.Tail));
@@ -419,12 +427,42 @@ public sealed partial class PeerSession
         }
     }
 
-    private async Task RejectBeforeDispatchAsync(long id, Exception error)
+    // Run on the existing dispatch worker. The session has already accepted
+    // this ID, so a concurrent GoAway must still allow its terminal to flush.
+    private ValueTask StartInboundAdmission(PeerCall call, InboundInvocation request, InboundDispatch dispatch,
+        (long Contract, long Generation, bool Probe) target)
     {
-        // AcceptCall still owns the admission lock. Register before returning
-        // to the reader so Drained cannot pass a queued rejection.
-        using var pending = BeginControl();
-        try { await _writer.SendError(Remote, id, error).ConfigureAwait(false); }
+        RpcDeadline deadline;
+        try
+        {
+            var clock = _node.Clock;
+            if (Authentication?.IsExpiredOn(clock) == true) throw Unavailable();
+            // Charge the dispatch delay before handing the remaining budget
+            // to the node clock. Never compare timestamps from different clocks.
+            var remaining = request.Deadline.GetRemaining(TimeProvider.System);
+            deadline = RpcDeadline.Create(remaining, clock);
+            call.Cancellation.ArmInbound(deadline, clock);
+        }
+        catch (Exception error)
+        {
+            return new(RejectBeforeDispatchAsync(call.Id, error, request.Input, request.Bytes));
+        }
+        var pending = _node.AcquireAsync<object>(null, EndpointName, Authentication, SessionId, target.Contract,
+            call.Method.MethodId, target.Generation, call.Token, call.Cancellation, request.Timing, dispatch.Lease, target.Probe);
+        return ExecuteInboundAsync(call, request with { Pending = pending, Deadline = deadline }, dispatch);
+    }
+
+    private async Task RejectBeforeDispatchAsync(long id, Exception error, PeerPayload? input = null, int bytes = 0)
+    {
+        // The reader registers the rejection under _send. A deferred clock
+        // failure already holds the call itself until this flush completes.
+        using var pending = bytes == 0 ? BeginControl() : default;
+        try
+        {
+            if (bytes != 0) Interlocked.Add(ref _buffered, -bytes);
+            input?.Dispose();
+            await _writer.SendError(Remote, id, error).ConfigureAwait(false);
+        }
         catch (Exception) { Abort(); }
     }
 

@@ -12,6 +12,7 @@ public sealed partial class PeerSession
         private readonly Action _resumed;
         private PeerCall _call = null!;
         private InboundInvocation _request;
+        private (long Contract, long Generation, bool Probe)? _admission;
         private ExecutionContext? _context;
         private ValueTask _execution;
         private int _holds;
@@ -23,6 +24,9 @@ public sealed partial class PeerSession
             Lease = new(session._node);
             _resumed = Resume;
         }
+
+        internal void DeferAdmission(long contract, long generation, bool probe)
+            => _admission = (contract, generation, probe);
 
         internal void Queue(PeerCall call, in InboundInvocation request)
         {
@@ -51,7 +55,12 @@ public sealed partial class PeerSession
             }
             var request = _request;
             _request = default;
-            _execution = _session.ExecuteInboundAsync(_call, request, this);
+            if (_admission is { } target)
+            {
+                _admission = null;
+                _execution = _session.StartInboundAdmission(_call, request, this, target);
+            }
+            else _execution = _session.ExecuteInboundAsync(_call, request, this);
             if (_execution.IsCompleted) Resume();
             else _execution.ConfigureAwait(false).GetAwaiter().OnCompleted(_resumed);
         }

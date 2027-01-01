@@ -15,7 +15,7 @@ internal sealed class DeadlineCancellation : IDisposable
     private const int Deadline = 1, Caller = 2, Stopped = 3, CauseMask = 3;
     private const int Disposed = 4, CallbacksDone = 8;
     private int _state;
-    private readonly ITimer? _timer;
+    private ITimer? _timer;
     private readonly CancellationTokenRegistration _callerRegistration, _closedRegistration;
     private readonly CancellationToken _caller;
     private readonly ICallCancellationObserver? _observer;
@@ -43,6 +43,23 @@ internal sealed class DeadlineCancellation : IDisposable
         _callerRegistration = caller.UnsafeRegister(static state => ((DeadlineCancellation)state!).SignalCaller(), this);
         _closedRegistration = closed.UnsafeRegister(static state => ((DeadlineCancellation)state!).Stop(), this);
         if (remaining == TimeSpan.Zero) Signal(Deadline);
+    }
+
+    // Inbound dispatch owns the unarmed source until Finish. Cancel and
+    // disconnect can signal it during either clock callback, but cannot dispose it.
+    internal void ArmInbound(in RpcDeadline deadline, TimeProvider clock)
+    {
+        System.Diagnostics.Debug.Assert(_timer == null);
+        if (_source.IsCancellationRequested) return;
+        var remaining = deadline.GetRemaining(clock);
+        if (remaining > TimeSpan.Zero)
+        {
+            _timer = clock.CreateTimer(static state => ((DeadlineCancellation)state!).Signal(Deadline),
+                this, remaining, Timeout.InfiniteTimeSpan);
+            // A provider may block before its timer even starts counting.
+            if (!deadline.IsExpired(clock)) return;
+        }
+        Signal(Deadline);
     }
 
     internal void SignalCaller() => Signal(Caller);
