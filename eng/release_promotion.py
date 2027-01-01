@@ -157,8 +157,18 @@ def matrix(label, jobs):
     return reports
 
 
+RESOURCE_KEYS = ("managed", "rss", "handles", "threads")
+IDLE_ADMISSION = dict(Active=0, Queued=0, IdentityPartitions=0, DroppedNotifications=0)
+TICKS_PER_SECOND = 10_000_000  # TimeSpan ticks, independent of Stopwatch frequency.
+
+
 def valid_memory(sample):
-    return all(type(sample.get(key)) is int and sample[key] > 0 for key in ("managed", "rss", "handles", "threads"))
+    return isinstance(sample, dict) and all(type(sample.get(key)) is int and sample[key] > 0 for key in RESOURCE_KEYS)
+
+
+def ticks(seconds):
+    require(type(seconds) in (int, float) and math.isfinite(seconds) and seconds >= 0, "Invalid Node duration")
+    return round(seconds * TICKS_PER_SECOND)
 
 
 def validate_soak(report, run, attempt, commit):
@@ -169,7 +179,10 @@ def validate_soak(report, run, attempt, commit):
 
 def validate_node_workload(report):
     require(report["status"] == "Passed" and report["mode"] == "single-process" and report["pid"] > 0
-            and math.isfinite(report["seconds"]) and report["seconds"] >= 3600 and report["cycles"] >= 2 and report["sessions"] == 0
+            and ticks(report["seconds"]) == ticks(report.get("workSeconds")) + ticks(report.get("overheadSeconds"))
+            and report["seconds"] >= report["workSeconds"] >= 3600 and report["cycles"] >= 2 and report["sessions"] == 0
+            and report.get("serverState") == report.get("callerState") == "Stopped"
+            and report.get("serverAdmission") == report.get("callerAdmission") == IDLE_ADMISSION
             and report["leases"] == 0 and report["lastUnreleased"] is None and report["errors"] == 0
             and report["rotations"] == report["disconnects"] == report["cycles"]
             and report["callbackDrains"] == report["cycles"] and report["leaseObservations"] > 0
@@ -186,27 +199,43 @@ def validate_checkpoints(directory, report):
     counters = ("callbacks", "confirmedUnsubscribes", "duplex")
     # The RC probe runs a 60-second traffic window and has a 45-second
     # deadline for rotation, disposal and the idle baseline.
-    elapsed, count = 0, 0
-    idle = dict(Active=0, Queued=0, IdentityPartitions=0, DroppedNotifications=0)
+    elapsed, count, work = 0, 0, 0
+    peak = dict.fromkeys(RESOURCE_KEYS, 0)
+    first = None
     totals = dict.fromkeys(counters, 0)
     with (directory / "checkpoints.jsonl").open(encoding="utf-8") as records:
         for count, line in enumerate(records, 1):
             row = json.loads(line)
+            start, end = row.get("workStartTicks"), row.get("workEndTicks")
+            current = ticks(row["seconds"])
+            require(type(start) is int and type(end) is int and elapsed <= start < end <= current
+                    and 60 * TICKS_PER_SECOND <= end - start <= current - elapsed <= 105 * TICKS_PER_SECOND,
+                    f"Invalid Node work window {count}")
+            work += end - start
             require(all(row[key] == report[key] for key in ("commit", "run", "attempt", "pid"))
                     and row["cycles"] == count == row["callbackDrains"]
                     and row["completedSessions"] == 2 * count and row["leases"] == row["sessions"] == 0
-                    and row["serverAdmission"] == row["callerAdmission"] == idle and row["collectibleAlive"] is False
-                    and math.isfinite(row["seconds"]) and 60 <= row["seconds"] - elapsed <= 105
+                    and row["serverAdmission"] == row["callerAdmission"] == IDLE_ADMISSION and row["collectibleAlive"] is False
+                    and ticks(row.get("workSeconds")) == work and ticks(row.get("overheadSeconds")) == current - work
                     and row["seconds"] <= report["seconds"]
                     and row["callbacks"] == row["duplex"] == row["confirmedUnsubscribes"]
                     and all(row[key] > totals[key] for key in counters)
                     and valid_memory(row["memory"]),
                     f"Invalid soak checkpoint {count}")
-            elapsed = row["seconds"]
+            elapsed = current
+            first = first or row["memory"]
+            peak = {key: max(peak[key], row["memory"][key]) for key in RESOURCE_KEYS}
             totals = {key: row[key] for key in counters}
-    require(count == report["cycles"] and report["seconds"] - elapsed <= 45
+    require(count == report["cycles"] and ticks(report["seconds"]) - elapsed <= 45 * TICKS_PER_SECOND
+            and ticks(report.get("workSeconds")) == work
+            and ticks(report.get("overheadSeconds")) == ticks(report["seconds"]) - work
             and all(report[key] == total for key, total in totals.items()),
             "Incomplete soak checkpoints")
+    require(report.get("firstIdle") == first and report.get("checkpointPeak") == peak, "Invalid idle resource samples")
+    for key, baseline in (("afterMinusBefore", report["before"]), ("afterMinusFirstIdle", first),
+                          ("afterMinusPeak", peak)):
+        require(report.get(key) == {k: report["after"][k] - baseline[k] for k in RESOURCE_KEYS},
+                f"Invalid Node resource change: {key}")
 
 
 def node_soak(directory, run, attempt, commit):

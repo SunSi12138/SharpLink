@@ -437,13 +437,21 @@ class PromotionTests(unittest.TestCase):
     def test_different_process_slices_cannot_count_as_one_continuous_hour(self):
         verify = gate["validate_soak"]
         memory = dict(managed=80, rss=100, handles=51, threads=4)
+        idle = dict(Active=0, Queued=0, IdentityPartitions=0, DroppedNotifications=0)
         report = dict(commit=SHA, run="1", attempt="2", status="Passed", mode="single-process", pid=123,
                       seconds=3600, cycles=3, rotations=3, disconnects=3, callbacks=3, unsubscribes=3,
+                      workSeconds=3600, overheadSeconds=0, serverState="Stopped", callerState="Stopped",
+                      serverAdmission=idle, callerAdmission=idle,
                       callbackDrains=3, confirmedUnsubscribes=3, leaseObservations=6, completedSessions=6,
                       duplex=3, errors=0, sessions=0, leases=0, lastUnreleased=None,
                       failure=None, before=memory, after={**memory, "rss": 108})
         verify(report, 1, 2, SHA)
         for change in (dict(seconds=3599.999), dict(seconds=float("inf")), dict(mode="segmented"), dict(disconnects=0), dict(leases=1),
+                       dict(workSeconds=3599.999, overheadSeconds=0.001), dict(workSeconds=None),
+                       dict(seconds=5400, workSeconds=3599, overheadSeconds=1801),
+                       dict(workSeconds=3601, overheadSeconds=-1), dict(overheadSeconds=1),
+                       dict(serverState="Stopping"), dict(callerState=None),
+                       dict(serverAdmission={**idle, "Queued": 1}), dict(callerAdmission={**idle, "Active": 1}),
                        dict(callbackDrains=2), dict(confirmedUnsubscribes=2), dict(leaseObservations=0),
                        dict(lastUnreleased="plugin"), dict(sessions=1), dict(unsubscribes=0), dict(errors=1), dict(duplex=4),
                        dict(completedSessions=5), dict(completedSessions=7), dict(failure="unexpected exception"),
@@ -455,18 +463,32 @@ class PromotionTests(unittest.TestCase):
     def test_every_rotation_must_be_from_the_same_run_attempt_and_process(self):
         identity = dict(commit=SHA, run="12", attempt="3", pid=678)
         idle = dict(Active=0, Queued=0, IdentityPartitions=0, DroppedNotifications=0)
-        report = dict(**identity, seconds=127, cycles=2, callbacks=9, confirmedUnsubscribes=9, duplex=9)
+        tick = 10_000_000
+        memory = dict(managed=80, rss=200, handles=51, threads=4)
+        report = dict(**identity, seconds=127, cycles=2, callbacks=9, confirmedUnsubscribes=9, duplex=9,
+                      workSeconds=120, overheadSeconds=7, firstIdle=memory, checkpointPeak={**memory, "managed": 90},
+                      before={**memory, "rss": 120}, after={**memory, "threads": 3},
+                      afterMinusBefore=dict(managed=0, rss=80, handles=0, threads=-1),
+                      afterMinusFirstIdle=dict(managed=0, rss=0, handles=0, threads=-1),
+                      afterMinusPeak=dict(managed=-10, rss=0, handles=0, threads=-1))
         first = dict(**identity, cycles=1, callbackDrains=1, completedSessions=2, sessions=0, leases=0,
                      serverAdmission=idle, callerAdmission=idle, collectibleAlive=False,
                      seconds=63, callbacks=4, confirmedUnsubscribes=4, duplex=4,
-                     memory=dict(managed=80, rss=200, handles=51, threads=4))
-        last = {**first, **report, "callbackDrains": 2, "completedSessions": 4, "seconds": 126}
+                     workStartTicks=tick, workEndTicks=61 * tick, workSeconds=60, overheadSeconds=3, memory=memory)
+        last = dict(first, cycles=2, callbacks=9, confirmedUnsubscribes=9, duplex=9, callbackDrains=2,
+                    completedSessions=4, seconds=126, workStartTicks=64 * tick, workEndTicks=124 * tick,
+                    workSeconds=120, overheadSeconds=6, memory={**memory, "managed": 90, "rss": 180})
 
         def check(*rows):
             (self.root / "checkpoints.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
             gate["validate_checkpoints"](self.root, report)
 
         check(first, last)
+        for change in (dict(workSeconds=121, overheadSeconds=6), dict(firstIdle=last["memory"]),
+                       dict(checkpointPeak=last["memory"]), dict(afterMinusBefore=None),
+                       dict(afterMinusFirstIdle=report["afterMinusPeak"]), dict(afterMinusPeak=memory)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                gate["validate_checkpoints"](self.root, report | change)
         report["seconds"] = 3600
         with self.assertRaises(ValueError):
             check(first, {**last, "seconds": 3600})
@@ -479,12 +501,46 @@ class PromotionTests(unittest.TestCase):
         for change in (dict(pid=679), dict(run="11"), dict(attempt="2"), dict(commit="f" * 40),
                        dict(leases=1), dict(sessions=1), dict(completedSessions=2), dict(callbackDrains=1),
                        dict(seconds=float("nan")), dict(seconds=63), dict(seconds=128),
+                       dict(workStartTicks=None), dict(workEndTicks=124 * tick - 1),
+                       dict(workStartTicks=62 * tick, workEndTicks=122 * tick),
+                       dict(workStartTicks=67 * tick, workEndTicks=127 * tick),
+                       dict(workSeconds=121), dict(overheadSeconds=5),
                        dict(collectibleAlive=True), dict(serverAdmission={**idle, "Active": 1}),
                        dict(callerAdmission={**idle, "IdentityPartitions": 1}),
                        dict(callbacks=10, duplex=10, confirmedUnsubscribes=10),
                        dict(confirmedUnsubscribes=2), dict(duplex=0), dict(memory={**last["memory"], "rss": 0})):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 check(first, {**last, **change})
+
+    def test_node_hour_excludes_setup_and_drain_even_when_all_rotations_succeeded(self):
+        identity = dict(commit=SHA, run="12", attempt="3", pid=678)
+        idle = dict(Active=0, Queued=0, IdentityPartitions=0, DroppedNotifications=0)
+        memory = dict(managed=80, rss=200, handles=51, threads=4)
+        zero = dict.fromkeys(memory, 0)
+        rows = []
+        for i in range(1, 61):
+            # Each successful rotation spends 10 s on setup, 60 s on work and 20 s on cleanup.
+            row = dict(**identity, cycles=i, callbackDrains=i, completedSessions=2 * i, sessions=0, leases=0,
+                       serverAdmission=idle, callerAdmission=idle, seconds=i * 90, workSeconds=i * 60,
+                       overheadSeconds=i * 30, callbacks=i, confirmedUnsubscribes=i, duplex=i)
+            rows.append(dict(**row, workStartTicks=(i * 90 - 80) * 10_000_000, workEndTicks=(i * 90 - 20) * 10_000_000,
+                             collectibleAlive=False, memory=memory))
+            if i not in (40, 60):
+                continue
+            report = dict(**row, status="Passed", mode="single-process", rotations=i, disconnects=i, unsubscribes=i,
+                          leaseObservations=2 * i, errors=0, failure=None, lastUnreleased=None, serverState="Stopped",
+                          callerState="Stopped", before=memory, after=memory, firstIdle=memory, checkpointPeak=memory,
+                          afterMinusBefore=zero, afterMinusFirstIdle=zero, afterMinusPeak=zero)
+            gate["write"](self.root / "final.json", report)
+            (self.root / "checkpoints.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+            if i == 40:
+                with self.assertRaisesRegex(ValueError, "continuous RC soak"):
+                    gate["node_soak"](self.root, 12, 3, SHA)
+                gate["write"](self.root / "final.json", dict(report, workSeconds=3600, overheadSeconds=0))
+                with self.assertRaisesRegex(ValueError, "Incomplete soak checkpoints"):
+                    gate["node_soak"](self.root, 12, 3, SHA)
+            else:
+                gate["node_soak"](self.root, 12, 3, SHA)
 
     def test_nightly_chaos_requires_two_hours_of_active_workers(self):
         nightly = (ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8")

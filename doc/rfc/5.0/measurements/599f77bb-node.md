@@ -2,7 +2,7 @@
 
 提交 `599f77bbec330b47255a60e855f66946869cefa3`，Linux x64，SDK `11.0.101`，.NET 10，工作进程 `174082`。环境记录时间为 Fri Jan  1 08:16:37 UTC 2027。用干净工作树完成 Release 构建，单独绑定核心 4，运行 `dotnet eng/soak/bin/Release/net10.0/SharpLink.RcSoak.dll 3600 artifacts/rc-local-1h-599f77bbec`。
 
-- 连续负载 3,614.846 秒，完成 60 轮。相邻检查点实际间隔 60.211 至 60.483 秒，包括第一次检查。全程为同一进程，未使用前次中止的运行。
+- 轮换总历时 3,614.846 秒，完成 60 轮。总时间包含建连、插件加载和回收。相邻检查点实际间隔 60.211 至 60.483 秒，包括第一次检查。全程为同一进程，未使用前次中止的运行。
 - 双工、回调、退订和退订确认各 287,555 次。插件轮换 60 次，断开 60 次，回调排空 60 次，双端共结束 120 个会话，租约计数观测 2,300,560 次。
 - 每个检查点的两端准入计数、租约和会话均归零，插件上下文均已回收。停止后剩余会话与租约为 0，未释放对象为空，错误为 0。运行状态 `Passed`，退出码 0。
 
@@ -19,4 +19,4 @@
 
 ## 复验边界
 
-原始归档 `SharpLink-local-node-1h-599f77bbec.tar.gz` 的 SHA-256 为 `e06eea886ca334b2f67f26acbe6435bcd5d70bd88dd7065eefe804ac5ae4b746`，包括构建、环境及 DLL 哈希、控制台日志、逐轮记录和最终报告。解包后通过 `eng/release_promotion.py` 的 `validate_node_workload` 与 `validate_checkpoints` 独立复核。该记录的 GitHub run 和 attempt 都为空，只证明这次本地运行。其他提交与受保护环境需要各自的独立实测。
+原始归档 `SharpLink-local-node-1h-599f77bbec.tar.gz` 的 SHA-256 为 `e06eea886ca334b2f67f26acbe6435bcd5d70bd88dd7065eefe804ac5ae4b746`，包括构建、环境及 DLL 哈希、控制台日志、逐轮记录和最终报告。解包后通过当时 `eng/release_promotion.py` 的 `validate_node_workload` 与 `validate_checkpoints` 独立复核。该版本未逐轮记录业务窗口起止点，无法从工件独立复算业务净时长，不能用于新版晋升校验。该记录的 GitHub run 和 attempt 都为空，只证明这次本地运行。其他提交与受保护环境需要各自的独立实测。

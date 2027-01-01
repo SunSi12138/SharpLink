@@ -45,7 +45,9 @@ python3 eng/verify-public-api.py "$packages" --audit-hashes "$origin/packages.sh
    - Nightly 还会启动常规性能烟测和分配趋势，单独报告，另行记录针对性对照。[Release Gate](../.github/workflows/release-gate.yml) 的 120 秒 SharedMemory 烟测也不能抵销这两项长稳。
 
    两个开关默认均关闭。只打开 `release_soak` 时仍为 10 分钟（ABI 600 秒），不替代 正式长稳；只打开 `release_soak_1h` 不生效，仍与日常定时任务一样运行两小时常规长稳。发布前等待三项全部通过；非注入错误、崩溃、恢复超时或资源泄漏须先处理。2.0.0 的异步验收例外不沿用。
-   5.0 晋升前必须在受保护的 `main` 上为同一次 Nightly 运行同时选择 `release_soak`、`release_soak_1h` 和 `release_node_soak_1h`。这项验证使用带 `sharplink-release-soak` 标签的专用 Linux 运行器，执行单进程的插件换代、断连、回调、取消订阅和双工校验。每轮换代记录托管堆、RSS、线程和句柄。等待双端会话的 `Completion`，要求 `completedSessions == 2 * cycles`，并核对双方物理会话登记表清空、租约归零、插件程序集回收。跳过作业、缺少报告或运行不足 3600 秒都会阻断晋升。PR 的 10 秒演练和分段执行均不计入连续长稳。
+   5.0 晋升前必须在受保护的 `main` 上为同一次 Nightly 运行同时选择 `release_soak`、`release_soak_1h` 和 `release_node_soak_1h`。这项验证使用带 `sharplink-release-soak` 标签的专用 Linux 运行器，执行单进程的插件换代、断连、回调、取消订阅和双工校验。每轮换代记录托管堆、RSS、线程和句柄。等待双端会话的 `Completion`，要求 `completedSessions == 2 * cycles`，并核对双方物理会话登记表清空、租约归零、插件程序集回收。跳过作业、缺少报告或累计业务窗口不足 3,600 秒都会阻断晋升。PR 的 10 秒演练和分段执行均不计入连续长稳。
+
+   对照 `checkpoints.jsonl` 和 `final.json` 核验单进程时长。每轮业务起止点 `workStartTicks` 与 `workEndTicks` 使用同一单调时钟，单位为 100 纳秒。业务窗口至少 60 秒，相邻空闲检查点间隔最多 105 秒。按轮累加窗口得到 `workSeconds`。轮换、建连、回调排空、断连和回收等开销计入 `overheadSeconds`，两者合计为 `seconds`。最后一次检查点至轮换计时结束至多 45 秒，随后停止双端。复核启动前、首次空闲、空闲检查点峰值与停止后的进程资源差值，并检查 `lastUnreleased`。旧版只有总时长的归档须保留为历史记录，重新执行才能取得新版凭据。
 7. 5.0 性能比较唯一基线为 3.x 最后一个正式版 `v3.3.0`（`a21e0a4ef2da74cc54bdf19fa9ed173e3b34b867`）。按[同机基准步骤](../eng/perf/v5/README.md)交错运行至少五轮，4.x 数据不进入性能采样、门禁或报告。分别记录该基线和候选版本的分配矩阵、六项分配预算、千连接空闲占用与针对性性能对照。保留提交、机器、运行时、原始报告与复测原因，覆盖基础传输、重试、准入、流式、真实载荷与并发延迟。分别报告产品分配与进程总分配、托管驻留量与 RSS、物理核数与并发度。完整 JIT 与 NativeAOT 性能矩阵独立运行。
 8. 执行传递依赖漏洞和弃用扫描；高危漏洞或运行时可达的中危漏洞必须在发布前解决。
 

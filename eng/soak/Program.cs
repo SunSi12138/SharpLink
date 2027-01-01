@@ -106,9 +106,14 @@ internal static class Program
         meter.Start();
 
         var before = Memory();
+        Resources? firstIdle = null;
+        Resources? checkpointPeak = null;
+        var work = TimeSpan.Zero;
         var watch = new Stopwatch();
         var status = "Failed";
         var sessions = -1;
+        NodeAdmissionSnapshot? serverAdmission = null, callerAdmission = null;
+        string? serverState = null, callerState = null;
         string? failure = null;
         try
         {
@@ -122,13 +127,13 @@ internal static class Program
             await using var callback = await caller.CreateServiceAsync<ISoak>(current, Expose.On("out"));
             await caller.StartAsync();
             watch.Start();
-            while (watch.Elapsed < duration || _cycles < 2)
+            while (work < duration || _cycles < 2)
             {
                 var slice = duration < TimeSpan.FromMinutes(2) ? TimeSpan.FromSeconds(3) : TimeSpan.FromMinutes(1);
                 using var timeout = new CancellationTokenSource(slice + TimeSpan.FromSeconds(45));
                 _last = $"plugin/session {_cycles + 1}";
                 var next = new Probe();
-                var weak = await Exercise(server, caller, callback, current, next, slice, timeout.Token)
+                var (weak, start, end) = await Exercise(server, caller, callback, current, next, watch, slice, timeout.Token)
                     .WaitAsync(timeout.Token);
                 current = next;
                 _last = $"collectible context rc-plugin-{_cycles}";
@@ -151,7 +156,12 @@ internal static class Program
                 var inbound = server.AdmissionSnapshot;
                 var outbound = caller.AdmissionSnapshot;
                 if (inbound != default || outbound != default) throw new Exception("Admission did not return to baseline.");
+                var memory = Memory();
                 timeout.Token.ThrowIfCancellationRequested();
+                firstIdle ??= memory;
+                checkpointPeak = checkpointPeak?.Max(memory) ?? memory;
+                work += end - start;
+                var elapsed = watch.Elapsed;
                 _last = null;
                 _cycles++;
                 File.AppendAllText(checkpoints, JsonSerializer.Serialize(new
@@ -160,7 +170,11 @@ internal static class Program
                     run,
                     attempt,
                     pid = Environment.ProcessId,
-                    seconds = watch.Elapsed.TotalSeconds,
+                    seconds = elapsed.TotalSeconds,
+                    workStartTicks = start.Ticks,
+                    workEndTicks = end.Ticks,
+                    workSeconds = work.TotalSeconds,
+                    overheadSeconds = (elapsed - work).TotalSeconds,
                     cycles = _cycles,
                     callbacks = _callbacks,
                     callbackDrains = _callbackDrains,
@@ -172,23 +186,37 @@ internal static class Program
                     serverAdmission = inbound,
                     callerAdmission = outbound,
                     collectibleAlive = weak.IsAlive,
-                    memory = Memory()
+                    memory
                 }) + "\n");
             }
             watch.Stop();
             _last = $"callback {callback.RegistrationId}, revision {callback.Revision}";
             await callback.DisposeAsync();
+            _last = "caller stop";
             await caller.StopAsync(TimeSpan.FromSeconds(15));
+            _last = "server stop";
             await server.StopAsync(TimeSpan.FromSeconds(15));
+            _last = "caller disposal";
             await caller.DisposeAsync();
+            _last = "server disposal";
             await server.DisposeAsync();
+            await Task.Delay(500);
             sessions = server.RegisteredSessionCount + caller.RegisteredSessionCount;
+            serverAdmission = server.AdmissionSnapshot;
+            callerAdmission = caller.AdmissionSnapshot;
+            serverState = server.State.ToString();
+            callerState = caller.State.ToString();
             if (sessions != 0 || _completedSessions != 2 * _cycles || _leases != 0 || _observations == 0 ||
                 _callbackDrains != _cycles || _unsubscribes != _confirmedUnsubscribes ||
                 _callbacks != _duplex || _duplex != _unsubscribes ||
-                server.AdmissionSnapshot != default || caller.AdmissionSnapshot != default ||
+                serverAdmission != default(NodeAdmissionSnapshot) || callerAdmission != default(NodeAdmissionSnapshot) ||
                 server.State != NodeState.Stopped || caller.State != NodeState.Stopped)
+            {
+                _last = $"server {serverState} {serverAdmission}, caller {callerState} {callerAdmission}, " +
+                    $"sessions {sessions}, leases {_leases}, drained callbacks {_callbackDrains}/{_cycles}, " +
+                    $"unsubscribed {_confirmedUnsubscribes}/{_unsubscribes}";
                 throw new Exception("Stop did not reach the idle resource baseline.");
+            }
             _last = null;
             status = "Passed";
         }
@@ -201,7 +229,8 @@ internal static class Program
         }
         finally
         {
-            await Task.Delay(500);
+            watch.Stop();
+            var after = Memory();
             var report = new
             {
                 mode = "single-process",
@@ -210,6 +239,8 @@ internal static class Program
                 attempt,
                 pid = Environment.ProcessId,
                 seconds = watch.Elapsed.TotalSeconds,
+                workSeconds = work.TotalSeconds,
+                overheadSeconds = (watch.Elapsed - work).TotalSeconds,
                 status,
                 cycles = _cycles,
                 rotations = _cycles,
@@ -225,24 +256,43 @@ internal static class Program
                 leases = _leases,
                 sessions,
                 completedSessions = _completedSessions,
+                serverAdmission,
+                callerAdmission,
+                serverState,
+                callerState,
                 lastUnreleased = _last,
                 before,
-                after = Memory()
+                firstIdle,
+                checkpointPeak,
+                after,
+                afterMinusBefore = after.Minus(before),
+                afterMinusFirstIdle = firstIdle is { } idle ? after.Minus(idle) : (Resources?)null,
+                afterMinusPeak = checkpointPeak is { } peak ? after.Minus(peak) : (Resources?)null
             };
             File.WriteAllText(Path.Combine(output, "final.json"), JsonSerializer.Serialize(report));
         }
     }
 
-    private static object Memory()
+    private readonly record struct Resources(long managed, long rss, int handles, int threads)
+    {
+        internal Resources Max(Resources other) => new(Math.Max(managed, other.managed), Math.Max(rss, other.rss),
+            Math.Max(handles, other.handles), Math.Max(threads, other.threads));
+
+        internal Resources Minus(Resources other) => new(managed - other.managed, rss - other.rss,
+            handles - other.handles, threads - other.threads);
+    }
+
+    private static Resources Memory()
     {
         var managed = GC.GetTotalMemory(true);
         using var process = Process.GetCurrentProcess();
-        return new { managed, rss = process.WorkingSet64, handles = process.HandleCount, threads = process.Threads.Count };
+        return new Resources(managed, process.WorkingSet64, process.HandleCount, process.Threads.Count);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static async Task<WeakReference> Exercise(SharpLinkNode server, SharpLinkNode caller,
-        RpcService<ISoak> registration, Probe current, Probe replacement, TimeSpan slice, CancellationToken token)
+    private static async Task<(WeakReference, TimeSpan, TimeSpan)> Exercise(SharpLinkNode server, SharpLinkNode caller,
+        RpcService<ISoak> registration, Probe current, Probe replacement, Stopwatch watch, TimeSpan slice,
+        CancellationToken token)
     {
         var context = new AssemblyLoadContext("rc-plugin-" + _cycles, isCollectible: true);
         var weak = new WeakReference(context);
@@ -255,8 +305,10 @@ internal static class Program
             var forward = peer.GetProxy<ISoak>();
             var accepted = server.Peers.Sessions.Single();
             var reverse = accepted.GetProxy<ISoak>();
-            var timer = Stopwatch.StartNew();
-            do
+            // Count only complete mixed iterations, on the same clock as the idle checkpoints.
+            var start = watch.Elapsed;
+            TimeSpan end;
+            while (true)
             {
                 var id = checked(++_sequence);
                 _last = $"session {peer.SessionId}, operation {id}";
@@ -284,8 +336,10 @@ internal static class Program
                 _unsubscribes++;
                 if (await unsubscribed.WaitAsync(token) != id) throw new Exception("Wrong subscription exited.");
                 _confirmedUnsubscribes++;
+                end = watch.Elapsed;
+                if (end - start >= slice) break;
                 await Task.Delay(10, token);
-            } while (timer.Elapsed < slice);
+            }
             _last = $"session {peer.SessionId}, callback {registration.RegistrationId}, revision {registration.Revision}";
             await DrainCallback(reverse, registration, current, replacement, token);
             _last = $"physical sessions {peer.SessionId}/{accepted.SessionId}";
@@ -296,7 +350,7 @@ internal static class Program
                 server.RegisteredSessionCount != 0 || caller.RegisteredSessionCount != 0)
                 throw new Exception("A completed session is still registered.");
             _completedSessions += 2;
-            return weak;
+            return (weak, start, end);
         }
         finally
         {
