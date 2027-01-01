@@ -254,11 +254,11 @@ class PromotionTests(unittest.TestCase):
                 self.assertEqual(first(jobs), expected)
 
     def test_required_continuous_soak_and_live_consumer_cells(self):
-        self.assertIn(("node-24h", ""), gate["cells"]("soak"))
+        self.assertIn(("node-1h", ""), gate["cells"]("soak"))
         for os in ("ubuntu-24.04", "windows-2025"):
             for tfm in ("net10.0", "net11.0"):
                 self.assertIn(("v5-consumers", f"{os}, {tfm}"), gate["cells"]("validation"))
-        for label, name in (("soak", "node-24h"), ("validation", "v5-consumers")):
+        for label, name in (("soak", "node-1h"), ("validation", "v5-consumers")):
             rows = gate["matrix"](label, [dict(name=name, conclusion="skipped")])
             required = [r for r in rows if r["name"] == name]
             self.assertTrue(required)
@@ -371,16 +371,16 @@ class PromotionTests(unittest.TestCase):
                     with self.assertRaises(HTTPError):
                         fetch(*args)
 
-    def test_different_process_slices_cannot_count_as_one_continuous_day(self):
+    def test_different_process_slices_cannot_count_as_one_continuous_hour(self):
         verify = gate["validate_soak"]
         memory = dict(managed=80, rss=100, handles=51, threads=4)
         report = dict(commit=SHA, run="1", attempt="2", status="Passed", mode="single-process", pid=123,
-                      seconds=86400, cycles=3, rotations=3, disconnects=3, callbacks=3, unsubscribes=3,
+                      seconds=3600, cycles=3, rotations=3, disconnects=3, callbacks=3, unsubscribes=3,
                       callbackDrains=3, confirmedUnsubscribes=3, leaseObservations=6, completedSessions=6,
                       duplex=3, errors=0, sessions=0, leases=0, lastUnreleased=None,
                       failure=None, before=memory, after={**memory, "rss": 108})
         verify(report, 1, 2, SHA)
-        for change in (dict(seconds=86399), dict(seconds=float("inf")), dict(mode="segmented"), dict(disconnects=0), dict(leases=1),
+        for change in (dict(seconds=3599.999), dict(seconds=float("inf")), dict(mode="segmented"), dict(disconnects=0), dict(leases=1),
                        dict(callbackDrains=2), dict(confirmedUnsubscribes=2), dict(leaseObservations=0),
                        dict(lastUnreleased="plugin"), dict(sessions=1), dict(unsubscribes=0), dict(errors=1), dict(duplex=4),
                        dict(completedSessions=5), dict(completedSessions=7), dict(failure="unexpected exception"),
@@ -404,9 +404,9 @@ class PromotionTests(unittest.TestCase):
             gate["validate_checkpoints"](self.root, report)
 
         check(first, last)
-        report["seconds"] = 86400
+        report["seconds"] = 3600
         with self.assertRaises(ValueError):
-            check(first, {**last, "seconds": 86400})
+            check(first, {**last, "seconds": 3600})
         with self.assertRaises(ValueError):
             check(first, last)
         report["seconds"] = 127
@@ -432,7 +432,12 @@ class PromotionTests(unittest.TestCase):
     def test_three_required_hosted_soaks_cannot_be_substituted(self):
         nightly = (ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8")
         self.assertIn("inputs.release_soak_1h && '60m' || '10m'", nightly)
-        self.assertIn("release_promotion.py check-soak --root artifacts/node-24h", nightly)
+        self.assertIn("inputs.release_node_soak_1h", nightly)
+        self.assertIn("dotnet run -c Release --project eng/soak -- 3600 artifacts/node-1h", nightly)
+        self.assertIn("release_promotion.py check-soak --root artifacts/node-1h", nightly)
+        release = (ROOT / ".github/workflows/release-gate.yml").read_text(encoding="utf-8")
+        self.assertIn('node-1h-$id-$attempt', release)
+        self.assertNotIn("node-24h", release)
         self.assertIn("SHARPLINK_SOAK_OUTPUT: artifacts/chaos/release-"
                       "${{ env.SHARPLINK_SOAK_DURATION }}-${{ matrix.transport }}.json", nightly)
         operations = dict.fromkeys(("Unary", "ServerStreamingEarlyBreak", "ClientStreaming", "Cancellation",

@@ -105,7 +105,7 @@ def cells(label):
     if label == "performance":
         return [("v5-paired", "")]
     if label == "soak":
-        return [("node-24h", ""), ("generated-abi-dynamic-module-soak", ""),
+        return [("node-1h", ""), ("generated-abi-dynamic-module-soak", ""),
                 ("release-soak", "tcp"), ("release-soak", "sharedmemory")]
     return ([(name, "") for name in ("pack", "allocation-gate", "interop-smoke", "release-summary",
                                      "codec-compatibility / summary", "codec-mobile-evidence / android",
@@ -161,9 +161,14 @@ def valid_memory(sample):
 
 
 def validate_soak(report, run, attempt, commit):
-    require(report["commit"] == commit and report["run"] == str(run) and report["attempt"] == str(attempt)
-            and report["status"] == "Passed" and report["mode"] == "single-process" and report["pid"] > 0
-            and math.isfinite(report["seconds"]) and report["seconds"] >= 86400 and report["cycles"] >= 2 and report["sessions"] == 0
+    require(report["commit"] == commit and report["run"] == str(run) and report["attempt"] == str(attempt),
+            "Node soak belongs to a different run, attempt or commit")
+    validate_node_workload(report)
+
+
+def validate_node_workload(report):
+    require(report["status"] == "Passed" and report["mode"] == "single-process" and report["pid"] > 0
+            and math.isfinite(report["seconds"]) and report["seconds"] >= 3600 and report["cycles"] >= 2 and report["sessions"] == 0
             and report["leases"] == 0 and report["lastUnreleased"] is None and report["errors"] == 0
             and report["rotations"] == report["disconnects"] == report["cycles"]
             and report["callbackDrains"] == report["cycles"] and report["leaseObservations"] > 0

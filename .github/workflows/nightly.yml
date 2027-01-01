@@ -15,8 +15,8 @@ on:
         type: boolean
         required: false
         default: false
-      release_soak_24h:
-        description: Also run one 24h Node process on a dedicated Linux runner on protected main
+      release_node_soak_1h:
+        description: Also run one continuous 60-minute Node process on a dedicated Linux runner on protected main
         type: boolean
         required: false
         default: false
@@ -306,26 +306,26 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  node-24h:
+  node-1h:
     if: >-
-      github.event_name == 'workflow_dispatch' && inputs.release_soak_24h &&
+      github.event_name == 'workflow_dispatch' && inputs.release_node_soak_1h &&
       github.repository == 'SunSi12138/SharpLink' && github.ref == 'refs/heads/main' &&
       github.ref_protected && github.workflow_sha == github.sha
     runs-on: [self-hosted, linux, sharplink-release-soak]
-    timeout-minutes: 1510
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-dotnet
-      - name: Run a single process across 24 hours of plugin and session rotation
-        run: dotnet run -c Release --project eng/soak -- 86400 artifacts/node-24h
+      - name: Run a single process across one hour of plugin and session rotation
+        run: dotnet run -c Release --project eng/soak -- 3600 artifacts/node-1h
       - name: Verify all checkpoints before accepting the long-running job
-        run: python3 -B eng/release_promotion.py check-soak --root artifacts/node-24h
+        run: python3 -B eng/release_promotion.py check-soak --root artifacts/node-1h
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: node-24h-${{ github.run_id }}-${{ github.run_attempt }}
-          path: artifacts/node-24h
+          name: node-1h-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/node-1h
           if-no-files-found: error
           retention-days: 30

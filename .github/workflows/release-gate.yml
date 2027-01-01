@@ -29,7 +29,7 @@ on:
         description: Successful tag verification run ID
       soak_run:
         type: string
-        description: Successful Nightly run ID with three 60 minute soaks and a continuous 24 hour Node soak
+        description: Successful Nightly run ID with three 60 minute soaks and a continuous 60 minute Node soak
       performance_run:
         type: string
         description: Successful performance evidence run ID with the full v3.3.0 comparison
@@ -589,8 +589,8 @@ jobs:
                   gh run download "$id" -R "$GITHUB_REPOSITORY" -n "release-soak-60m-$mode-$GITHUB_SHA-$id-$attempt" -D "artifacts/soak/$mode"
                 done
                 gh run download "$id" -R "$GITHUB_REPOSITORY" -n "generated-abi-dynamic-module-soak-$id-$attempt" -D artifacts/soak/abi
-                if jq -e 'any(.[].jobs[]; .name=="node-24h" and .conclusion=="success")' "artifacts/runs/$kind-jobs.json"; then
-                  gh run download "$id" -R "$GITHUB_REPOSITORY" -n "node-24h-$id-$attempt" -D artifacts/soak
+                if jq -e 'any(.[].jobs[]; .name=="node-1h" and .conclusion=="success")' "artifacts/runs/$kind-jobs.json"; then
+                  gh run download "$id" -R "$GITHUB_REPOSITORY" -n "node-1h-$id-$attempt" -D artifacts/soak
                 fi
                 ;;
               performance)
