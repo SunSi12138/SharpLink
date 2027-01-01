@@ -33,8 +33,10 @@ var services = new ServiceCollection();
 services.AddSingleton(typeof(ILogger<>), typeof(NullLogger<>));
 var pipe = "sharplink-health-" + Guid.NewGuid().ToString("N");
 var probeCalls = 0;
+var allowProbe = true;
 var healthIdentity = SharpLinkAuthenticator.CreateServer((_, _) => ValueTask.FromResult(
-    SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("monitor", scopes: ["probe"]))));
+    SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("monitor",
+        scopes: Volatile.Read(ref allowProbe) ? ["probe"] : []))));
 services.AddSharpLinkNode("local", builder => builder.ListenTcp("in", IPAddress.Loopback, 0)
         .ListenPipe("monitor", pipe).Authenticate("monitor", healthIdentity)
         .DialPipe("out", pipe).AllowAnonymous("in", "out"))
@@ -69,7 +71,23 @@ var refresh = await target.TryRefreshAsync(_ => ValueTask.FromResult(new NodeTar
 if (refresh.Value is not { } published || target.Status.IsReady)
     throw new InvalidOperationException("Empty resolution did not retire the old pool.");
 await published.Retirement.WaitAsync(token);
-var removed = await target.TryRemoveAsync(published.Revision, token);
+var withdrawn = await health.CheckHealthAsync(token);
+if (withdrawn.Entries["echo-ready"].Status != HealthStatus.Healthy ||
+    !Equals(withdrawn.Entries["echo-probe"].Data["stage"], "target") || probeCalls != 1)
+    throw new InvalidOperationException("A retired pool was still probed.");
+
+// A fresh session can be ready for ordinary calls without permission to run probes.
+Volatile.Write(ref allowProbe, false);
+var restored = await target.TryReplaceAsync(new(["out"]) { RequiredContracts = [typeof(IEcho)] },
+    TimeSpan.FromSeconds(10), published.Revision, token);
+if (restored.Value is not { } replacement) throw new InvalidOperationException("Target pool was not restored.");
+await target.WaitForReadyAsync(TimeSpan.FromSeconds(10), token);
+var denied = await health.CheckHealthAsync(token);
+if (denied.Entries["echo-ready"].Status != HealthStatus.Healthy ||
+    !Equals(denied.Entries["echo-probe"].Data["stage"], "probe") || probeCalls != 2 ||
+    await target.GetProxy<IEcho>().EchoAsync(29, token) != 29)
+    throw new InvalidOperationException("The probe permission changed ordinary call readiness.");
+var removed = await target.TryRemoveAsync(replacement.Revision, token);
 if (removed.Value is not { } receipt || receipt.RegistrationId != target.RegistrationId)
     throw new InvalidOperationException("Hosted target returned an invalid withdrawal receipt.");
 await receipt.Retirement.WaitAsync(token);
@@ -129,6 +147,10 @@ await using (var session = await dialer.OpenSessionAsync("out", token))
 #if HOSTED
 foreach (var service in hosted.Reverse()) await service.StopAsync(token);
 if (accessor.TryGetNode("local", out _)) throw new InvalidOperationException("Stopped node still visible.");
+var stopped = await health.CheckHealthAsync(token);
+if (stopped.Entries.Count != 3 || stopped.Entries.Values.Any(entry =>
+        entry.Status != HealthStatus.Unhealthy || !Equals(entry.Data["stage"], "node")) || probeCalls != 2)
+    throw new InvalidOperationException("Health checks did not report the stopped node.");
 #endif
 
 [RpcService]
