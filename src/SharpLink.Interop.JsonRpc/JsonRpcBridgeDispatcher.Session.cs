@@ -137,7 +137,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                     await batch.WaitAsync(call.Token).ConfigureAwait(false);
                 counted = true;
                 if (Interlocked.Increment(ref _running) > Options.MaxConcurrentRequests) throw Limit();
-                call.Token.ThrowIfCancellationRequested();
+                call.ThrowIfCancellationRequested();
                 if (meta.ValueKind == JsonValueKind.Object && meta.TryGetProperty("streams", out var descriptor))
                 {
                     if (!hasId || batch is not null || !SupportsStreams || route is null) throw StreamingUnavailable();
@@ -148,7 +148,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                     throw StreamingUnavailable();
 
                 await owner.AdmitAsync(route, call, bytes).ConfigureAwait(false);
-                call.Token.ThrowIfCancellationRequested();
+                call.ThrowIfCancellationRequested();
                 if (method == "sharplink.capabilities")
                 {
                     if (!hasId || batch is not null) throw StreamingUnavailable();
@@ -161,7 +161,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                     // Visibility policies run synchronously and may outlive the original identity.
                     if (authentication?.IsExpired() == true)
                         throw new SharpLinkException(SharpLinkErrorCode.AuthenticationExpired, "Authentication expired.");
-                    call.Token.ThrowIfCancellationRequested();
+                    call.ThrowIfCancellationRequested();
                     return response;
                 }
                 if (route is null)
@@ -170,7 +170,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                 // Publish the cancellation handle before yielding the reader to callback and control frames.
                 if (send is not null)
                     await Task.Yield();
-                call.Token.ThrowIfCancellationRequested();
+                call.ThrowIfCancellationRequested();
                 var arguments = EncodeArguments(route, parameters);
                 using var scope = JsonRpcPeer.Enter(send is null ? null : new JsonRpcPeer(
                     (callback, data, token) => InvokeCallbackAsync(callback, data, token, call.Token)), _peer);
@@ -183,15 +183,28 @@ public sealed partial class JsonRpcBridgeDispatcher
                         ReferenceEquals(this, owner._local) ? null : PeerTransportRole.Listener);
                     await call.AcquireNodeLeaseAsync(acquire).ConfigureAwait(false);
                 }
-                call.Token.ThrowIfCancellationRequested();
+                call.ThrowIfCancellationRequested();
                 if (incoming is not null)
                 {
                     await incoming.AcceptAsync().ConfigureAwait(false);
                     Interlocked.Decrement(ref _running);
                     counted = false;
-                    call.Token.ThrowIfCancellationRequested();
-                    trace?.Failure?.Stage(RpcFailureStage.Execute, "application");
-                    var value = await call.ExecuteAsync(route, arguments, incoming.Output).ConfigureAwait(false);
+                    ReadOnlyMemory<byte> value;
+                    try
+                    {
+                        call.ThrowIfCancellationRequested();
+                        trace?.Failure?.Stage(RpcFailureStage.Execute, "application");
+                        value = await call.ExecuteAsync(route, arguments, incoming.Output).ConfigureAwait(false);
+                    }
+                    catch (Exception) when (incoming.OneWay)
+                    {
+                        // The last input may have been accepted while the opening
+                        // frame was flushing or the execution wait was being cancelled.
+                        // A later timeout governs only the remaining physical work.
+                        incoming.Finish();
+                        if (!incoming.Received) throw;
+                        value = default;
+                    }
                     trace?.Failure?.Stage(RpcFailureStage.Stream);
                     var message = await incoming.SuccessAsync(id, value).ConfigureAwait(false);
                     call.CompleteHealth(null);
@@ -199,7 +212,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                 }
                 trace?.Failure?.Stage(RpcFailureStage.Execute, "application");
                 var result = await call.ExecuteAsync(route, arguments, null).ConfigureAwait(false);
-                call.Token.ThrowIfCancellationRequested();
+                call.ThrowIfCancellationRequested();
                 if (!hasId) return null;
                 trace?.Failure?.Stage(RpcFailureStage.Encode);
                 // A raw binary handler can return more bytes than the JSON result
@@ -280,8 +293,8 @@ public sealed partial class JsonRpcBridgeDispatcher
             if (method == "$/cancelRequest")
             {
                 if (parameters.TryGetProperty("id", out var id) && IdKey(id) is { } key
-                    && _active.TryGetValue(key, out var target) && target.Stream?.Received != true)
-                    target.Cancel();
+                    && _active.TryGetValue(key, out var target) && target.Cancellation.TryReserveStop())
+                    target.Cancellation.PublishCancellation();
             }
         }
     }
@@ -304,10 +317,10 @@ public sealed partial class JsonRpcBridgeDispatcher
         private static readonly object HealthClosed = new();
         private object? _health; // null, the admitted RolloutWindow, or HealthClosed
 
-        // Once cancellation has been published, its first cause wins even if the
+        // Once cancellation has been reserved, its first cause wins even if the
         // continuation resumes after the local deadline.
         private bool DeadlineExpired =>
-            (!Token.IsCancellationRequested && Context.LocalRpcDeadline.IsExpired(TimeProvider.System)) || _deadline.TimedOut;
+            (!_deadline.IsSignalled && Context.LocalRpcDeadline.IsExpired(TimeProvider.System)) || _deadline.TimedOut;
 
         void IGatewayHealthObserver.AttachHealth(RolloutWindow sample)
         {
@@ -321,8 +334,14 @@ public sealed partial class JsonRpcBridgeDispatcher
         internal void CompleteHealth(Exception? failure)
         {
             if (Interlocked.Exchange(ref _health, HealthClosed) is not RolloutWindow sample) return;
-            var expired = !_expiresFirst && DeadlineExpired;
-            sample.Complete(failure, Token, expired);
+            // A OneWay receipt is the observed outcome. Later cancellation
+            // governs only the handler still draining the upload.
+            if (Stream?.Received == true)
+                sample.Complete(failure, default, expired: false);
+            else if (!_expiresFirst && DeadlineExpired)
+                sample.Complete(failure, Token, expired: true);
+            else if (!_deadline.IsSignalled)
+                sample.Complete(failure, Token, expired: false);
         }
 
         internal SharpLinkCallContextSnapshot Context { get; }
@@ -360,6 +379,7 @@ public sealed partial class JsonRpcBridgeDispatcher
             async Task ActivateAsync()
             {
                 await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+                ThrowIfCancellationRequested();
                 NodeLease = await acquire(this).ConfigureAwait(false);
             }
         }
@@ -383,11 +403,16 @@ public sealed partial class JsonRpcBridgeDispatcher
             return new ValueTask<ReadOnlyMemory<byte>>(execution.WaitAsync(_deadline.WaitToken));
         }
 
+        internal void ThrowIfCancellationRequested()
+        {
+            if (_deadline.IsSignalled) throw new OperationCanceledException(Token);
+        }
+
         internal void Cancel() => _deadline.Stop();
 
         internal void TraceInterruption(RpcFailureTrace progress, Exception error, SharpLinkErrorCode code)
         {
-            if (Token.IsCancellationRequested && (error is OperationCanceledException ||
+            if (_deadline.IsSignalled && (error is OperationCanceledException ||
                 error is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded } && code == SharpLinkErrorCode.Cancelled))
                 progress.Interrupted(code, _deadline.CallerCancellation.IsCancellationRequested);
         }
@@ -400,13 +425,13 @@ public sealed partial class JsonRpcBridgeDispatcher
             // The queue may observe expiry while handling a cancellation. Only
             // remap a framework admission rejection, never a service's own error.
             var admissionDeadline = e is SharpLinkException && (Lease is null || Program is not null && SharedLease is null);
-            if (admissionDeadline && Token.IsCancellationRequested && !_deadline.TimedOut)
+            if (admissionDeadline && _deadline.IsSignalled && !_deadline.TimedOut)
                 return new SharpLinkException(SharpLinkErrorCode.Cancelled, "Call cancelled.");
 
             // Admission can expire before the call timer fires. Once a timer or
             // cancellation has won, a later UTC expiry cannot replace its cause.
             var deadline = admissionDeadline || DeadlineExpired;
-            if (deadline ? _expiresFirst : !Token.IsCancellationRequested && Context.Authentication?.IsExpired() == true)
+            if (deadline ? _expiresFirst : !_deadline.IsSignalled && Context.Authentication?.IsExpired() == true)
                 return new SharpLinkException(SharpLinkErrorCode.AuthenticationExpired, "Authentication expired.");
             if (e is OperationCanceledException && deadline)
                 return new SharpLinkException(SharpLinkErrorCode.DeadlineExceeded, "Deadline exceeded.");

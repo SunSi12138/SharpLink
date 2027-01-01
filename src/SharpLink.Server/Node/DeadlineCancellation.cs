@@ -13,7 +13,7 @@ internal interface ICallCancellationObserver
 internal sealed class DeadlineCancellation : IDisposable
 {
     private const int Deadline = 1, Caller = 2, Stopped = 3, CauseMask = 3;
-    private const int Disposed = 4, CallbacksDone = 8;
+    private const int Disposed = 4, CallbacksDone = 8, Received = 16;
     private int _state;
     private IDisposable? _timer;
     private readonly CancellationTokenRegistration _callerRegistration, _closedRegistration;
@@ -23,6 +23,8 @@ internal sealed class DeadlineCancellation : IDisposable
 
     private readonly CancellationTokenSource _source = new();
     internal CancellationToken Token => _source.Token;
+    // The winning cause is visible even before token callbacks can be published.
+    internal bool IsSignalled => (Volatile.Read(ref _state) & CauseMask) != 0;
     internal bool StoppedByOwner => (Volatile.Read(ref _state) & CauseMask) == Stopped;
     internal bool TimedOut => (Volatile.Read(ref _state) & CauseMask) == Deadline;
     internal CancellationToken CallerCancellation =>
@@ -97,8 +99,15 @@ internal sealed class DeadlineCancellation : IDisposable
 
     private void Signal(int cause)
     {
-        if (Interlocked.CompareExchange(ref _state, cause, 0) == 0) PublishCancellation();
+        var prior = Interlocked.CompareExchange(ref _state, cause, 0);
+        if (prior == 0 || prior == Received &&
+            Interlocked.CompareExchange(ref _state, Received | cause, Received) == Received)
+            PublishCancellation();
     }
+
+    // A OneWay upload receipt closes the logical call to further stop
+    // requests. A deadline or disconnect can still cancel physical work.
+    internal bool TryReserveReceipt() => Interlocked.CompareExchange(ref _state, Received, 0) == 0;
 
     // A stream may need to publish a specific failure under its own lock.
     // Reserve the same decision as Stop, then run callbacks outside that lock.
@@ -148,7 +157,7 @@ internal sealed class DeadlineCancellation : IDisposable
         }
         _callerRegistration.Unregister();
         _closedRegistration.Unregister();
-        if (prior == 0 || (prior & CallbacksDone) != 0) Release();
+        if ((prior & CauseMask) == 0 || (prior & CallbacksDone) != 0) Release();
     }
 
     private void Release()

@@ -81,7 +81,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
                 var bridge = new GeneratedBridge(call, stream);
                 var entry = call.CreateGeneratedEntry(in prepared, _options.MaxMetadataBytes);
                 await Call.YieldForExecution();
-                call.Token.ThrowIfCancellationRequested();
+                call.ThrowIfCancellationRequested();
                 await prepared.Execute(service, bridge, prepared.Descriptor, Interlocked.Increment(ref _invocationSequence),
                     new ReadOnlySequence<byte>(request), output, call.Token, in entry).ConfigureAwait(false);
                 return output.WrittenMemory;
@@ -106,7 +106,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
                 var entry = call.CreateGeneratedEntry(in prepared, _options.MaxMetadataBytes);
                 using var output = new BoundedWriter(_options.MaxJsonPayloadBytes);
                 await Call.YieldForExecution();
-                call.Token.ThrowIfCancellationRequested();
+                call.ThrowIfCancellationRequested();
                 await lease.ExecuteAsync(new GeneratedBridge(call, stream),
                     Interlocked.Increment(ref _invocationSequence), new ReadOnlySequence<byte>(request), output,
                     call.Token, in entry).ConfigureAwait(false);
@@ -156,7 +156,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
         return async (call, request, stream) =>
         {
             await Call.YieldForExecution();
-            call.Token.ThrowIfCancellationRequested();
+            call.ThrowIfCancellationRequested();
             var metadata = call.Context.Metadata is { } supplied
                 ? Metadata(supplied.Where(pair => _forwardedKeys.Contains(pair.Key)).ToList(), _options.MaxMetadataBytes)
                 : null;
@@ -192,7 +192,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
                 await stream.WaitForCreditAsync(call.Token).ConfigureAwait(false);
                 await stream.SendItemAsync(item, call.Token).ConfigureAwait(false);
                 // The transport committed this item. Do not pull another one after cancellation.
-                call.Token.ThrowIfCancellationRequested();
+                call.ThrowIfCancellationRequested();
             }
             return default;
         };
@@ -265,7 +265,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
             return async (call, request, _) =>
             {
                 await Call.YieldForExecution();
-                call.Token.ThrowIfCancellationRequested();
+                call.ThrowIfCancellationRequested();
                 return await handler(request, call.Token).ConfigureAwait(false);
             };
         }, binaryHandlers: true);
@@ -472,7 +472,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
     private sealed class GeneratedBridge(Call call, OutputStream? output) : IRpcGeneratedServerBridge
     {
         public void EnsureUserCodeEntry(long requestId, SharpLinkCallContextSnapshot? callContext = null)
-            => call.Token.ThrowIfCancellationRequested();
+            => call.ThrowIfCancellationRequested();
 
         public IAsyncEnumerable<T> CreateInboundStream<T>(long requestId, ushort streamId, IRpcCodec<T> codec,
             bool payloadNullable, CancellationToken cancellationToken, SharpLinkCallContextSnapshot? callContext = null)

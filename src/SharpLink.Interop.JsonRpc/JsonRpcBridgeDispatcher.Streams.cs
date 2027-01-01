@@ -327,7 +327,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                     });
                     lock (_gate)
                     {
-                        _call.Token.ThrowIfCancellationRequested();
+                        _call.ThrowIfCancellationRequested();
                         if (_error is not null) throw _error;
                         _accepted = true;
                     }
@@ -338,7 +338,7 @@ public sealed partial class JsonRpcBridgeDispatcher
             {
                 lock (_gate)
                 {
-                    if (_terminal || _error is not null || _call.Token.IsCancellationRequested) return;
+                    if (_terminal || _error is not null || _call.Cancellation.IsSignalled) return;
                     SharpLinkException error;
                     try
                     {
@@ -355,6 +355,9 @@ public sealed partial class JsonRpcBridgeDispatcher
                                 _inputs[field.Slot].Receive(method, parameters, _route.Schema, field.TypeIndex, field.IsNullable);
                                 if (_receipt is not null && method == "$/stream/complete" && ++_completedInputs == _inputs.Length)
                                 {
+                                    // Compete with cancellation after validating the last count.
+                                    // Finish takes this lock before observing the decision.
+                                    if (!_call.Cancellation.TryReserveReceipt()) return;
                                     _terminal = true;
                                     _receipt.SetResult();
                                 }
@@ -401,8 +404,8 @@ public sealed partial class JsonRpcBridgeDispatcher
             internal async ValueTask<byte[]> SuccessAsync(JsonElement id, ReadOnlyMemory<byte> result)
             {
                 if (Finish() is { } failure) throw failure;
-                _call.Token.ThrowIfCancellationRequested();
                 if (Received) return ResponseMessage(_session.Options.MaxJsonPayloadBytes, id, _route, default);
+                _call.ThrowIfCancellationRequested();
                 foreach (var field in _fields.Values)
                 {
                     var input = _inputs[field.Slot];
