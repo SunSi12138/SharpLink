@@ -370,6 +370,7 @@ public sealed partial class PeerSession
                 metadata = PeerFrame.ReadMetadata(reader);
                 offset = checked((int)reader.BaseStream.Position);
             }
+            var probe = NodeHealthProbe.Extract(ref metadata);
             var args = body[offset..];
             (long Contract, long Generation, RpcMethodDescriptor Method) target;
             lock (_bindings)
@@ -384,7 +385,7 @@ public sealed partial class PeerSession
             var dispatch = _inbound!.Register(this, call);
             var timing = NodeTelemetry.StartAdmission();
             var pending = _node.AcquireAsync<object>(null, EndpointName, Authentication, SessionId, target.Contract,
-                target.Method.MethodId, target.Generation, call.Token, call.Cancellation, timing, dispatch.Lease);
+                target.Method.MethodId, target.Generation, call.Token, call.Cancellation, timing, dispatch.Lease, probe);
             frame.Tail?.Retain();
             dispatch.Queue(call, new(pending, args, body.Length, deadline, metadata, timing, frame.Tail));
         }

@@ -204,18 +204,27 @@ public sealed class Expose
 
     internal FrozenDictionary<string, string> MethodScopes { get; }
     internal string? GenerationScope { get; }
+    internal string? HealthProbeScope { get; }
 
     private Expose(IEnumerable<string> endpoints, string? scope, FrozenDictionary<string, string>? methods = null,
-        string? generationScope = null)
-        => (Endpoints, Scope, MethodScopes, GenerationScope) = (endpoints.ToFrozenSet(StringComparer.Ordinal), scope,
-            methods ?? FrozenDictionary<string, string>.Empty, generationScope);
+        string? generationScope = null, string? healthProbeScope = null)
+        => (Endpoints, Scope, MethodScopes, GenerationScope, HealthProbeScope) = (endpoints.ToFrozenSet(StringComparer.Ordinal), scope,
+            methods ?? FrozenDictionary<string, string>.Empty, generationScope, healthProbeScope);
 
     /// <summary>Allows callers with this additional scope to select an exact generation or a stable cohort.
     /// Contract and method permissions remain required. By default only publisher-selected bindings are allowed.</summary>
     public Expose AllowGenerationSelection(string requiredScope)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(requiredScope);
-        return new(Endpoints, Scope, MethodScopes, requiredScope);
+        return new(Endpoints, Scope, MethodScopes, requiredScope, HealthProbeScope);
+    }
+
+    /// <summary>Allows authenticated callers with this additional scope to issue business health probes.
+    /// Probes still require method access and admission, but never contribute to rollout health.</summary>
+    public Expose AllowHealthProbes(string requiredScope)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(requiredScope);
+        return new(Endpoints, Scope, MethodScopes, GenerationScope, requiredScope);
     }
 
     /// <summary>Requires an additional scope on all overloads of the named method.</summary>
@@ -225,7 +234,7 @@ public sealed class Expose
         ArgumentException.ThrowIfNullOrWhiteSpace(scope);
         var methods = new Dictionary<string, string>(MethodScopes, StringComparer.Ordinal);
         methods.Add(method, scope);
-        return new(Endpoints, Scope, methods.ToFrozenDictionary(StringComparer.Ordinal), GenerationScope);
+        return new(Endpoints, Scope, methods.ToFrozenDictionary(StringComparer.Ordinal), GenerationScope, HealthProbeScope);
     }
 
     internal bool Permits(string method, SharpLinkAuthenticationContext? auth) =>
@@ -244,6 +253,6 @@ public sealed class Expose
     public Expose RequireScope(string scope)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(scope);
-        return new(Endpoints, scope, MethodScopes, GenerationScope);
+        return new(Endpoints, scope, MethodScopes, GenerationScope, HealthProbeScope);
     }
 }

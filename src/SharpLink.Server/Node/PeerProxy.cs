@@ -447,6 +447,7 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
     private SharpLinkNode Node => node;
     private ModuleAssets? _module;
     private RpcTarget? _target;
+    private NodeHealthProbe? _probe;
 
     private sealed class ModuleUpload(IRpcClientStreamWriter streams, ModuleAssets assets) : IRpcClientStreamWriter
     {
@@ -469,7 +470,7 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
     public IRpcRuntimeContext RuntimeContext => node.RuntimeContext;
 
     internal static RpcProxy<T> Create<T>(SharpLinkNode node, Func<PeerSession[]> snapshot, RpcProxyOptions? options,
-        RpcTarget? target = null, RpcGenerationSelection? selection = null)
+        RpcTarget? target = null, RpcGenerationSelection? selection = null, NodeHealthProbe? probe = null)
         where T : IService
     {
         if (options is { AutoPrepareNewConnections: true, BalancePreparedEndpoints: false } or
@@ -483,7 +484,8 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
             var channel = new PeerChannel(node, snapshot, view, options)
             {
                 _module = assets,
-                _target = target
+                _target = target,
+                _probe = probe
             };
             return new((T)contract.ProxyFactory(channel, provider), channel);
         }
@@ -663,7 +665,10 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         if (budget <= TimeSpan.Zero) throw PeerSession.Deadline();
         var clock = node.Clock;
         if (parent.Clock is not { } source || !parent.Deadline.HasValue)
-            return RpcDeadline.Create(budget, clock);
+        {
+            var local = RpcDeadline.Create(budget, clock);
+            return _probe?.Limit(local) ?? local;
+        }
 
         // Keep an earlier shared-clock boundary exactly, even between TimeSpan ticks.
         // For distinct clocks, charge the child for time spent sampling the parent.
@@ -676,7 +681,7 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         var deadline = shared && remaining <= budget ? parent.Deadline
             : RpcDeadline.Create(remaining < budget ? remaining : budget, started, frequency);
         if (deadline.IsExpired(clock)) throw PeerSession.Deadline();
-        return deadline;
+        return _probe?.Limit(deadline) ?? deadline;
     }
 
     private PeerRequest Serialize<T>(IRpcCodec<T> codec, in T request, bool allowRetention = false)
@@ -725,16 +730,20 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         => RpcGeneratedUnaryInterceptors.WriteCompletionAsync(ScalarAsync<TRequest, SharpLinkNoResponse, TStreams>(
             method, Budget(method, parentDeadline), request, requestCodec, null, streams, metadata ?? options?.Metadata, cancellationToken));
 
+    // Mark the final outgoing headers, including replacements supplied by interceptors.
+    private SharpLinkMetadata? ProbeMetadata(SharpLinkMetadata? metadata)
+        => _probe == null ? metadata : NodeHealthProbe.Mark(metadata);
+
     private async ValueTask NotifyAsync(RpcMethodDescriptor method, RpcDeadline deadline, PeerRequest request,
         IRpcClientStreamWriter streams, SharpLinkMetadata? metadata, CancellationToken token, NodeTelemetry.Scope? trace)
     {
         await PeerSession.InvokeAsync<SharpLinkNoResponse>(this, method, deadline, request, null,
-            PinUpload(streams), metadata, token, trace).ConfigureAwait(false);
+            PinUpload(streams), ProbeMetadata(metadata), token, trace).ConfigureAwait(false);
     }
 
     private ValueTask<T> InvokeAsync<T>(RpcMethodDescriptor method, RpcDeadline deadline, PeerRequest request,
         IRpcCodec<T> codec, IRpcClientStreamWriter? streams, SharpLinkMetadata? metadata, CancellationToken token, NodeTelemetry.Scope? trace)
-        => PeerSession.InvokeAsync(this, method, deadline, request, codec, PinUpload(streams), metadata, token, trace,
+        => PeerSession.InvokeAsync(this, method, deadline, request, codec, PinUpload(streams), ProbeMetadata(metadata), token, trace,
             method.IsIdempotent && method.Kind == RpcMethodKind.Unary ? node.Limits.MaxIdempotentAttempts : 1);
 
     public IAsyncEnumerable<TResponse> InvokeServerStreamingAsync<TRequest, TResponse>(RpcMethodDescriptor method,
@@ -771,6 +780,6 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
     {
         var routes = await ChooseAsync(method.MethodId, deadline, token).ConfigureAwait(false);
         trace?.Select(routes.Session.TransportRole);
-        return routes.Session.StreamAsync(routes, method, request, metadata, PinUpload(streams), codec, deadline, owner, token);
+        return routes.Session.StreamAsync(routes, method, request, ProbeMetadata(metadata), PinUpload(streams), codec, deadline, owner, token);
     }
 }

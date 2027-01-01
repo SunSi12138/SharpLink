@@ -246,7 +246,7 @@ public sealed partial class SharpLinkNode
 
     internal async ValueTask<RpcServiceCall<T>> AcquireAsync<T>(RpcRegistration? registration, string endpoint,
         SharpLinkAuthenticationContext? auth, string sessionId, long contract, long methodId, long? generation, CancellationToken token,
-        DeadlineCancellation? cancellation = null, NodeTelemetry.AdmissionTiming? timing = null, RpcServiceCall<T>? slot = null)
+        DeadlineCancellation? cancellation = null, NodeTelemetry.AdmissionTiming? timing = null, RpcServiceCall<T>? slot = null, bool probe = false)
     {
         var queued = false;
         // Gateway admission runs on the caller. Native requests capture
@@ -261,7 +261,7 @@ public sealed partial class SharpLinkNode
                 lock (_gate)
                 {
                     token.ThrowIfCancellationRequested();
-                    var lease = TryAcquire<T>(registration, endpoint, auth, sessionId, contract, methodId, generation, cancellation, slot, out delay);
+                    var lease = TryAcquire<T>(registration, endpoint, auth, sessionId, contract, methodId, generation, cancellation, slot, probe, out delay);
                     if (lease != null) return lease;
                     if (!queued)
                     {
@@ -304,7 +304,7 @@ public sealed partial class SharpLinkNode
 
     private RpcServiceCall<T>? TryAcquire<T>(RpcRegistration? registration, string endpoint, SharpLinkAuthenticationContext? auth,
         string sessionId, long contract, long methodId, long? generation, DeadlineCancellation? cancellation,
-        RpcServiceCall<T>? slot, out TimeSpan delay)
+        RpcServiceCall<T>? slot, bool probe, out TimeSpan delay)
     {
         System.Diagnostics.Debug.Assert(_gate.IsHeldByCurrentThread);
         CheckAdmissionOpen(sessionId);
@@ -330,6 +330,8 @@ public sealed partial class SharpLinkNode
             throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The method route was retired.");
         if (owner.Exposure.MethodScopes.Count > 0 && !owner.Exposure.Permits(method.Name, auth))
             throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Method access denied.");
+        if (probe && (owner.Exposure.HealthProbeScope is not { } scope || auth?.HasScope(scope) != true))
+            throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Health probes are not permitted.");
         var candidate = CheckCandidate(owner, service, contract, sessionId);
         var identity = auth?.Subject ?? string.Empty;
         var key = (contract, auth?.TenantId, identity);
@@ -391,7 +393,7 @@ public sealed partial class SharpLinkNode
         // A gateway OneWay upload has a correlated receipt, unlike a plain notification.
         // The gateway completes the sample on that receipt, independently of physical drain.
         var acknowledgedUpload = registration is not null && method.Descriptor.HasClientStreams;
-        var sample = candidate && (method.Descriptor.Kind != RpcMethodKind.OneWay || acknowledgedUpload)
+        var sample = candidate && !probe && (method.Descriptor.Kind != RpcMethodKind.OneWay || acknowledgedUpload)
             ? owner.Rollout?.Sample(sessionId, contract) : null;
         var lease = slot ?? new RpcServiceCall<T>(this);
         lease.Initialize(service, method, identity, auth?.TenantId, sessionId, stream, _inbound.Enter(stream), sample);

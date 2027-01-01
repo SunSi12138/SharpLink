@@ -86,27 +86,6 @@ public static partial class HostExtensions
         return definition;
     }
 
-    private static void AddNodeHealth(IServiceCollection services, string name, string? target)
-    {
-        var checkName = target == null ? $"sharplink_node:{name}" : $"sharplink_target:{name}:{target}";
-        services.AddHealthChecks().Add(new HealthCheckRegistration(checkName,
-            provider => new NodeHealth(provider.GetRequiredService<ISharpLinkNodeAccessor>(), name, target),
-            HealthStatus.Unhealthy, [target == null ? "live" : "ready"]));
-    }
-
-    private sealed class NodeHealth(ISharpLinkNodeAccessor accessor, string name, string? target) : IHealthCheck
-    {
-        public Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (!accessor.TryGetNode(name, out var node))
-                return Task.FromResult(HealthCheckResult.Unhealthy("Node is not running."));
-            if (target != null && (!node.TryGetTarget(target, out var selected) || !selected.Status.IsReady))
-                return Task.FromResult(HealthCheckResult.Unhealthy("Required target sessions are not ready."));
-            return Task.FromResult(HealthCheckResult.Healthy());
-        }
-    }
-
     private sealed class NodeSlot
     {
         internal readonly TaskCompletionSource<SharpLinkNode?> Built = new(TaskCreationOptions.RunContinuationsAsynchronously);
