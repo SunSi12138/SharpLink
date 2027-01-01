@@ -169,7 +169,7 @@ public partial class RpcGenerator
             if (!method.IsVoid && !method.IsOneWay)
             {
                 sb.AppendLine(
-                    $"        {GetStubResponseCodecField(method)} = {GetCodecResolveExpression("codecs", GetResponseType(method), GetResponseCodecLookupType(method), concreteCodecTypes)};");
+                    $"        {GetStubResponseCodecField(method)} = {GetCodecResolveExpression("codecs", GetResponseType(method), GetResponseCodecLookupType(method), concreteCodecTypes, response: true)};");
             }
         }
         sb.AppendLine("    }");

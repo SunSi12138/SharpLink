@@ -232,6 +232,7 @@ internal sealed record GeneratedCodecModel(
     Location? Location)
 {
     public GeneratedUnsafeBlitRequirementModel? UnsafeBlitRequirement { get; init; }
+    public EquatableArray<CollectionBinding> CollectionBindings { get; init; } = ImmutableArray<CollectionBinding>.Empty;
     public bool ElementIsString { get; init; }
     public bool CustomCodecSupportsConcreteDispatch { get; init; }
     public ulong CodecHashHigh { get; init; }

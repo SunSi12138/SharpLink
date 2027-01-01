@@ -193,6 +193,7 @@ internal sealed class DtoGenerationResultComparer : IEqualityComparer<DtoGenerat
             !string.Equals(left.SchemaId, right.SchemaId, StringComparison.Ordinal) ||
             left.CodecHashHigh != right.CodecHashHigh ||
             left.CodecHashLow != right.CodecHashLow ||
+            !left.CollectionBindings.Equals(right.CollectionBindings) ||
             left.UnsafeBlitRequirement != right.UnsafeBlitRequirement ||
             left.Kind != right.Kind || left.IsReferenceType != right.IsReferenceType ||
             !string.Equals(left.ElementType, right.ElementType, StringComparison.Ordinal) ||

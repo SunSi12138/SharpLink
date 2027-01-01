@@ -59,12 +59,32 @@ internal sealed class __SharpLinkGeneratedCodec_A2C1A7F2F97244B4 : IRpcCodec<glo
     internal __SharpLinkGeneratedCodec_A2C1A7F2F97244B4(IRpcCodecProvider provider)
     {
         ArgumentNullException.ThrowIfNull(provider);
+        __bindings = new __SharpLinkGeneratedCodec_A2C1A7F2F97244B4?[2];
         __snapshotPool = RpcGeneratedSnapshotPool.Create(provider, global::System.Runtime.CompilerServices.Unsafe.SizeOf<__SnapshotFields>());
-        __codec_0 = (global::SharpLink.Generated.__SharpLinkGeneratedCodec_E73FF795487FA4FB)provider.GetCodec<global::System.Collections.Generic.List<string>>();
+        __codec_0 = ((global::SharpLink.Generated.__SharpLinkGeneratedCodec_E73FF795487FA4FB)provider.GetCodec<global::System.Collections.Generic.List<string>>()).Bind(0, global::SharpLink.Abstractions.SharpLinkErrorCode.InvalidArgument);
         __sizedCodec_0 = (object)__codec_0 as IRpcSizedCodec<global::System.Collections.Generic.List<string>>;
         __canExactSize = true;
         if (__sizedCodec_0 is null || !__sizedCodec_0.CanExactSize)
             __canExactSize = false;
+    }
+
+    private readonly __SharpLinkGeneratedCodec_A2C1A7F2F97244B4?[] __bindings;
+    internal __SharpLinkGeneratedCodec_A2C1A7F2F97244B4 Bind(int binding, SharpLinkErrorCode error)
+    {
+        ref var slot = ref __bindings[binding * 2 + (error == SharpLinkErrorCode.Internal ? 1 : 0)];
+        if (global::System.Threading.Volatile.Read(ref slot) is { } cached)
+            return cached;
+        var bound = new __SharpLinkGeneratedCodec_A2C1A7F2F97244B4(this, binding, error);
+        return global::System.Threading.Interlocked.CompareExchange(ref slot, bound, null) ?? bound;
+    }
+
+    private __SharpLinkGeneratedCodec_A2C1A7F2F97244B4(__SharpLinkGeneratedCodec_A2C1A7F2F97244B4 source, int binding, SharpLinkErrorCode error)
+    {
+        __bindings = source.__bindings;
+        __snapshotPool = source.__snapshotPool;
+        __canExactSize = source.__canExactSize;
+        __codec_0 = source.__codec_0.Bind(0, error);
+        __sizedCodec_0 = (object)__codec_0 as IRpcSizedCodec<global::System.Collections.Generic.List<string>>;
     }
 
     public bool CanExactSize => __canExactSize;
@@ -366,8 +386,30 @@ internal sealed class __SharpLinkGeneratedCodec_E73FF795487FA4FB : IRpcCodec<glo
     internal __SharpLinkGeneratedCodec_E73FF795487FA4FB(IRpcCodecProvider provider)
     {
         ArgumentNullException.ThrowIfNull(provider);
+        __bindings = new __SharpLinkGeneratedCodec_E73FF795487FA4FB?[2];
         __elementCodec = provider.GetCodec<string>();
     }
+
+    private readonly SharpLinkErrorCode? __nullError;
+    private readonly __SharpLinkGeneratedCodec_E73FF795487FA4FB?[] __bindings;
+    internal __SharpLinkGeneratedCodec_E73FF795487FA4FB Bind(int binding, SharpLinkErrorCode error)
+    {
+        ref var slot = ref __bindings[binding * 2 + (error == SharpLinkErrorCode.Internal ? 1 : 0)];
+        if (global::System.Threading.Volatile.Read(ref slot) is { } cached)
+            return cached;
+        var bound = new __SharpLinkGeneratedCodec_E73FF795487FA4FB(this, binding, error);
+        return global::System.Threading.Interlocked.CompareExchange(ref slot, bound, null) ?? bound;
+    }
+
+    private __SharpLinkGeneratedCodec_E73FF795487FA4FB(__SharpLinkGeneratedCodec_E73FF795487FA4FB source, int binding, SharpLinkErrorCode error)
+    {
+        __bindings = source.__bindings;
+        __nullError = binding is 0 ? error : null;
+        __elementCodec = source.__elementCodec;
+    }
+
+    private string __ReadItem(string? item)
+        => item is null && __nullError.HasValue ? throw RpcGeneratedCodecWire.DataLoss("Null collection element.") : item!;
 
     public void Serialize(in global::System.Collections.Generic.List<string> value, IBufferWriter<byte> writer)
     {
@@ -405,8 +447,10 @@ internal sealed class __SharpLinkGeneratedCodec_E73FF795487FA4FB : IRpcCodec<glo
         for (var index = 0; index < value.Count; index++)
         {
             var item = value[index];
+            if (item is null && __nullError is { } error)
+                throw new SharpLinkException(error, "Null collection element.");
             var itemLengthToken = RpcGeneratedCodecWire.BeginLength(rpcWriter);
-            __elementCodec.Serialize(item, writer);
+            __elementCodec.Serialize(item!, writer);
             RpcGeneratedCodecWire.EndLength(rpcWriter, itemLengthToken);
         }
     }
@@ -429,7 +473,7 @@ internal sealed class __SharpLinkGeneratedCodec_E73FF795487FA4FB : IRpcCodec<glo
         budget.Charge(count);
         var result = new global::System.Collections.Generic.List<string>(count);
         for (var index = 0; index < count; index++)
-            result.Add(__elementCodec.Deserialize(RpcGeneratedCodecWire.ReadLengthDelimited(ref reader))!);
+            result.Add(__ReadItem(__elementCodec.Deserialize(RpcGeneratedCodecWire.ReadLengthDelimited(ref reader))!));
         RpcGeneratedCodecWire.EnsureFullyConsumed(reader);
         return result;
     }

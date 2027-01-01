@@ -57,6 +57,7 @@ public partial class RpcGenerator
         sb.AppendLine($"    internal {model.CodecName}(IRpcCodecProvider provider)");
         sb.AppendLine("    {");
         sb.AppendLine("        ArgumentNullException.ThrowIfNull(provider);");
+        AppendBindingCache(sb, model.TypeName, model.CodecName, concreteCodecTypes);
         sb.AppendLine("        __snapshotPool = RpcGeneratedSnapshotPool.Create(provider, global::System.Runtime.CompilerServices.Unsafe.SizeOf<__SnapshotFields>());");
         for (var index = 0; index < complexMembers.Length; index++)
         {
@@ -74,6 +75,11 @@ public partial class RpcGenerator
         }
         sb.AppendLine("    }");
         sb.AppendLine();
+        AppendCollectionBindingConstructor(sb, model.TypeName, model.CodecName, concreteCodecTypes,
+            model.Members.Select((member, slot) => (member, slot))
+                .Where(static item => item.member.Kind == GeneratedMemberKind.Complex)
+                .Select((item, index) => new BindingChild(item.member.CodecLookupTypeName, $"__codec_{index}",
+                    item.slot, BindingType(item.member), item.member.TypeName)).ToArray(), dto: true);
         sb.AppendLine("    public bool CanExactSize => __canExactSize;");
         sb.AppendLine();
         AppendDtoSerializeMethod(sb, model, complexIndexes, hasDirectString, hasComplex);

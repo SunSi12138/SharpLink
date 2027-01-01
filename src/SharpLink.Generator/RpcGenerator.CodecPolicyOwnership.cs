@@ -169,9 +169,11 @@ public partial class RpcGenerator
                     : hash)
                 .ToImmutableArray();
 
+        var bindings = DtoAnalysisState.AnalyzeCollectionBindings(
+            standaloneState, contractPolicyState, globalCodecs, contractCodecs);
         var result = new DtoGenerationResult(
-            globalCodecs,
-            contractCodecs,
+            bindings.Global,
+            bindings.Contract,
             finalCodecBoundTypes,
             diagnostics,
             enums)

@@ -23,17 +23,28 @@ public partial class RpcGenerator
         sb.AppendLine($"    internal {model.CodecName}(IRpcCodecProvider provider)");
         sb.AppendLine("    {");
         sb.AppendLine("        ArgumentNullException.ThrowIfNull(provider);");
+        AppendBindingCache(sb, model.TypeName, model.CodecName, concreteCodecTypes);
         if (model.Kind == GeneratedCodecKind.Dictionary)
         {
-            sb.AppendLine($"        __keyCodec = {GetCodecResolveExpression("provider", model.KeyType!, model.KeyType!, concreteCodecTypes)};");
-            sb.AppendLine($"        __valueCodec = {GetCodecResolveExpression("provider", model.ValueType!, model.ValueType!, concreteCodecTypes)};");
+            sb.AppendLine($"        __keyCodec = {GetCodecResolveExpression("provider", model.KeyType!, model.KeyType!, concreteCodecTypes, bind: false)};");
+            sb.AppendLine($"        __valueCodec = {GetCodecResolveExpression("provider", model.ValueType!, model.ValueType!, concreteCodecTypes, bind: false)};");
         }
         else
         {
-            sb.AppendLine($"        __elementCodec = {GetCodecResolveExpression("provider", model.ElementType!, model.ElementType!, concreteCodecTypes)};");
+            sb.AppendLine($"        __elementCodec = {GetCodecResolveExpression("provider", model.ElementType!, model.ElementType!, concreteCodecTypes, bind: false)};");
         }
         sb.AppendLine("    }");
         sb.AppendLine();
+        AppendCollectionBindingConstructor(sb, model.TypeName, model.CodecName, concreteCodecTypes,
+            model.Kind == GeneratedCodecKind.Dictionary
+                ? [new(model.KeyType!, "__keyCodec", 0), new(model.ValueType!, "__valueCodec", 1)]
+                : [new(model.ElementType!, "__elementCodec", 0)], dto: false);
+        if (model.CollectionBindings.Any(static u => u.RejectNull) && model.Kind != GeneratedCodecKind.Dictionary)
+        {
+            sb.AppendLine($"    private {model.ElementType} __ReadItem({model.ElementType}? item)");
+            sb.AppendLine("        => item is null && __nullError.HasValue ? throw RpcGeneratedCodecWire.DataLoss(\"Null collection element.\") : item!;");
+            sb.AppendLine();
+        }
         AppendCompositeWriteSignature(sb, model.TypeName);
         sb.AppendLine("    {");
         sb.AppendLine("        ArgumentNullException.ThrowIfNull(writer);");
@@ -53,6 +64,7 @@ public partial class RpcGenerator
 
     private static void AppendCollectionWrite(StringBuilder sb, GeneratedCodecModel model, bool directReadItem)
     {
+        var guard = model.CollectionBindings.Any(static u => u.RejectNull);
         if (model.Kind == GeneratedCodecKind.Nullable)
         {
             sb.AppendLine("        if (!value.HasValue)");
@@ -119,8 +131,10 @@ public partial class RpcGenerator
             sb.AppendLine("        {");
             sb.AppendLine("            if (__seen is not null && !__seen.Add(pair.Key))");
             sb.AppendLine("                throw new SharpLinkException(SharpLinkErrorCode.InvalidArgument, \"Duplicate map key.\");");
+            if (guard)
+                AppendRejectNullWrite(sb, "pair.Value");
             AppendLengthWrappedWrite(sb, "__keyCodec", "pair.Key", "key", 12);
-            AppendLengthWrappedWrite(sb, "__valueCodec", "pair.Value", "value", 12);
+            AppendLengthWrappedWrite(sb, "__valueCodec", guard ? "pair.Value!" : "pair.Value", "value", 12);
             sb.AppendLine("        }");
             return;
         }
@@ -128,8 +142,16 @@ public partial class RpcGenerator
         sb.AppendLine($"        for (var index = 0; index < {countExpression}; index++)");
         sb.AppendLine("        {");
         sb.AppendLine($"            var item = {itemExpression};");
-        AppendLengthWrappedWrite(sb, "__elementCodec", "item", "item", 12, model.ElementIsString || directReadItem);
+        if (guard)
+            AppendRejectNullWrite(sb, "item");
+        AppendLengthWrappedWrite(sb, "__elementCodec", guard ? "item!" : "item", "item", 12, model.ElementIsString || directReadItem);
         sb.AppendLine("        }");
+    }
+
+    private static void AppendRejectNullWrite(StringBuilder sb, string item)
+    {
+        sb.AppendLine($"            if ({item} is null && __nullError is {{ }} error)");
+        sb.AppendLine("                throw new SharpLinkException(error, \"Null collection element.\");");
     }
 
     private static void AppendLengthWrappedWrite(
@@ -189,6 +211,11 @@ public partial class RpcGenerator
             sb.AppendLine("            var value = __valueCodec.Deserialize(RpcGeneratedCodecWire.ReadLengthDelimited(ref reader), ref budget);");
             sb.AppendLine("            if (key is null)");
             sb.AppendLine("                throw RpcGeneratedCodecWire.DataLoss(\"Generated dictionary contains a null key.\");");
+            if (model.CollectionBindings.Any(static u => u.RejectNull))
+            {
+                sb.AppendLine("            if (value is null && __nullError.HasValue)");
+                sb.AppendLine("                throw RpcGeneratedCodecWire.DataLoss(\"Null map value.\");");
+            }
             sb.AppendLine("            if (!result.TryAdd(key!, value!))");
             sb.AppendLine("                throw RpcGeneratedCodecWire.DataLoss(\"Generated dictionary contains a duplicate key.\");");
             sb.AppendLine("        }");
@@ -200,7 +227,7 @@ public partial class RpcGenerator
         if (model.Kind == GeneratedCodecKind.List)
         {
             sb.AppendLine($"        var result = new {model.TypeName}(count);");
-            AppendCollectionItemsRead(sb, directReadItem, model.ElementIsString, isList: true);
+            AppendCollectionItemsRead(sb, directReadItem, model, isList: true);
             sb.AppendLine("        RpcGeneratedCodecWire.EnsureFullyConsumed(reader);");
             sb.AppendLine("        return result;");
             return;
@@ -219,7 +246,7 @@ public partial class RpcGenerator
             sb.AppendLine($"        var items = count == 0 ? global::System.Array.Empty<{model.ElementType}>() : new {GetArrayCreationType(model.ElementType!, "count")};");
         else
             sb.AppendLine($"        var items = new {GetArrayCreationType(model.ElementType!, "count")};");
-        AppendCollectionItemsRead(sb, directReadItem, model.ElementIsString, isList: false);
+        AppendCollectionItemsRead(sb, directReadItem, model, isList: false);
         sb.AppendLine("        RpcGeneratedCodecWire.EnsureFullyConsumed(reader);");
         var returnExpression = model.Kind switch
         {
@@ -233,9 +260,9 @@ public partial class RpcGenerator
         sb.AppendLine($"        return {returnExpression};");
     }
 
-    private static void AppendCollectionItemsRead(StringBuilder sb, bool directReadItem, bool elementIsString, bool isList)
+    private static void AppendCollectionItemsRead(StringBuilder sb, bool directReadItem, GeneratedCodecModel model, bool isList)
     {
-        var fallback = elementIsString || directReadItem
+        var fallback = model.ElementIsString || directReadItem
             ? "__elementCodec.Deserialize(RpcGeneratedCodecWire.ReadLengthDelimited(ref reader))!"
             : "__elementCodec.Deserialize(RpcGeneratedCodecWire.ReadLengthDelimited(ref reader), ref budget)!";
         if (!directReadItem)
@@ -268,7 +295,12 @@ public partial class RpcGenerator
         sb.AppendLine("            }");
         sb.AppendLine("        }");
 
-        string Store(string value) => isList ? $"result.Add({value});" : $"items[index] = {value};";
+        string Store(string value)
+        {
+            if (model.CollectionBindings.Any(static u => u.RejectNull))
+                value = $"__ReadItem({value})";
+            return isList ? $"result.Add({value});" : $"items[index] = {value};";
+        }
     }
 
     private static string GetArrayCreationType(string elementType, string lengthExpression)

@@ -14,6 +14,8 @@ public partial class RpcAnalyzerTests
             [RpcMember(1)] public byte[]? Bytes { get; set; }
             [RpcMember(2)] public Dictionary<string, string?>? Tags { get; set; }
             [RpcMember(5)] public Box<Dictionary<string, string?>?>? OptionalBox { get; set; }
+            [RpcMember(7)] public string[]? OptionalArray { get; set; }
+            [RpcMember(8)] public string?[] OptionalItems { get; set; } = [];
             """;
         const string required = """
             [RpcMember(3)] public byte[] Data { get; set; } = [];
