@@ -315,7 +315,9 @@ internal sealed partial class PeerChannel
             var context = new SharpLinkUnaryCallContext(method, new(null, null, metadata, deadline, Node.Clock), budget.Token);
             if (method.HasClientStreams && pipeline.Chain!.HasRequestMessages)
                 streams = streams.WithRequestInterceptors<TStreams>(pipeline.Chain, context);
-            while (await budget.RunAsync(MoveAsync).ConfigureAwait(false)) yield return reader!.Current;
+            TResponse current = default!;
+            Func<ValueTask<bool>> move = MoveAsync;
+            while (await budget.RunAsync(move).ConfigureAwait(false)) yield return current;
 
             [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
             async ValueTask<bool> MoveAsync()
@@ -327,7 +329,12 @@ internal sealed partial class PeerChannel
                     output = pipeline.Chain!.InterceptResponseMessages(output, context);
                     reader = output.GetAsyncEnumerator(context.CancellationToken);
                 }
-                return await reader.MoveNextAsync().ConfigureAwait(false);
+                if (!await reader.MoveNextAsync().ConfigureAwait(false)) return false;
+                // A replacement's Current is user code too. Keep it inside the
+                // same pending operation so disposal cannot race a blocked getter.
+                current = reader.Current;
+                budget.Check();
+                return true;
             }
 
             ValueTask<IAsyncEnumerable<TResponse>> Send(TRequest value, SharpLinkMetadata? headers)
