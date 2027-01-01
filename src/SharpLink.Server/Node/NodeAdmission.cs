@@ -299,31 +299,35 @@ public sealed partial class SharpLinkNode
         if (service == null || generation != null && service.Generation != generation ||
             !service.Methods.TryGetValue(methodId, out var method))
             throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The method route was retired.");
-        if (owner.Exposure.MethodScopes.Count > 0 &&
-            !owner.Exposure.Permits(MethodName(service, methodId), auth))
+        if (owner.Exposure.MethodScopes.Count > 0 && !owner.Exposure.Permits(method.Name, auth))
             throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Method access denied.");
         var candidate = service == owner.Staged?.GetValueOrDefault(contract);
         if (candidate && owner.Rollout?.Windows.GetValueOrDefault((sessionId, contract))?.Current.Suspended == true)
             throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "This candidate binding is suspended.");
         var identity = auth?.Subject ?? string.Empty;
         var key = (contract, auth?.TenantId, identity);
-        var contractCalls = _byContract.Get(contract);
-        var identityCalls = _byIdentity.Get(key);
-        var methodCalls = _byMethod.Get((contract, methodId));
         delay = RateDelay();
-        var rateLimited = delay != Timeout.InfiniteTimeSpan;
-        var partitionLimited = identityCalls == 0 && _byIdentity.Count >= _policy.MaxActiveIdentities;
-        if (rateLimited || partitionLimited || _calls >= _policy.MaxCalls || contractCalls >= _policy.MaxCallsPerContract ||
-            methodCalls >= _policy.MaxCallsPerMethod || identityCalls >= _policy.MaxCallsPerIdentity)
+        // Every active partition owns at least one call. Below each limit,
+        // the node total proves capacity without a second key lookup. Still
+        // charge every partition so tighter policies see existing calls.
+        var contractLimited = _calls >= _policy.MaxCallsPerContract &&
+            _byContract.Get(contract) >= _policy.MaxCallsPerContract;
+        var methodLimited = _calls >= _policy.MaxCallsPerMethod &&
+            _byMethod.Get((contract, methodId)) >= _policy.MaxCallsPerMethod;
+        var partitionsFull = _calls >= _policy.MaxActiveIdentities && _byIdentity.Count >= _policy.MaxActiveIdentities;
+        var identityCalls = partitionsFull || _calls >= _policy.MaxCallsPerIdentity ? _byIdentity.Get(key) : 0;
+        var partitionLimited = partitionsFull && identityCalls == 0;
+        if (_calls >= _policy.MaxCalls || contractLimited || methodLimited || partitionLimited ||
+            identityCalls >= _policy.MaxCallsPerIdentity || delay != Timeout.InfiniteTimeSpan)
         {
             if (method.Descriptor.Kind == RpcMethodKind.OneWay) ++_dropped;
             else if (_policy.MaxQueue > 0) return null;
             var detail = SharpLinkErrorDetails.ResourceExhausted.AdmissionConcurrency;
             if (_calls >= _policy.MaxCalls)
                 _rejections = _rejections with { Node = _rejections.Node + 1 };
-            else if (contractCalls >= _policy.MaxCallsPerContract)
+            else if (contractLimited)
                 _rejections = _rejections with { Contract = _rejections.Contract + 1 };
-            else if (methodCalls >= _policy.MaxCallsPerMethod)
+            else if (methodLimited)
                 _rejections = _rejections with { Method = _rejections.Method + 1 };
             else if (partitionLimited || identityCalls >= _policy.MaxCallsPerIdentity)
             {
@@ -356,10 +360,6 @@ public sealed partial class SharpLinkNode
         lease.Initialize(service, method, identity, auth?.TenantId, sessionId, stream, _inbound.Enter(stream), sample);
         service.Drain.Track(_gate, lease, cancellation);
         return lease;
-
-        // Only scoped methods need a name lookup or a captured predicate.
-        static string MethodName(ServiceGeneration service, long id)
-            => service.Contract.Methods.Single(m => m.MethodId == id).Name;
     }
 
     internal void Return(ServiceGeneration service, long methodId, string identity, string? tenant, string sessionId, bool stream, object lease)

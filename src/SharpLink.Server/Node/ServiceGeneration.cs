@@ -28,6 +28,15 @@ internal sealed class ActivatedService(object instance, bool owned, IServiceScop
     }
 }
 
+// Resolve immutable method facts once per generation. Admission still checks
+// the current caller's scopes on every attempt, including each queue wakeup.
+internal sealed class ServiceMethod(string name, RpcGeneratedPreparedMethod prepared)
+{
+    internal readonly string Name = name;
+    internal readonly RpcGeneratedPreparedMethod Prepared = prepared;
+    internal RpcMethodDescriptor Descriptor => Prepared.Descriptor;
+}
+
 internal sealed class ServiceGeneration
 {
     private readonly IServiceProvider _services;
@@ -43,7 +52,7 @@ internal sealed class ServiceGeneration
     internal readonly long Generation;
     internal readonly SharpLinkGeneratedContractDescriptor Contract;
     internal readonly ISharpLinkGeneratedAssemblyManifest Manifest;
-    internal readonly FrozenDictionary<long, RpcGeneratedPreparedMethod> Methods;
+    internal readonly FrozenDictionary<long, ServiceMethod> Methods;
     internal bool Portable => Manifest is ISharpLinkGeneratedSchemaManifest schema && schema.IsPortableContract(Contract.ContractType);
     internal readonly DrainCounter Drain = new();
     // Only publish a successful singleton activation. The original Lazy still
@@ -64,7 +73,8 @@ internal sealed class ServiceGeneration
         var stub = Contract.StubFactory(contractOwner.Provider);
         Methods = Contract.Methods.ToFrozenDictionary(x => x.MethodId, x =>
             stub.TryPrepareMethod(x.MethodId, out var method) && method.Descriptor == x.Invocation
-                ? method : throw new RpcChangeException(RpcChangeCode.InvalidManifest, "Stub and manifest disagree."));
+                ? new ServiceMethod(x.Name, method)
+                : throw new RpcChangeException(RpcChangeCode.InvalidManifest, "Stub and manifest disagree."));
         (_services, _factory, _lifetime, _owned, Generation) = (services, factory, lifetime, owned, generation);
         _trackResolution = trackResolution;
         ReusedImport = reusedImport;
@@ -74,14 +84,17 @@ internal sealed class ServiceGeneration
     internal void Acquire(bool stream)
     {
         Interlocked.Increment(ref _leases);
-        Interlocked.Increment(ref Drain.Calls);
-        if (stream) Interlocked.Increment(ref Drain.Streams);
+        // Only admission and return write these counts, both under the node
+        // gate. Retirement observers read them without that gate. Session
+        // cleanup can release a lifetime reference independently.
+        Volatile.Write(ref Drain.Calls, Drain.Calls + 1);
+        if (stream) Volatile.Write(ref Drain.Streams, Drain.Streams + 1);
     }
 
     internal void Release(bool stream)
     {
-        if (stream) Interlocked.Decrement(ref Drain.Streams);
-        Interlocked.Decrement(ref Drain.Calls);
+        if (stream) Volatile.Write(ref Drain.Streams, Drain.Streams - 1);
+        Volatile.Write(ref Drain.Calls, Drain.Calls - 1);
         DropReference();
     }
 
@@ -244,16 +257,17 @@ internal sealed class RpcServiceCall<T>(SharpLinkNode node) : IAsyncDisposable
     private string? _tenant;
     private bool _stream;
     private RolloutWindow? _sample;
+    private ServiceMethod _method = null!;
     internal T Instance => (T)_activated!.Instance;
-    internal RpcGeneratedPreparedMethod Method { get; private set; }
+    internal RpcGeneratedPreparedMethod Method => _method.Prepared;
 
-    internal void Initialize(ServiceGeneration service, RpcGeneratedPreparedMethod method, string identity,
+    internal void Initialize(ServiceGeneration service, ServiceMethod method, string identity,
         string? tenant, string session, bool stream, NodePipeline pipeline, RolloutWindow? sample)
     {
         System.Diagnostics.Debug.Assert(_service == null && _activated == null);
         _disposed = 0;
         _service = service;
-        Method = method;
+        _method = method;
         _identity = identity;
         _tenant = tenant;
         _session = session;
@@ -271,7 +285,7 @@ internal sealed class RpcServiceCall<T>(SharpLinkNode node) : IAsyncDisposable
             bridge = new InterceptingBridge(bridge);
             deadline = entry.WithTypedInterceptors(new(_pipeline.Chain, requestId, null, null));
         }
-        return Method.Execute(Instance!, bridge, Method.Descriptor, requestId, arguments, output, token, deadline);
+        return _method.Prepared.Execute(Instance!, bridge, _method.Descriptor, requestId, arguments, output, token, deadline);
     }
 
     // Only the terminal outcome counts. Activation and response encoding can
@@ -301,7 +315,7 @@ internal sealed class RpcServiceCall<T>(SharpLinkNode node) : IAsyncDisposable
         finally
         {
             _pipeline.Leave(_stream);
-            node.Return(_service, Method.Descriptor.MethodId, _identity, _tenant, _session, _stream, this);
+            node.Return(_service, _method.Descriptor.MethodId, _identity, _tenant, _session, _stream, this);
             // A retired service, pipeline or method may own a collectible module.
             // Drop all generation references before waiting for the transport.
             _service = null!;
@@ -310,7 +324,7 @@ internal sealed class RpcServiceCall<T>(SharpLinkNode node) : IAsyncDisposable
             _sample = null;
             _identity = _session = null!;
             _tenant = null;
-            Method = default;
+            _method = null!;
             NodeTelemetry.Lease(-1);
         }
     }
