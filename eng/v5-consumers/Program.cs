@@ -4,6 +4,7 @@ using SharpLink.Abstractions;
 using SharpLink.Sdk;
 #if HOSTED
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -30,14 +31,48 @@ var token = timeout.Token;
 #if HOSTED
 var services = new ServiceCollection();
 services.AddSingleton(typeof(ILogger<>), typeof(NullLogger<>));
-services.AddSharpLinkNode("local", builder => builder.ListenTcp("in", IPAddress.Loopback, 0).AllowAnonymous("in"))
-    .AddSharpLinkService<IEcho, Echo>("local", Expose.On("in"));
+var pipe = "sharplink-health-" + Guid.NewGuid().ToString("N");
+var probeCalls = 0;
+var healthIdentity = SharpLinkAuthenticator.CreateServer((_, _) => ValueTask.FromResult(
+    SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("monitor", scopes: ["probe"]))));
+services.AddSharpLinkNode("local", builder => builder.ListenTcp("in", IPAddress.Loopback, 0)
+        .ListenPipe("monitor", pipe).Authenticate("monitor", healthIdentity)
+        .DialPipe("out", pipe).AllowAnonymous("in", "out"))
+    .AddSharpLinkService<IEcho, Echo>("local", Expose.On("in", "monitor").AllowHealthProbes("probe"))
+    .AddSharpLinkReadinessCheck("local", "echo-ready", [("in", typeof(IEcho))])
+    .AddSharpLinkProbeHealthCheck<IEcho>("local", "echo-probe", "loop", TimeSpan.FromSeconds(3), async (proxy, ct) =>
+    {
+        Interlocked.Increment(ref probeCalls);
+        return await proxy.EchoAsync(23, ct) == 23;
+    });
 await using var provider = services.BuildServiceProvider();
 var accessor = provider.GetRequiredService<ISharpLinkNodeAccessor>();
 var hosted = provider.GetServices<IHostedService>().ToArray();
 if (accessor.TryGetNode("local", out _)) throw new InvalidOperationException("Node visible before startup.");
 foreach (var service in hosted) await service.StartAsync(token);
 var listener = accessor.GetNode("local");
+var health = provider.GetRequiredService<HealthCheckService>();
+var before = await health.CheckHealthAsync(token);
+if (before.Entries["echo-ready"].Status != HealthStatus.Healthy ||
+    !Equals(before.Entries["echo-probe"].Data["stage"], "target") || probeCalls != 0)
+    throw new InvalidOperationException("The probe bypassed the missing target.");
+var created = await listener.TryCreateTargetAsync("loop", new(["out"]) { RequiredContracts = [typeof(IEcho)] }, token);
+if (!created.Succeeded || created.Value is not { } target) throw new InvalidOperationException("No hosted target.");
+await target.WaitForReadyAsync(TimeSpan.FromSeconds(10), token);
+if ((await health.CheckHealthAsync(token)).Status != HealthStatus.Healthy || probeCalls != 1)
+    throw new InvalidOperationException("The packaged probe failed.");
+var conflict = await target.TryReplaceAsync(new([]), TimeSpan.FromSeconds(3), target.Revision + 1, token);
+if (conflict.Code != RpcChangeCode.Conflict || !target.Status.IsReady)
+    throw new InvalidOperationException("Stale replacement changed the target.");
+var refresh = await target.TryRefreshAsync(_ => ValueTask.FromResult(new NodeTargetResolution(1, new([]))),
+    TimeSpan.FromSeconds(3), token);
+if (refresh.Value is not { } published || target.Status.IsReady)
+    throw new InvalidOperationException("Empty resolution did not retire the old pool.");
+await published.Retirement.WaitAsync(token);
+var removed = await target.TryRemoveAsync(published.Revision, token);
+if (removed.Value is not { } receipt || receipt.RegistrationId != target.RegistrationId)
+    throw new InvalidOperationException("Hosted target returned an invalid withdrawal receipt.");
+await receipt.Retirement.WaitAsync(token);
 #else
 #if QUIC
 if (!QuicNodeExtensions.IsSupported)
