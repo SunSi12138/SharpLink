@@ -4,8 +4,18 @@ public sealed partial class NodeV5Tests
 {
     private sealed class AdmissionReentryClock : TimeProvider
     {
-        internal Action? OnTimestamp, OnUtcNow;
+        internal Action? OnTimestamp, OnUtcNow, OnFrequency;
+        internal DateTimeOffset Now = DateTimeOffset.UnixEpoch;
         internal long Timestamp = 1;
+
+        public override long TimestampFrequency
+        {
+            get
+            {
+                Interlocked.Exchange(ref OnFrequency, null)?.Invoke();
+                return base.TimestampFrequency;
+            }
+        }
 
         public override long GetTimestamp()
         {
@@ -16,8 +26,9 @@ public sealed partial class NodeV5Tests
 
         public override DateTimeOffset GetUtcNow()
         {
+            var sample = Now;
             Interlocked.Exchange(ref OnUtcNow, null)?.Invoke();
-            return DateTimeOffset.UnixEpoch;
+            return sample;
         }
     }
 
@@ -138,18 +149,24 @@ public sealed partial class NodeV5Tests
         Check(node.AdmissionSnapshot is { Active: 1, Queued: 1, IdentityPartitions: 1 },
             "The second north session did not fill the queue.");
 
-        // Return north's only lease during south's rate check. South still holds
-        // the node gate, so the awakened waiter cannot reacquire its lease yet.
+        // Return north's only lease during south's rate check. Pause the
+        // awakened waiter at its own rate check until south is rejected.
+        using var resume = new ManualResetEventSlim();
         Task? returned = null;
         clock.OnTimestamp = () =>
         {
+            clock.OnTimestamp = () => resume.Wait(ct);
             returned = owner.DisposeAsync().AsTask();
             Check(node.AdmissionSnapshot is { Active: 0, Queued: 1, IdentityPartitions: 1 },
                 "The queued identity lost its partition between leases.");
         };
-        await ExpectAsync<SharpLinkException>(() => UseAsync("other", "south"),
-            error => error.Code == SharpLinkErrorCode.ResourceExhausted &&
-                error.DetailCode == SharpLinkErrorDetails.ResourceExhausted.AdmissionQueue);
+        try
+        {
+            await ExpectAsync<SharpLinkException>(() => UseAsync("other", "south"),
+                error => error.Code == SharpLinkErrorCode.ResourceExhausted &&
+                    error.DetailCode == SharpLinkErrorDetails.ResourceExhausted.AdmissionQueue);
+        }
+        finally { resume.Set(); }
         await returned!.WaitAsync(ct);
         await waiting.WaitAsync(ct);
         Check(node.AdmissionSnapshot == default && node.AdmissionRejections.Queue == 1,
