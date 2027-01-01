@@ -191,4 +191,90 @@ public sealed partial class NodeV5Tests
         await changed.Retirement.WaitAsync(guard.Token);
         Check(disposals == 1 && changed.Retirement.RemainingStreams == 0, "Late disposal did not finish exactly once.");
     }
+
+    private sealed class BlockedOutputCurrent(ManualResetEventSlim resume, CancellationToken guard)
+        : IAsyncEnumerable<int>, IAsyncEnumerator<int>
+    {
+        internal readonly TaskCompletionSource<CancellationToken> Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int Reads, Disposals;
+        private CancellationToken _token;
+        private int _position;
+
+        public IAsyncEnumerator<int> GetAsyncEnumerator(CancellationToken cancellationToken = default)
+        {
+            _token = cancellationToken;
+            return this;
+        }
+
+        public ValueTask<bool> MoveNextAsync() => new(++_position <= 2);
+
+        public int Current
+        {
+            get
+            {
+                Interlocked.Increment(ref Reads);
+                if (_position == 1) return 41;
+                Entered.TrySetResult(_token);
+                resume.Wait(guard);
+                return 42;
+            }
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            Interlocked.Increment(ref Disposals);
+            return default;
+        }
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ReplacementStreamCurrentSharesTheOriginalCallBudget(bool cancel)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var caller = new CancellationTokenSource();
+        using var resume = new ManualResetEventSlim();
+        var ct = guard.Token;
+        var source = new BlockedOutputCurrent(resume, ct);
+        var clock = new ManualTimeProvider();
+        var limit = TimeSpan.FromMilliseconds(100);
+        var pipe = "n5-intercept-current-" + Guid.NewGuid().ToString("N");
+        await using var server = SharpLinkNode.CreateBuilder().ListenPipe("api", pipe).AllowAnonymous("api").Build();
+        await using var client = SharpLinkNode.CreateBuilder().DialPipe("hub", pipe).AllowAnonymous("hub")
+            .ConfigureRuntime(b => b.UseTimeProvider(clock)).UseLimits(new() { CallTimeout = limit }).Build();
+        await client.ReplaceInterceptorsAsync([SharpLinkInterceptorRegistration.Around<int, IAsyncEnumerable<int>>(
+            (_, _, _) => ValueTask.FromResult<IAsyncEnumerable<int>>(source))], outbound: true);
+        await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
+        var proxy = (await client.ConnectAsync("hub", ct)).GetProxy<INodeV5Counter>();
+        await using var stream = proxy.Count(2, caller.Token).GetAsyncEnumerator();
+        ChangeReceipt change;
+        try
+        {
+            Check(await stream.MoveNextAsync() && stream.Current == 41, "Missing first replacement item.");
+            clock.Advance(limit - TimeSpan.FromTicks(1));
+            // A synchronous Current can block before MoveNextAsync even returns its ValueTask.
+            var read = Task.Run(async () => await stream.MoveNextAsync());
+            var token = await source.Entered.Task.WaitAsync(ct);
+            Check(!read.IsCompleted && !token.IsCancellationRequested, "The replacement expired early.");
+            if (cancel)
+            {
+                await caller.CancelAsync();
+                await ExpectAsync<OperationCanceledException>(() => read.WaitAsync(ct), e => e.CancellationToken == caller.Token);
+            }
+            else
+            {
+                clock.Advance(TimeSpan.FromTicks(1));
+                await ExpectAsync<SharpLinkException>(() => read.WaitAsync(ct), e => e.Code == SharpLinkErrorCode.DeadlineExceeded);
+            }
+            await stream.DisposeAsync().AsTask().WaitAsync(ct);
+            change = await client.ReplaceInterceptorsAsync([], outbound: true);
+            Check(token.IsCancellationRequested && source.Disposals == 0 && change.Retirement.RemainingStreams == 1,
+                "A blocked getter lost its lease or overlapped disposal.");
+        }
+        finally { resume.Set(); }
+        await change.Retirement.WaitAsync(ct);
+        Check(source.Reads == 2 && source.Disposals == 1 && stream.Current == 41,
+            "The late item escaped or the reader was accessed more than once per item.");
+    }
 }
