@@ -344,8 +344,9 @@ public sealed partial class PeerSession
                         for (int i = 0; i < count; i++)
                         {
                             token.ThrowIfCancellationRequested();
-                            if (!await source.MoveNextAsync().ConfigureAwait(false)) { ended = true; break; }
+                            bool moved = await source.MoveNextAsync().ConfigureAwait(false);
                             token.ThrowIfCancellationRequested();
+                            if (!moved) { ended = true; break; }
                             var body = scalar != null ? scalar.Encode(id, source.Current, codec, width)
                                 : EncodeItem(id, source.Current, codec, token);
                             // A dynamic sender may expose the same scalar through a
@@ -359,6 +360,7 @@ public sealed partial class PeerSession
                                     scalar = new();
                             }
                             if (count > 1 && body.Length != width) throw PeerFrame.Protocol();
+                            token.ThrowIfCancellationRequested();
                             credits.Spend();
                             var item = new PeerFrame(PeerOp.Item, _origin, _id, body);
                             if (pipeline) QueueStreamItem(item, ref pending);

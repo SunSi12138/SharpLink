@@ -43,6 +43,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
             if (error != null) Interlocked.CompareExchange(ref _failure, error, null);
             if (Interlocked.Decrement(ref _remaining) != 0) return;
             if (_failure == null) TrySetResult();
+            else if (_failure is OperationCanceledException cancelled) TrySetCanceled(cancelled.CancellationToken);
             else TrySetException(_failure);
         }
 
@@ -243,11 +244,11 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
         });
     }
 
-    internal void SendItem(PeerFrame frame, ItemWindow window)
+    internal void SendItem(PeerFrame frame, ItemWindow window, CancellationToken withdraw = default)
     {
         if (frame.Kind is not (PeerOp.Item or PeerOp.End))
             throw new ArgumentException("Expected a stream item or end.", nameof(frame));
-        _ = Enqueue(frame, default, null, null, null, null, window);
+        _ = Enqueue(frame, withdraw, null, null, null, null, window);
     }
 
     private Task Enqueue(PeerFrame frame, CancellationToken withdraw, RpcDeadline? deadline, RouteSelection? selection,
@@ -427,7 +428,10 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
             _burst = 16;
         }
         work.Frame.Tail?.Dispose();
-        work.Completion!.TrySetCanceled(work.Withdraw);
+        // One withdrawal releases one entry. The producer and any already
+        // submitted prefix still own their shares of the same receipt.
+        if (work.Completion is ItemWindow window) window.Release(new OperationCanceledException(work.Withdraw));
+        else work.Completion!.TrySetCanceled(work.Withdraw);
         return false;
     }
 

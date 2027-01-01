@@ -134,6 +134,9 @@ public sealed partial class PeerSession
         {
             if (_outgoing)
             {
+                // The linked upload callback otherwise runs asynchronously.
+                // Withdraw unsubmitted items before publishing a local Cancel.
+                if (_upload != null) CancelObserved(_upload);
                 if (!Result.Task.IsCompleted)
                 {
                     // Publish withdrawal before releasing the caller. Prepare

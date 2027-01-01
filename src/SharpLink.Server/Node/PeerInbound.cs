@@ -50,7 +50,7 @@ public sealed partial class PeerSession
         // codec, a flush or disposal. Uploads have independent producers.
         private Task SendStreamFrame(PeerFrame frame)
         {
-            if (_outgoing) return _session._writer.Send(frame);
+            if (_outgoing) return _session._writer.Send(frame, UploadToken);
             lock (_gate)
             {
                 Token.ThrowIfCancellationRequested();
@@ -63,7 +63,7 @@ public sealed partial class PeerSession
         {
             if (_outgoing)
             {
-                _session._writer.SendItem(frame, pending ??= new());
+                _session._writer.SendItem(frame, pending ??= new(), UploadToken);
                 return;
             }
             lock (_gate)
