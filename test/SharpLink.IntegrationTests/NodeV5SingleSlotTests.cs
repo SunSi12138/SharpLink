@@ -351,7 +351,14 @@ public sealed partial class NodeV5Tests
     public Task PausedItemDecoderKeepsTheFirstOfCancellationAndDisconnect(bool cancelFirst)
         => CheckPausedDecoderTerminalAsync(cancelFirst);
 
-    private static async Task CheckPausedDecoderTerminalAsync(bool? cancelFirst)
+    [Test]
+    [NotInParallel]
+    [Arguments(false)]
+    [Arguments(true)]
+    public Task InterceptedDecoderKeepsTheFirstOfCancellationAndDisconnect(bool cancelFirst)
+        => CheckPausedDecoderTerminalAsync(cancelFirst, intercept: true);
+
+    private static async Task CheckPausedDecoderTerminalAsync(bool? cancelFirst, bool intercept = false)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
@@ -364,6 +371,10 @@ public sealed partial class NodeV5Tests
             Expose.On("api"), ct);
         await using var client = SharpLinkNode.CreateBuilder().DialPipe("hub", pipe).AllowAnonymous("hub")
             .UseRuntimeContext(runtime).UseLimits(new() { MaxPayloadBytes = 4096, ReceiveBytes = 4096 }).Build();
+        if (intercept)
+            await client.ReplaceInterceptorsAsync(
+                [SharpLinkInterceptorRegistration.ResponseMessages<byte[]>(static (value, _) => value)],
+                outbound: true, cancellationToken: ct);
         await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
         var peer = await client.OpenSessionAsync("hub", ct);
         using var caller = new CancellationTokenSource();
@@ -371,6 +382,7 @@ public sealed partial class NodeV5Tests
         await using var output = peer.GetProxy<ICompressionService>().DownloadBytesAsync(1, 2048)
             .GetAsyncEnumerator(cancelFirst.HasValue ? caller.Token : ct);
         var pending = output.MoveNextAsync().AsTask();
+        ChangeReceipt? replaced = null;
         try
         {
             await decoder.Entered.Task.WaitAsync(ct);
@@ -380,15 +392,21 @@ public sealed partial class NodeV5Tests
             peer.Abort();
             await peer.Completion.WaitAsync(ct);
             if (cancelFirst == false) caller.Cancel();
+            if (intercept)
+            {
+                // The budget must release the observer even while the decoder
+                // owns the buffer and the intercepted MoveNext is still running.
+                await CheckResultAsync();
+                replaced = await client.ReplaceInterceptorsAsync([], outbound: true, cancellationToken: ct);
+                Check(replaced.Retirement.RemainingStreams > 0, "The blocked decoder lost its pipeline.");
+            }
             Check(peer.ReservedStreamBytes == 4096 &&
                 client.CompressionSnapshot is { ActiveDecoders: 1, CompressedBytes: > 0, ExpandedBytes: > 0 },
                 "Disconnect released the item while it was being decoded.");
         }
         finally { decoder.Release.TrySetResult(); }
-        if (cancelFirst == true)
-            await ExpectAsync<OperationCanceledException>(() => pending.WaitAsync(ct), e => e.CancellationToken == caller.Token);
-        else
-            await ExpectAsync<RpcDeliveryException>(() => pending.WaitAsync(ct), e => e.OutcomeUnknown);
+        if (replaced != null) await replaced.Retirement.WaitAsync(ct);
+        else await CheckResultAsync();
         if (samples != null)
         {
             var code = cancelFirst == true ? SharpLinkErrorCode.Cancelled : SharpLinkErrorCode.Unavailable;
@@ -398,5 +416,9 @@ public sealed partial class NodeV5Tests
         }
         Check(peer.ReservedStreamBytes == 0 && client.CompressionSnapshot == default,
             "The decoder failed to return its reservations after disconnect.");
+
+        Task CheckResultAsync() => cancelFirst == true
+            ? ExpectAsync<OperationCanceledException>(() => pending.WaitAsync(ct), e => e.CancellationToken == caller.Token)
+            : ExpectAsync<RpcDeliveryException>(() => pending.WaitAsync(ct), e => e.OutcomeUnknown);
     }
 }
