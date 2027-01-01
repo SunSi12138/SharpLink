@@ -345,6 +345,7 @@ def verify(feed, framework, output, calls, warmup, rounds):
         raise ValueError("Packages changed during measurement")
     evidence = dict(scope="5.0 JIT diagnostics only", transport="named pipe", concurrency=1,
                     commit=commit, framework=framework, packages=packages, command=sys.argv,
+                    run=os.getenv("GITHUB_RUN_ID"), attempt=os.getenv("GITHUB_RUN_ATTEMPT"),
                     sdk=subprocess.check_output(["dotnet", "--version"], cwd=ENG, text=True).strip(),
                     platform=platform.platform(), affinity=sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
                     calls=calls, warmup=warmup, rounds=rounds, **data)

@@ -139,7 +139,8 @@ def collect(feed, evidence):
     version = json.loads((ENG / "release-versions.json").read_text())["release"]
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ENG, text=True).strip()
     packages = {}
-    evidence.update(commit=commit, rid=rid, packages=packages)
+    evidence.update(commit=commit, rid=rid, packages=packages, run=os.getenv("GITHUB_RUN_ID"),
+                    attempt=os.getenv("GITHUB_RUN_ATTEMPT"))
     feed = feed.resolve(strict=True)
     for name in sorted(CONSUMER["closure"](PEER + STATIC)):
         path = feed / f"{name}.{version}.nupkg"
@@ -151,6 +152,10 @@ def collect(feed, evidence):
         shutil.copyfile(ENG.parent / "global.json", root / "global.json")
         consumer_config(feed).write(root / "NuGet.config", encoding="utf-8")
         env = {**os.environ, "NUGET_PACKAGES": str(root / "packages")}
+        evidence["projections"] = {target: CONSUMER["check_projections"](root, target, feed, version, env)
+                                   for target in TARGETS}
+        if len(set(evidence["projections"].values())) != 1:
+            raise ValueError("Packaged method signatures differ across target frameworks")
         binaries = {(framework, role): publish(root, framework, role, rid, feed, version, env)
                     for framework in TARGETS for role in ("peer", "jit", "nativeaot")}
         exchange(binaries, rid, evidence["results"])
