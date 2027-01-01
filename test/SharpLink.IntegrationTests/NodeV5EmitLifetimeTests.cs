@@ -1,0 +1,209 @@
+using System.Runtime.Loader;
+using SharpLink.DynamicClient;
+using SharpLink.DynamicClient.Emit;
+
+namespace SharpLink.IntegrationTests;
+
+public sealed partial class NodeV5Tests
+{
+    private sealed record EmitLifetime(WeakReference Type, WeakReference Assembly, WeakReference Context, Task Unloading)
+    {
+        internal bool Alive => Type.IsAlive || Assembly.IsAlive || Context.IsAlive;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static EmitLifetime ObserveEmitPlan(DynamicMethodPlan product)
+    {
+        var type = product.GetValueType(product.Schema.ResponseTypeIndex);
+        var context = AssemblyLoadContext.GetLoadContext(type.Assembly)!;
+        Check(context.IsCollectible && type.Assembly.IsCollectible, "Expected a plan-local product DTO.");
+        var unloading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        context.Unloading += _ => unloading.TrySetResult();
+        return new(new(type), new(type.Assembly), new(context), unloading.Task);
+    }
+
+    private static async Task CollectEmitReferences(Func<bool> alive, CancellationToken ct)
+    {
+        for (int attempt = 0; attempt < 20 && alive(); attempt++)
+        {
+            await Task.Delay(10, ct);
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+        }
+    }
+
+    private static async Task WithEmitView(Func<SharpLinkDynamicClient, EmitV5Service, CancellationToken, Task> test)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = guard.Token;
+        var pipe = "n5-emit-" + Guid.NewGuid().ToString("N");
+        var service = new EmitV5Service();
+        await using var server = SharpLinkNode.CreateBuilder().ListenPipe("in", pipe)
+            .AllowAnonymous("in").AllowDiscovery("in").Build();
+        await using var registration = await server.CreateServiceAsync<IEmitV5>(service, Expose.On("in"), ct);
+        await using var client = SharpLinkNode.CreateBuilder().DialPipe("out", pipe).AllowAnonymous("out").Build();
+        await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
+        await using var peer = await client.OpenSessionAsync("out", ct);
+        var view = await SharpLinkDynamicClient.CreateAsync(peer, nameof(IEmitV5), ct);
+        await test(view, service, ct);
+        GC.KeepAlive(view);
+    }
+
+    [Test]
+    public Task DormantAndFinishedEmitHandlesDoNotRootDisposedPlans() => WithEmitView(async (view, service, ct) =>
+    {
+        var roots = new List<object>();
+        var probes = new Dictionary<string, EmitLifetime>();
+        foreach (var mode in new[] { "dormant", "claimed", "disposed", "eof", "arguments", "prefix", "fault" })
+        {
+            using var plan = view.CreatePlan(DynamicExecutionPolicy.EmitRequired, new SharpLinkEmitProvider());
+            roots.Add(plan);
+            var product = plan.BindMethod("ProductAsync");
+            var lifetime = ObserveEmitPlan(product);
+            probes.Add(mode, lifetime);
+            var products = plan.BindMethod("ProductsAsync");
+            var output = mode is "arguments" or "prefix" or "fault"
+                ? products.InvokeServerStreamingAsync(products.CreateArguments(mode == "fault"), ct)
+                : plan.BindMethod("EmptyAsync").InvokeServerStreamingAsync(cancellationToken: ct);
+            roots.Add(output);
+            if (mode is "dormant" or "arguments") continue;
+            var reader = output.GetAsyncEnumerator(ct);
+            roots.Add(reader);
+            if (mode == "claimed") continue;
+            if (mode is "prefix" or "fault")
+            {
+                Check(await reader.MoveNextAsync() && reader.Current is ITuple, "Missing emitted product.");
+                plan.Dispose();
+                Check(!lifetime.Unloading.IsCompleted, "Unload started with an active reader.");
+                if (mode == "fault")
+                {
+                    await ExpectAsync<SharpLinkException>(() => reader.MoveNextAsync().AsTask(),
+                        e => e.Code == SharpLinkErrorCode.RemoteError);
+                    continue;
+                }
+            }
+            else
+            {
+                Check(!await reader.MoveNextAsync(), "Expected an empty scalar stream.");
+                if (mode == "eof") continue;
+            }
+            await reader.DisposeAsync();
+            await reader.DisposeAsync();
+        }
+
+        await CollectEmitReferences(() => probes.Values.Any(p => p.Alive), ct);
+        foreach (var (mode, probe) in probes)
+            Check(probe.Unloading.IsCompleted && !probe.Alive,
+                $"{mode} retained Emit objects: type={probe.Type.IsAlive}, assembly={probe.Assembly.IsAlive}, context={probe.Context.IsAlive}.");
+        Check(service.EmptyCalls == 2, "A dormant output reached user code.");
+        GC.KeepAlive(roots);
+    });
+
+    [Test]
+    public Task UnusedEmitStreamsReleaseArgumentsEvenWhilePlanStaysOpen() => WithEmitView(async (view, _, ct) =>
+    {
+        using var emit = new SharpLinkEmitClient(view);
+        var range = emit.BindMethod("RangeAsync");
+        var lifetime = ObserveEmitPlan(emit.BindMethod("ProductAsync"));
+        var dropped = Open(range, false, ct).Arguments;
+        var (disposed, reader) = Open(range, true, ct);
+        await reader!.DisposeAsync();
+        await CollectEmitReferences(() => dropped.IsAlive || disposed.IsAlive, ct);
+        Check(!dropped.IsAlive && !disposed.IsAlive, "An unused call kept its arguments on the live plan.");
+        await using var active = range.InvokeServerStreamingAsync(range.CreateArguments(1), ct).GetAsyncEnumerator(ct);
+        Check(await active.MoveNextAsync() && active.Current is 0 && !await active.MoveNextAsync(),
+            "Discarding an unused invocation closed the plan.");
+        emit.Dispose();
+        await CollectEmitReferences(() => lifetime.Alive, ct);
+        Check(!lifetime.Alive, "A terminal reader retained a directly compiled client.");
+        GC.KeepAlive(reader);
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static (WeakReference Arguments, IAsyncEnumerator<object?>? Reader) Open(
+            DynamicMethodPlan range, bool claim, CancellationToken ct)
+        {
+            var arguments = range.CreateArguments(1);
+            var output = range.InvokeServerStreamingAsync(arguments, ct);
+            return (new(arguments), claim ? output.GetAsyncEnumerator(ct) : null);
+        }
+    });
+
+    [Test]
+    public Task EmitDuplexCancellationWaitsForPhysicalProducerExitBeforeUnload() => WithEmitView(async (view, service, ct) =>
+    {
+        var (lifetime, reader) = await CancelDuplex(view, ct);
+        await lifetime.Unloading.WaitAsync(ct);
+        await CollectEmitReferences(() => lifetime.Alive, ct);
+        Check(!lifetime.Alive && service.Joined == 1, "Cancelled duplex retained or replayed its invocation.");
+        GC.KeepAlive(reader);
+    });
+
+    private static async Task<(EmitLifetime, IAsyncEnumerator<object?>)> CancelDuplex(SharpLinkDynamicClient view,
+        CancellationToken ct)
+    {
+        using var plan = view.CreatePlan(DynamicExecutionPolicy.EmitRequired, new SharpLinkEmitProvider());
+        var lifetime = ObserveEmitPlan(plan.BindMethod("ProductAsync"));
+        var join = plan.BindMethod("JoinAsync");
+        using var cancel = new CancellationTokenSource();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowReturn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disposing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowDispose = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var inputs = OutputInputs(Held(), Empty());
+        var output = join.InvokeDuplexAsync(join.CreateArguments(5), inputs, ct);
+        inputs.Clear();
+        await using var reader = output.GetAsyncEnumerator(cancel.Token);
+        try
+        {
+            Check(await reader.MoveNextAsync() && reader.Current is 12, "Lost the captured input or offset.");
+            var next = reader.MoveNextAsync().AsTask();
+            await entered.Task.WaitAsync(ct);
+            plan.Dispose();
+            cancel.Cancel();
+            await ExpectAsync<OperationCanceledException>(() => next.WaitAsync(ct), _ => !ct.IsCancellationRequested);
+            await reader.DisposeAsync();
+            await cancelled.Task.WaitAsync(ct);
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            Check(!lifetime.Unloading.IsCompleted && lifetime.Type.IsAlive && lifetime.Context.IsAlive,
+                "Plan released before the blocked input returned.");
+            allowReturn.TrySetResult();
+            await disposing.Task.WaitAsync(ct);
+            Check(!lifetime.Unloading.IsCompleted, "Plan released during input disposal.");
+        }
+        finally
+        {
+            allowReturn.TrySetResult();
+            allowDispose.TrySetResult();
+        }
+        return (lifetime, reader);
+
+        async IAsyncEnumerable<object?> Held([EnumeratorCancellation] CancellationToken token = default)
+        {
+            try
+            {
+                yield return 7;
+                using var signal = token.Register(() => cancelled.TrySetResult());
+                entered.TrySetResult();
+                await allowReturn.Task.WaitAsync(ct);
+                // Return a value after cancellation so the native sink must
+                // stop pulling and call DisposeAsync on this suspended iterator.
+                yield return 8;
+            }
+            finally
+            {
+                disposing.TrySetResult();
+                await allowDispose.Task.WaitAsync(ct);
+            }
+        }
+
+        static async IAsyncEnumerable<object?> Empty()
+        {
+            await Task.Yield();
+            yield break;
+        }
+    }
+}

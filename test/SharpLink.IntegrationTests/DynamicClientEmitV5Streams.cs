@@ -10,6 +10,8 @@ public interface IEmitV5 : IService
     ValueTask<int> SumAsync(IAsyncEnumerable<int> left, int offset, IAsyncEnumerable<int> right, CancellationToken token);
     IAsyncEnumerable<int> JoinAsync(IAsyncEnumerable<int> left, int offset, IAsyncEnumerable<int> right, CancellationToken token);
     IAsyncEnumerable<int> RangeAsync(int count, CancellationToken token);
+    IAsyncEnumerable<int> EmptyAsync(CancellationToken token);
+    IAsyncEnumerable<EmitV5Product> ProductsAsync(bool fail, CancellationToken token);
     [Oneway] ValueTask PostAsync(IAsyncEnumerable<int> values, CancellationToken token);
     [NonCancellable] ValueTask<EmitV5Product> ProductAsync();
 }
@@ -24,6 +26,7 @@ internal sealed class EmitV5Service : IEmitV5
 {
     internal readonly TaskCompletionSource<int> Posted = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal int Joined;
+    internal int EmptyCalls;
 
     public async ValueTask<int> SumAsync(IAsyncEnumerable<int> left, int offset,
         IAsyncEnumerable<int> right, CancellationToken token)
@@ -49,6 +52,21 @@ internal sealed class EmitV5Service : IEmitV5
             token.ThrowIfCancellationRequested();
             yield return i;
         }
+    }
+
+    public async IAsyncEnumerable<int> EmptyAsync([EnumeratorCancellation] CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        Interlocked.Increment(ref EmptyCalls);
+        await Task.Yield();
+        yield break;
+    }
+
+    public async IAsyncEnumerable<EmitV5Product> ProductsAsync(bool fail, [EnumeratorCancellation] CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        yield return await ProductAsync();
+        if (fail) throw new InvalidOperationException("Failure after a product.");
     }
 
     public async ValueTask PostAsync(IAsyncEnumerable<int> values, CancellationToken token)
