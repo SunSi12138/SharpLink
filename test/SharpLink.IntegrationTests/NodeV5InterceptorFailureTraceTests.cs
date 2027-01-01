@@ -1,3 +1,4 @@
+using System.Diagnostics.Metrics;
 using System.IO.Pipelines;
 using SharpLink.UnitTests.Runtime;
 
@@ -27,10 +28,13 @@ public sealed partial class NodeV5Tests
 
     [Test]
     [NotInParallel]
-    [Arguments("deadline")]
-    [Arguments("caller")]
-    [Arguments("deadline-then-caller")]
-    public async Task AttemptReportsTheWinningInterceptorBudgetCause(string cause)
+    [Arguments("deadline", false, false)]
+    [Arguments("caller", false, false)]
+    [Arguments("deadline-then-caller", false, false)]
+    [Arguments("deadline", true, false)]
+    [Arguments("deadline", true, true)]
+    [Arguments("caller", true, true)]
+    public async Task AttemptReportsTheWinningInterceptorBudgetCause(string cause, bool meterOnly, bool stream)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var caller = new CancellationTokenSource();
@@ -45,8 +49,10 @@ public sealed partial class NodeV5Tests
             .ConfigureRuntime(builder => builder.UseTimeProvider(clock))
             .Dial("wire", () => new DrainPipeFactory(new DrainPipe(requests, replies)))
             .AllowAnonymous("wire").Build();
-        await node.ReplaceInterceptorsAsync([SharpLinkInterceptorRegistration.Around<int, int>(
-            static (value, _, next) => next.InvokeAsync(value))], outbound: true, cancellationToken: ct);
+        await node.ReplaceInterceptorsAsync([
+            SharpLinkInterceptorRegistration.Around<int, int>(static (value, _, next) => next.InvokeAsync(value)),
+            SharpLinkInterceptorRegistration.ResponseMessages<int>(static (value, _) => value)
+        ], outbound: true, cancellationToken: ct);
         var wire = new WirePeer(remote, ct);
         await using var peer = await OpenBudgetPeerAsync(node, wire, ct);
         var proxy = peer.CreateProxy<INodeV5Counter>();
@@ -66,9 +72,25 @@ public sealed partial class NodeV5Tests
                 if (activity.OperationName == "rpc.attempt") attempt.TrySetResult(activity);
             }
         };
-        ActivitySource.AddActivityListener(listener);
+        if (!meterOnly) ActivitySource.AddActivityListener(listener);
+        var measured = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var meter = new MeterListener
+        {
+            InstrumentPublished = static (instrument, owner) =>
+            {
+                if (instrument.Meter.Name == "SharpLink" && instrument.Name == "rpc.attempts")
+                    owner.EnableMeasurementEvents(instrument);
+            }
+        };
+        meter.SetMeasurementEventCallback<long>((_, _, tags, _) =>
+        {
+            foreach (var tag in tags)
+                if (tag.Key == "rpc.outcome" && tag.Value is string value) measured.TrySetResult(value);
+        });
+        meter.Start();
         clock.Arm();
-        var pending = proxy.Service.Add(41, caller.Token).AsTask();
+        await using var reader = stream ? proxy.Service.Count(1, caller.Token).GetAsyncEnumerator() : null;
+        Task pending = reader == null ? proxy.Service.Add(41, caller.Token).AsTask() : reader.MoveNextAsync().AsTask();
         await wire.ReadAsync(4, 0, 1);
         Check(clock.Timers == 2, "Expected independent interceptor and attempt deadlines.");
         if (cause != "caller") clock.Advance(budget);
@@ -77,11 +99,14 @@ public sealed partial class NodeV5Tests
             await ExpectAsync<OperationCanceledException>(() => pending.WaitAsync(ct), e => e.CancellationToken == caller.Token);
         else
             await ExpectAsync<SharpLinkException>(() => pending.WaitAsync(ct), e => e.Code == SharpLinkErrorCode.DeadlineExceeded);
+        var outcome = cause == "caller" ? "cancelled" : "deadline";
+        Check(await measured.Task.WaitAsync(ct) == outcome, "The attempt meter lost the interceptor budget cause.");
+        if (meterOnly) return;
         var span = await attempt.Task.WaitAsync(ct);
         var expected = cause == "caller" ? SharpLinkErrorCode.Cancelled : SharpLinkErrorCode.DeadlineExceeded;
         CheckFailureEvent(span, expected, "AwaitReply", cause == "caller" ? "caller" : "deadline",
             true, alternateStage: "Write");
-        Check(Equals(span.GetTagItem("rpc.outcome"), cause == "caller" ? "cancelled" : "deadline"),
+        Check(Equals(span.GetTagItem("rpc.outcome"), outcome),
             "The attempt outcome disagreed with its failure event.");
     }
 
