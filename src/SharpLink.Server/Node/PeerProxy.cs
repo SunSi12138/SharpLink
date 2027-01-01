@@ -301,7 +301,7 @@ public sealed partial class PeerSession
             var session = routes.Session;
             trace?.Select(session.TransportRole);
             bool retry = number < maxAttempts;
-            var attempt = NodeTelemetry.Begin(false, method, session.TransportRole, attempt: true);
+            var attempt = NodeTelemetry.Begin(false, method, session.TransportRole, attempt: true, shared: trace?.Failure);
             var observation = trace?.Failure != null ? trace : attempt;
             var progress = observation?.Failure;
             progress?.StartAttempt(number);
@@ -401,7 +401,7 @@ public sealed partial class PeerSession
         PeerRequest request, SharpLinkMetadata? metadata, IRpcClientStreamWriter? streams, IRpcCodec<T> codec,
         RpcDeadline deadline, IOutputLifetime owner, NodeTelemetry.Scope? logical, [EnumeratorCancellation] CancellationToken token)
     {
-        var attempt = NodeTelemetry.Begin(false, method, TransportRole, attempt: true);
+        var attempt = NodeTelemetry.Begin(false, method, TransportRole, attempt: true, shared: logical?.Failure);
         var observation = logical?.Failure != null ? logical : attempt;
         var progress = observation?.Failure;
         progress?.StartAttempt(1);

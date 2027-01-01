@@ -43,6 +43,24 @@ public sealed partial class NodeV5Tests
 
     [Test]
     [NotInParallel]
+    public void SampledAttemptsReuseOnlyTheirOwnLogicalProgress()
+    {
+        using var samples = new FailureSamples();
+        var logical = NodeTelemetry.Begin(false, default)!;
+        var sampled = NodeTelemetry.Begin(false, default, attempt: true, shared: logical.Failure)!;
+        Check(logical.Failure != null && ReferenceEquals(sampled.Failure, logical.Failure),
+            "A sampled attempt allocated another progress tracker.");
+        sampled.Complete();
+        var independent = NodeTelemetry.Begin(false, default, attempt: true)!;
+        Check(independent.Failure != null && !ReferenceEquals(independent.Failure, logical.Failure),
+            "An independently sampled attempt requires a separate tracker.");
+        independent.Complete();
+        logical.Complete();
+        Check(samples.Attempts.Length == 2 && samples.Calls.Length == 1, "An activity was lost.");
+    }
+
+    [Test]
+    [NotInParallel]
     public void SampledFailuresDoNotAttachInvocationStateToSharedExceptions()
     {
         using var samples = new FailureSamples();

@@ -27,7 +27,8 @@ public static class NodeTelemetry
         private string? _role;
         internal RpcFailureTrace? Failure { get; }
 
-        internal Scope(bool inbound, RpcMethodDescriptor method, PeerTransportRole? role, bool attempt, long started)
+        internal Scope(bool inbound, RpcMethodDescriptor method, PeerTransportRole? role, bool attempt, long started,
+            RpcFailureTrace? shared)
         {
             _started = started != 0 ? started : Stopwatch.GetTimestamp();
             _attempt = attempt;
@@ -47,7 +48,7 @@ public static class NodeTelemetry
                     inbound ? ActivityKind.Server : ActivityKind.Client);
                 _activity?.SetTag("rpc.direction", _direction);
                 _activity?.SetTag("rpc.kind", _kind);
-                if (_activity?.IsAllDataRequested == true) Failure = new(inbound);
+                if (_activity?.IsAllDataRequested == true) Failure = shared ?? new(inbound);
             }
             if (role.HasValue) Select(role.Value);
         }
@@ -121,9 +122,9 @@ public static class NodeTelemetry
     }
 
     internal static Scope? Begin(bool inbound, RpcMethodDescriptor method, PeerTransportRole? role = null,
-        bool attempt = false, long started = 0)
+        bool attempt = false, long started = 0, RpcFailureTrace? shared = null)
         => (attempt ? Attempts.Enabled : Calls.Enabled || Duration.Enabled) || ActivitySource.HasListeners()
-            ? new(inbound, method, role, attempt, started) : null;
+            ? new(inbound, method, role, attempt, started, shared) : null;
 
     // Capture both endpoints on the admission path. The synchronous fast
     // path can run on the sole session reader, so publish only on dispatch.
