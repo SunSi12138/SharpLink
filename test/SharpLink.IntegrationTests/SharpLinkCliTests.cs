@@ -343,6 +343,39 @@ public sealed class SharpLinkCliTests
     }
 
     [Test]
+    [Arguments("name")]
+    [Arguments("value")]
+    [Arguments("typeIndex")]
+    public async Task InvalidEnumInputIdentifiesThePropertyAndLeavesTheDestinationIntact(string property)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var folder = Directory.CreateTempSubdirectory("sharplink-enum-path-");
+        try
+        {
+            var input = Path.Combine(folder.FullName, "input.json");
+            var output = Path.Combine(folder.FullName, "Contract.cs");
+            var document = System.Text.Json.Nodes.JsonNode.Parse(SharpLinkGeneratedSchemas.Get<ICliCalculator>())!;
+            var declaration = document["enums"]![0]!;
+            var members = declaration["members"]!;
+            var expected = property == "typeIndex" ? "enums[0].typeIndex" : $"enums[0].members[1].{property}";
+            if (property == "typeIndex")
+                declaration[property] = -1;
+            else
+                members[1]![property] = property == "name" ? (string?)members[0]!["name"] : "-1";
+            await File.WriteAllTextAsync(input, document.ToJsonString(), guard.Token);
+            await File.WriteAllTextAsync(output, "original", guard.Token);
+            using var stdout = new StringWriter();
+            using var stderr = new StringWriter();
+            var code = await CliProgram.RunAsync(["pull", "--schema", input, "--output", output, "--force"],
+                stdout, stderr, guard.Token);
+            Check(code == 2 && stdout.ToString().Length == 0);
+            Check(stderr.ToString().Contains($"Check {expected}.", StringComparison.Ordinal));
+            Check(await File.ReadAllTextAsync(output, guard.Token) == "original" && folder.GetFiles().Length == 2);
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    [Test]
     public async Task OfflinePullValidatesBeforeReplacingAnExplicitOutputFile()
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));

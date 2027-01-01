@@ -74,18 +74,23 @@ public static class SharpLinkSchemaValidator
         if (schema.Enums is { } declarations)
         {
             var indices = new HashSet<int>();
-            foreach (var entry in declarations)
+            for (var i = 0; i < declarations.Count; i++)
             {
+                var entry = declarations[i];
                 if (!Valid(entry.TypeIndex) || types[entry.TypeIndex].Kind != K.Enum ||
-                    entry.Members is null || !indices.Add(entry.TypeIndex))
-                    throw Invalid("Invalid enum declaration or duplicate type index.");
+                    !indices.Add(entry.TypeIndex))
+                    throw InvalidAt($"enums[{i}].typeIndex", "Invalid enum declaration or duplicate type index.");
+                if (entry.Members is null)
+                    throw InvalidAt($"enums[{i}].members", "Missing enum members.");
                 var kind = types[types[entry.TypeIndex].ElementTypeIndex].Kind;
                 var members = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var member in entry.Members)
+                for (var j = 0; j < entry.Members.Count; j++)
                 {
-                    if (string.IsNullOrWhiteSpace(member.Name) || !members.Add(member.Name) ||
-                        !ValidEnumValue(member.Value, kind))
-                        throw Invalid("Invalid enum member name or integral value.");
+                    var member = entry.Members[j];
+                    if (string.IsNullOrWhiteSpace(member.Name) || !members.Add(member.Name))
+                        throw InvalidAt($"enums[{i}].members[{j}].name", "Invalid or duplicate enum member name.");
+                    if (!ValidEnumValue(member.Value, kind))
+                        throw InvalidAt($"enums[{i}].members[{j}].value", "Invalid enum member integral value.");
                 }
             }
         }
