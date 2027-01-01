@@ -15,6 +15,7 @@ public partial class RpcGenerator
         sb.AppendLine("using System;");
         sb.AppendLine("using System.Buffers;");
         sb.AppendLine("using SharpLink.Abstractions;");
+        sb.AppendLine("using SharpLink.Abstractions.Generated;");
         sb.AppendLine();
         sb.AppendLine("namespace SharpLink.Generated;");
         sb.AppendLine();
@@ -26,13 +27,13 @@ public partial class RpcGenerator
         sb.AppendLine("{");
         sb.AppendLine("    internal static void Configure(IRpcCodecAdapterScope adapterScope)");
         sb.AppendLine("    {");
-        if (analysis.Sidecars.IsDefaultOrEmpty)
+        if (analysis.Sidecars.IsDefaultOrEmpty && analysis.Collections.IsDefaultOrEmpty)
         {
             sb.AppendLine("        _ = adapterScope;");
         }
         else
         {
-            var identity = GetSharpPackConfigurationIdentity(analysis.Sidecars);
+            var identity = GetSharpPackConfigurationIdentity(analysis);
             sb.AppendLine("        if (adapterScope is not global::SharpLink.Serializer.SharpPack.ISharpPackRpcCodecAdapterScopeConfiguration configurable)");
             sb.AppendLine("            throw new InvalidOperationException(\"SharpPack adapter scope does not support generated Contract formatter configuration.\");");
             sb.AppendLine($"        configurable.Configure(\"slsp/{identity}\", static builder =>");
@@ -41,24 +42,43 @@ public partial class RpcGenerator
             {
                 sb.AppendLine($"            builder.Register<{sidecar.TypeName}>(new {sidecar.FormatterName}());");
             }
+            if (!analysis.Collections.IsDefaultOrEmpty)
+            {
+                sb.AppendLine("            var defaults = new global::SharpPack.SharpPackSerializerContext();");
+                foreach (var collection in analysis.Collections)
+                {
+                    var count = collection.Kind switch
+                    {
+                        GeneratedCodecKind.Dictionary or GeneratedCodecKind.List => "value.Count",
+                        GeneratedCodecKind.ImmutableArray => "value.IsDefault ? 0 : value.Length",
+                        _ => "value.Length"
+                    };
+                    var type = collection.TypeName;
+                    sb.AppendLine($"            builder.Register<{type}>(new CollectionFormatter<{type}>(defaults.GetFormatter<{type}>(), static value => {count}));");
+                }
+            }
             sb.AppendLine("        });");
         }
         sb.AppendLine("    }");
+        if (analysis.Collections.IsDefaultOrEmpty)
+            sb.AppendLine("    internal static IRpcCodec<T> Bind<T>(IRpcCodec<T> codec) => codec;");
+        else
+            sb.AppendLine(SharpPackCollectionBudgetSource);
         sb.AppendLine("}");
         return sb.ToString();
     }
 
-    private static string GetSharpPackConfigurationIdentity(
-        ImmutableArray<SharpPackSidecarModel> sidecars)
+    private static string GetSharpPackConfigurationIdentity(SharpPackIntegrationAnalysisResult analysis)
     {
-        var parts = sidecars.Select(static sidecar => string.Join(
+        var parts = analysis.Sidecars.Select(static sidecar => string.Join(
             ";",
             sidecar.TypeName,
             sidecar.IsReferenceType ? "ref" : "value",
             string.Join(",", sidecar.Members.Select(static member =>
                 $"{member.Order}:{member.Name}:{member.TypeName}")),
             "ctor=" + string.Join(",", sidecar.ConstructorMembers)));
-        return Hashing.GetIdentifierHash(string.Join("|", parts));
+        return Hashing.GetIdentifierHash(string.Join("|", parts.Concat(
+            analysis.Collections.Select(static item => "collection=" + item.TypeName))));
     }
 
     // Nullable annotations belong to the C# signatures. Configuration and wire identities

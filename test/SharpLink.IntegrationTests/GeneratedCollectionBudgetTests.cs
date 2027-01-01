@@ -144,7 +144,7 @@ public sealed class GeneratedCollectionBudgetTests
         return writer.WrittenSpan.ToArray();
     }
 
-    private static ReadOnlySequence<byte> Split(ReadOnlyMemory<byte> bytes, int offset)
+    internal static ReadOnlySequence<byte> Split(ReadOnlyMemory<byte> bytes, int offset)
     {
         var first = new Segment(bytes[..offset]);
         var last = first.Append(bytes[offset..]);

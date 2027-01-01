@@ -299,7 +299,25 @@ namespace SharpLink.Sdk
 namespace SharpLink.Abstractions
 {
     public interface IRpcCodec { }
-    public interface IRpcCodec<T> : IRpcCodec { }
+    public interface IRpcCodec<T> : IRpcCodec
+    {
+        void Serialize(in T value, System.Buffers.IBufferWriter<byte> writer);
+        T? Deserialize(in System.Buffers.ReadOnlySequence<byte> buffer);
+    }
+
+    namespace Generated
+    {
+        public struct RpcGeneratedCollectionBudget
+        {
+            public void Charge(int count) => throw new NotSupportedException();
+        }
+
+        public interface IRpcGeneratedCompositeCodec<T> : IRpcCodec<T>
+        {
+            void Serialize(in T value, System.Buffers.IBufferWriter<byte> writer, ref RpcGeneratedCollectionBudget budget);
+            T? Deserialize(in System.Buffers.ReadOnlySequence<byte> buffer, ref RpcGeneratedCollectionBudget budget);
+        }
+    }
 
     public interface IRpcCodecAdapter
     {

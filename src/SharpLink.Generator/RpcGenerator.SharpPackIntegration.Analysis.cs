@@ -10,6 +10,7 @@ public partial class RpcGenerator
         private readonly INamedTypeSymbol? _contextFormatterFactory;
         private readonly Dictionary<string, int> _states = new(StringComparer.Ordinal);
         private readonly Dictionary<string, SharpPackSidecarModel> _sidecars = new(StringComparer.Ordinal);
+        private readonly List<SharpPackCollectionModel> _collections = [];
         private readonly List<SharpPackIntegrationDiagnosticModel> _diagnostics = [];
         private readonly HashSet<string> _diagnosticKeys = new(StringComparer.Ordinal);
 
@@ -38,6 +39,7 @@ public partial class RpcGenerator
                 _sidecars.Values
                     .OrderBy(static item => item.TypeName, StringComparer.Ordinal)
                     .ToImmutableArray(),
+                _collections.ToImmutableArray(),
                 _diagnostics.ToImmutableArray(),
                 HasBindings: true);
 
@@ -51,6 +53,15 @@ public partial class RpcGenerator
                 return Fail(typeName, path, "the payload path contains an unresolved generic type parameter", location);
             if (type.TypeKind is TypeKind.Pointer or TypeKind.FunctionPointer || type.IsRefLikeType)
                 return Fail(typeName, path, "pointer, function-pointer, and ref-like shapes are not supported", location);
+
+            // Use the same closed collection shapes as SchemaBuilder. Byte sequences
+            // are scalar Bytes, and Nullable is a presence marker, not an entry.
+            if (DtoAnalysisState.TryGetCollection(type, out var kind, out var element, out _, out _) &&
+                kind != GeneratedCodecKind.Nullable && element?.SpecialType != SpecialType.System_Byte &&
+                _compilation.IsSymbolAccessibleWithin(type, _compilation.Assembly))
+            {
+                _collections.Add(new SharpPackCollectionModel(typeName, kind));
+            }
 
             if (type is IArrayTypeSymbol array)
             {

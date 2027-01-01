@@ -14,6 +14,8 @@ internal sealed record SharpPackSidecarModel(
     ImmutableArray<SharpPackSidecarMemberModel> Members,
     ImmutableArray<string> ConstructorMembers);
 
+internal readonly record struct SharpPackCollectionModel(string TypeName, GeneratedCodecKind Kind);
+
 internal readonly record struct SharpPackIntegrationDiagnosticModel(
     string TypeName,
     string Detail,
@@ -21,11 +23,13 @@ internal readonly record struct SharpPackIntegrationDiagnosticModel(
 
 internal sealed record SharpPackIntegrationAnalysisResult(
     ImmutableArray<SharpPackSidecarModel> Sidecars,
+    ImmutableArray<SharpPackCollectionModel> Collections,
     ImmutableArray<SharpPackIntegrationDiagnosticModel> Diagnostics,
     bool HasBindings)
 {
     internal static SharpPackIntegrationAnalysisResult Empty { get; } = new(
         ImmutableArray<SharpPackSidecarModel>.Empty,
+        ImmutableArray<SharpPackCollectionModel>.Empty,
         ImmutableArray<SharpPackIntegrationDiagnosticModel>.Empty,
         HasBindings: false);
 }
@@ -162,6 +166,10 @@ public partial class RpcGenerator
             .Select(static group => group.First())
             .OrderBy(static item => item.TypeName, StringComparer.Ordinal)
             .ToImmutableArray();
+        var collections = standalone.Collections.Concat(contract.Collections)
+            .Distinct()
+            .OrderBy(static item => item.TypeName, StringComparer.Ordinal)
+            .ToImmutableArray();
         var diagnostics = standalone.Diagnostics
             .Concat(contract.Diagnostics)
             .GroupBy(static item => (item.TypeName, item.Detail))
@@ -172,6 +180,7 @@ public partial class RpcGenerator
 
         return new SharpPackIntegrationAnalysisResult(
             sidecars,
+            collections,
             diagnostics,
             standalone.HasBindings || contract.HasBindings);
     }

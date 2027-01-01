@@ -58,8 +58,14 @@ public partial class RpcGenerator
         sb.AppendLine("            ArgumentNullException.ThrowIfNull(provider);");
         sb.AppendLine("            ArgumentNullException.ThrowIfNull(adapterScope);");
         if (IsSharpPackAdapter(model))
+        {
             sb.AppendLine("            __SharpLinkGeneratedSharpPackIntegration.Configure(adapterScope);");
-        sb.AppendLine($"            return adapterScope.CreateCodec<{model.TypeName}>();");
+            sb.AppendLine($"            return __SharpLinkGeneratedSharpPackIntegration.Bind(adapterScope.CreateCodec<{model.TypeName}>());");
+        }
+        else
+        {
+            sb.AppendLine($"            return adapterScope.CreateCodec<{model.TypeName}>();");
+        }
         sb.AppendLine("        }");
         sb.AppendLine($"        public bool IsCompatibleCodec(IRpcCodec codec) => codec is IRpcCodec<{model.TypeName}>;");
         sb.AppendLine("    }");
