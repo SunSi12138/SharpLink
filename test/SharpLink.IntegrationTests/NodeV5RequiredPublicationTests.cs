@@ -4,10 +4,11 @@ namespace SharpLink.IntegrationTests;
 
 public sealed partial class NodeV5Tests
 {
-    // Hold the dialer's first Ready before it reaches the listener. The dialer
-    // has read a successful BindAck, but the listener has not begun its turn.
-    private sealed class RequiredPublicationDialer(RecoveryWire wire) : IClientTransportFactory
+    // Pause after the forward BindAck or while delivering the callback BindAck.
+    // Neither side has published the session at either barrier.
+    private sealed class RequiredPublicationDialer(RecoveryWire wire, bool callback = false) : IClientTransportFactory
     {
+        private readonly bool _callback = callback;
         internal readonly TaskCompletionSource BeforeReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -39,8 +40,9 @@ public sealed partial class NodeV5Tests
             public override async ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
             {
                 var bytes = _buffer.WrittenMemory;
-                if (bytes.Length == 22 && bytes.Span[1] == (byte)PeerOp.Control &&
-                    bytes.Span[16..] is [3, 0, 0, 0, 0, 0] && gate.BeforeReady.TrySetResult())
+                var pause = gate._callback ? bytes.Length >= 16 && bytes.Span[1] == (byte)PeerOp.BindAck :
+                    bytes.Length == 22 && bytes.Span[1] == (byte)PeerOp.Control && bytes.Span[16..] is [3, 0, 0, 0, 0, 0];
+                if (pause && gate.BeforeReady.TrySetResult())
                     await gate.Resume.Task.WaitAsync(cancellationToken);
                 var result = await output.WriteAsync(bytes, cancellationToken);
                 _buffer.Clear();
@@ -95,6 +97,63 @@ public sealed partial class NodeV5Tests
               await outgoing.GetProxy<INodeV5Counter>().Add(39, ct) == 42 &&
               await incoming.GetProxy<INodeV5Counter>().Add(40, ct) == 42,
             "The failed handshake leaked into the next publication.");
+    }
+
+    [Test]
+    [Arguments(false, 100, 0)]
+    [Arguments(false, 0, 100)]
+    [Arguments(true, 100, 0)]
+    [Arguments(true, 0, 100)]
+    [Arguments(false, 100, 100)]
+    [Arguments(true, 100, 100)]
+    public async Task RequiredGrantRechecksWeightBeforePublication(bool reverse, int initial, int final)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var wire = new RecoveryWire();
+        var dialer = new RequiredPublicationDialer(wire, reverse);
+        await using var server = SharpLinkNode.CreateBuilder()
+            .Listen("api", _ => ValueTask.FromResult<IServerTransportListener>(wire)).AllowAnonymous("api")
+            .RequireContract<INodeV5Counter>("api").Build();
+        await using var client = SharpLinkNode.CreateBuilder().Dial("hub", () => dialer).AllowAnonymous("hub")
+            .RequireContract<INodeV5Counter>("hub").Build();
+        await using var forward = await server.CreateServiceAsync<INodeV5Counter>(new Counter(1), Expose.On("api"), ct);
+        await using var callback = await client.CreateServiceAsync<INodeV5Counter>(new Counter(2), Expose.On("hub"), ct);
+        var rollout = await (reverse ? callback : forward).StageServiceAsync(new Counter(3), cancellationToken: ct);
+        await rollout.SetWeightAsync(initial, cancellationToken: ct);
+        await using var other = await (reverse ? client : server).CreateServiceAsync<IObservedRead>(
+            new ObservedRead(), Expose.On(reverse ? "hub" : "api"), ct);
+        var unrelated = await other.StageServiceAsync(new ObservedRead(), cancellationToken: ct);
+        await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
+
+        var pending = client.ConnectAsync("hub", ct);
+        try
+        {
+            await dialer.BeforeReady.Task.WaitAsync(ct);
+            Check(!pending.IsCompleted && client.RegisteredSessionCount == 0 && server.RegisteredSessionCount == 0,
+                "The weight change missed the provisional grant.");
+            if (initial == final) await unrelated.SetWeightAsync(100, cancellationToken: ct);
+            else await rollout.SetWeightAsync(final, cancellationToken: ct);
+        }
+        finally { dialer.Resume.TrySetResult(); }
+
+        if (initial != final)
+        {
+            // The listener can already have sent its Ready when the dialer
+            // rejects a stale callback grant at its final publication check.
+            await ExpectAsync<Exception>(() => pending, e => !ct.IsCancellationRequested &&
+                (reverse ? e is SharpLinkException { Code: SharpLinkErrorCode.RouteRetired } : e is IOException or SharpLinkException));
+            Check((reverse ? client : server).RegisteredSessionCount == 0,
+                "The publisher admitted a session with a stale weight.");
+            if (reverse) return;
+            pending = client.ConnectAsync("hub", ct);
+        }
+        await using var outgoing = await pending.WaitAsync(ct);
+        while (server.Peers.Sessions.Count != 1) await Task.Delay(1, ct);
+        var incoming = server.Peers.Sessions.Single();
+        Check(await outgoing.GetProxy<INodeV5Counter>().Add(0, ct) == (!reverse && final == 100 ? 3 : 1) &&
+              await incoming.GetProxy<INodeV5Counter>().Add(0, ct) == (reverse && final == 100 ? 3 : 2),
+            "The ready session retained an obsolete weighted binding or changed the opposite direction.");
     }
 
     [Test]
