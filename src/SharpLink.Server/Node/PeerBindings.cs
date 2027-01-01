@@ -204,6 +204,10 @@ public sealed partial class PeerSession
 
     private static void ReadBinding(ContractView contract, byte[] response, BoundRoutes result)
     {
+        // A success acknowledgement must contain a complete triple for
+        // every method, including methods denied by a zero route. Reject a
+        // truncated grant before exposing any entries or reader exceptions.
+        if (response.Length != 3L * sizeof(long) * contract.Methods.Count) throw PeerFrame.Protocol();
         using var reader = PeerFrame.Decode(response);
         foreach (var method in contract.Methods)
         {

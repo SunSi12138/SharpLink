@@ -224,6 +224,9 @@ public sealed partial class NodeV5Tests
     [Arguments("bind-timeout")]
     [Arguments("call-timeout")]
     [Arguments("cancel")]
+    [Arguments("short-bind")]
+    [Arguments("short-metadata")]
+    [Arguments("invalid-key")]
     public async Task ReplacementPreparationAndLocalRefusalsKeepTheOriginalDelivery(string scenario)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -274,6 +277,32 @@ public sealed partial class NodeV5Tests
         await second.QueryAsync(1, 0, 3, []);
         await using var next = await opening.WaitAsync(ct);
         clock.Advance(backoff);
+        if (scenario is "short-bind" or "short-metadata" or "invalid-key")
+        {
+            byte[] invalid = scenario switch
+            {
+                "short-bind" => new byte[8],
+                "short-metadata" => [.. new byte[6], 1, 0, 1],
+                _ => [.. new byte[6], 1, 0, 0, 0]
+            };
+            await second.ReadAsync(2, 0, 1);
+            await second.WriteAsync(3, 0, 1, invalid);
+            await ExpectAsync<RpcDeliveryException>(() => pending.WaitAsync(ct), e => e.OutcomeUnknown);
+
+            // A fresh call has no prior delivery to protect. It must see
+            // the malformed grant and must not send a business request.
+            var fresh = proxy.Read(new byte[1], ct).AsTask();
+            await second.ReadAsync(2, 0, 2);
+            await second.WriteAsync(3, 0, 2, invalid);
+            await ExpectAsync<SharpLinkException>(() => fresh.WaitAsync(ct),
+                e => e.Code == SharpLinkErrorCode.ProtocolViolation && !e.FromPeerResult);
+            Check(samples.Attempts.Length == 1 && samples.Calls.Length == 2, "A rejected Bind created an attempt.");
+            CheckFailureEvent(samples.Calls[0], SharpLinkErrorCode.Unavailable, "AwaitReply", "transport", true,
+                alternateStage: "Write");
+            CheckFailureEvent(samples.Calls[1], SharpLinkErrorCode.ProtocolViolation, "Prepare", "framework", false,
+                number: 0, submitted: false);
+            return;
+        }
         if (scenario is "queue" or "encode")
             await second.GrantAsync(0, 1, contract, 0x1000001);
         else

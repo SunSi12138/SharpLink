@@ -287,9 +287,18 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
     {
         if (count == 0) return null;
         if (count > 128) throw Protocol();
-        var entries = new KeyValuePair<string, string>[count];
-        for (int i = 0; i < count; ++i) entries[i] = new(reader.ReadString(), reader.ReadString());
-        return new(entries);
+        try
+        {
+            var entries = new KeyValuePair<string, string>[count];
+            for (int i = 0; i < count; ++i) entries[i] = new(reader.ReadString(), reader.ReadString());
+            return new(entries);
+        }
+        catch (Exception error) when (error is IOException or FormatException or ArgumentException)
+        {
+            // Both a malformed length or key and an incomplete pair are
+            // invalid wire data, not an application or transport failure.
+            throw Protocol();
+        }
     }
 
     // This marker is emitted only by the admission boundary of this hop.
@@ -344,7 +353,8 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
         SharpLinkInvocationObservation? observation = null, bool trailers = false,
         RpcFailureTrace? progress = null, bool rejectionOnly = false)
     {
-        if (result.Length >= 8 && BinaryPrimitives.ReadUInt64LittleEndian(result.Span) == 0)
+        if (result.Length < 8) throw Protocol();
+        if (BinaryPrimitives.ReadUInt64LittleEndian(result.Span) == 0)
         {
             metadata = null;
             if (!trailers && !rejectionOnly) progress?.Reply(null, admission: false);
