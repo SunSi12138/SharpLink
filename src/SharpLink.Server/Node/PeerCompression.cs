@@ -122,7 +122,9 @@ public sealed partial class SharpLinkNode
             transferred = true;
             return output;
         }
-        catch (Exception error) when (error is not OperationCanceledException)
+        // A provider can stop its own work independently of the RPC.
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (Exception error)
         {
             throw new SharpLinkException(SharpLinkErrorCode.DataLoss, "Invalid compressed payload.", error);
         }
@@ -233,6 +235,8 @@ public sealed partial class PeerSession
                 if (compression.Provider.TryCompress(new ReadOnlySequence<byte>(bytes), writer, bytes.Length, token)
                     && policy.IsBeneficial(bytes.Length, writer.WrittenCount + 5))
                 {
+                    // A provider may finish successfully after its budget expired.
+                    token.ThrowIfCancellationRequested();
                     var encoded = new byte[writer.WrittenCount + 5];
                     encoded[0] = 1;
                     BinaryPrimitives.WriteInt32LittleEndian(encoded.AsSpan(1), bytes.Length);
@@ -240,6 +244,11 @@ public sealed partial class PeerSession
                     _node.RecordCompression(response, bytes.Length - encoded.Length);
                     return encoded;
                 }
+            }
+            catch (OperationCanceledException error) when (!token.IsCancellationRequested)
+            {
+                throw new SharpLinkCompressionProviderException(SharpLinkErrorCode.Internal,
+                    $"Compression provider '{compression.WireProfile}' stopped before submission.", error);
             }
             finally { _node.RuntimeContext.Buffers.Return(writer); }
         }
