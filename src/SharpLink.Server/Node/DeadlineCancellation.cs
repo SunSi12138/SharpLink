@@ -38,11 +38,11 @@ internal sealed class DeadlineCancellation : IDisposable
         // started. Keep that waiter's token private to the framework.
         if (separateWait) _wait = new();
         if (remaining > TimeSpan.Zero)
-            _timer = clock.CreateTimer(static state => ((DeadlineCancellation)state!).Signal(Deadline),
+            _timer = clock.CreateTimer(static state => ((DeadlineCancellation)state!).SignalDeadline(),
                 this, remaining, Timeout.InfiniteTimeSpan);
         _callerRegistration = caller.UnsafeRegister(static state => ((DeadlineCancellation)state!).SignalCaller(), this);
         _closedRegistration = closed.UnsafeRegister(static state => ((DeadlineCancellation)state!).Stop(), this);
-        if (remaining == TimeSpan.Zero) Signal(Deadline);
+        if (remaining == TimeSpan.Zero) SignalDeadline();
     }
 
     // Inbound dispatch owns the unarmed source until Finish. Cancel and
@@ -53,8 +53,8 @@ internal sealed class DeadlineCancellation : IDisposable
         if (_source.IsCancellationRequested) return;
         var remaining = deadline.GetRemaining(clock);
         if (_source.IsCancellationRequested) return;
-        if (remaining <= TimeSpan.Zero) { Signal(Deadline); return; }
-        var first = clock.CreateTimer(static state => ((DeadlineCancellation)state!).Signal(Deadline),
+        if (remaining <= TimeSpan.Zero) { SignalDeadline(); return; }
+        var first = clock.CreateTimer(static state => ((DeadlineCancellation)state!).SignalDeadline(),
             this, remaining, Timeout.InfiniteTimeSpan);
         _timer = first;
         if (_source.IsCancellationRequested) return;
@@ -66,7 +66,7 @@ internal sealed class DeadlineCancellation : IDisposable
         if (_source.IsCancellationRequested || adjusted >= remaining) return;
         if (adjusted > TimeSpan.Zero)
         {
-            var correction = clock.CreateTimer(static state => ((DeadlineCancellation)state!).Signal(Deadline),
+            var correction = clock.CreateTimer(static state => ((DeadlineCancellation)state!).SignalDeadline(),
                 this, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
             if (!ReferenceEquals(first, correction)) _timer = new InboundTimers(first, correction);
             if (_source.IsCancellationRequested) return;
@@ -79,7 +79,7 @@ internal sealed class DeadlineCancellation : IDisposable
                 if (_source.IsCancellationRequested || !deadline.IsExpired(clock)) return;
             }
         }
-        Signal(Deadline);
+        SignalDeadline();
     }
 
     private sealed class InboundTimers(IDisposable first, IDisposable correction) : IDisposable
@@ -91,12 +91,22 @@ internal sealed class DeadlineCancellation : IDisposable
         }
     }
 
+    internal void SignalDeadline() => Signal(Deadline);
     internal void SignalCaller() => Signal(Caller);
     internal void Stop() => Signal(Stopped);
 
     private void Signal(int cause)
     {
-        if (Interlocked.CompareExchange(ref _state, cause, 0) != 0) return;
+        if (Interlocked.CompareExchange(ref _state, cause, 0) == 0) PublishCancellation();
+    }
+
+    // A stream may need to publish a specific failure under its own lock.
+    // Reserve the same decision as Stop, then run callbacks outside that lock.
+    // The winner must call PublishCancellation exactly once, even during disposal.
+    internal bool TryReserveStop() => Interlocked.CompareExchange(ref _state, Stopped, 0) == 0;
+
+    internal void PublishCancellation()
+    {
         var callbacks = _source.CancelAsync();
         _observer?.OnCancellation(this);
         _wait?.Cancel();

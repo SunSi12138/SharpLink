@@ -338,11 +338,12 @@ public sealed partial class JsonRpcBridgeDispatcher
             {
                 lock (_gate)
                 {
-                    if (_terminal || _error is not null) return;
+                    if (_terminal || _error is not null || _call.Token.IsCancellationRequested) return;
+                    SharpLinkException error;
                     try
                     {
                         if (method == "$/stream/cancel")
-                            _error = new SharpLinkException(SharpLinkErrorCode.Cancelled, "Stream cancelled.");
+                            error = new SharpLinkException(SharpLinkErrorCode.Cancelled, "Stream cancelled.");
                         else
                         {
                             if (!_accepted || !Unique(parameters)) throw Invalid();
@@ -362,10 +363,15 @@ public sealed partial class JsonRpcBridgeDispatcher
                             return;
                         }
                     }
-                    catch (SharpLinkException failure) { _error = failure; }
-                    catch (SemaphoreFullException) { _error = Invalid(); }
+                    catch (SharpLinkException failure) { error = failure; }
+                    catch (SemaphoreFullException) { error = Invalid(); }
+
+                    // A deadline, transport close or cancellation by id may have
+                    // won during validation. Only the winner can override Map.
+                    if (!_call.Cancellation.TryReserveStop()) return;
+                    _error = error;
                 }
-                _call.Cancel();
+                _call.Cancellation.PublishCancellation();
             }
 
             internal async ValueTask<ReadOnlyMemory<byte>> WaitForReceiptAsync(Task execution, CancellationToken token)
