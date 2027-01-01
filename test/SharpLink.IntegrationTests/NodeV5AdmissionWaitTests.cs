@@ -219,4 +219,99 @@ public sealed partial class NodeV5Tests
             await using var lease = await service.AcquireGatewayAsync("api", method, new(session, identity), token);
         }
     }
+
+    [Test]
+    public async Task NativeExpiryReturnsAQueuedIdentityPartitionWhileTheBlockedMethodStaysBusy()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var clock = new ManualTimeProvider();
+        var lifetime = TimeSpan.FromMilliseconds(100);
+        var north = new SharpLinkAuthenticationContext("user", "north", expiresAt: clock.GetUtcNow() + lifetime);
+        var verifier = SharpLinkAuthenticator.CreateServer((_, _) => ValueTask.FromResult(
+            SharpLinkAuthenticationResult.Authenticate(north)));
+        var credentials = SharpLinkAuthenticator.CreateClient(_ => ValueTask.FromResult<ReadOnlyMemory<byte>>(new byte[] { 1 }));
+        var pipe = "n5-expiring-admission-" + Guid.NewGuid().ToString("N");
+        await using var node = SharpLinkNode.CreateBuilder().ListenPipe("api", pipe).Authenticate("api", verifier)
+            .Gateway("local").AllowAnonymous("local").ConfigureRuntime(runtime => runtime.UseTimeProvider(clock)).Build();
+        await using var client = SharpLinkNode.CreateBuilder().DialPipe("hub", pipe).UseCredentials("hub", credentials).Build();
+        await using var service = await node.CreateServiceAsync<INodeV5Counter>(
+            new Counter(1), Expose.On("api", "local"), ct);
+        await node.UpdateAdmissionAsync(new(4, 4, 1, 4, MaxQueue: 2, MaxCallsPerSecond: 3, MaxActiveIdentities: 2),
+            cancellationToken: ct);
+        await Task.WhenAll(node.StartAsync(ct), client.StartAsync(ct));
+        await using var session = await client.OpenSessionAsync("hub", ct);
+        var methods = node.ResolveContract(typeof(INodeV5Counter)).Contract.Methods;
+        var add = methods.Single(m => m.Name == "Add").MethodId;
+        var count = methods.Single(m => m.Name == "Count").MethodId;
+        await using var blocker = await service.AcquireGatewayAsync("local", add, new("blocker", null), ct);
+        await using var owner = await service.AcquireGatewayAsync("local", count, new("owner", north), ct);
+        var waiting = session.GetProxy<INodeV5Counter>().Add(41, ct).AsTask();
+        while (node.AdmissionSnapshot.Queued != 1) await Task.Delay(1, ct);
+
+        // Wait for the native waiter to recheck its credential after the owner's
+        // release. No further capacity change or rate timer can wake it.
+        var reads = clock.UtcNowReadCount;
+        await owner.DisposeAsync();
+        while (clock.UtcNowReadCount == reads) await Task.Delay(1, ct);
+        var other = UseCountAsync();
+        Check(node.AdmissionSnapshot is { Active: 1, Queued: 2, IdentityPartitions: 2 },
+            "Another tenant did not wait for the retained partition.");
+        clock.Advance(lifetime);
+        await ExpectAsync<SharpLinkException>(() => waiting.WaitAsync(ct), e => e.Code == SharpLinkErrorCode.AuthorizationDenied);
+        await other.WaitAsync(ct);
+        Check(node.AdmissionSnapshot is { Active: 1, Queued: 0, IdentityPartitions: 1 } && node.AdmissionRejections == default,
+            "Expiry stranded the other tenant or released the unrelated handler.");
+        await blocker.DisposeAsync();
+        Check(node.AdmissionSnapshot == default, "A partition survived physical cleanup.");
+
+        async Task UseCountAsync()
+        {
+            await using var lease = await service.AcquireGatewayAsync("local", count,
+                new("other", new SharpLinkAuthenticationContext("user", "south")), ct);
+        }
+    }
+
+    [Test]
+    public async Task ExpiryRejectsAQueuedReverseCallButDrainsTheAdmittedCallback()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var clock = new ManualTimeProvider();
+        var lifetime = TimeSpan.FromMilliseconds(100);
+        var verifier = SharpLinkAuthenticator.CreateServer((_, _) => ValueTask.FromResult(
+            SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("peer",
+                expiresAt: clock.GetUtcNow() + lifetime))));
+        var pipe = "n5-expiring-callback-" + Guid.NewGuid().ToString("N");
+        await using var hub = SharpLinkNode.CreateBuilder().ListenPipe("api", pipe).AllowAnonymous("api").Build();
+        await using var client = SharpLinkNode.CreateBuilder().DialPipe("hub", pipe).Authenticate("hub", verifier)
+            .ConfigureRuntime(runtime => runtime.UseTimeProvider(clock))
+            .UseLimits(new() { MaxCallsPerIdentity = 1, MaxQueuedCalls = 1 }).Build();
+        var probe = new QuotaProbe();
+        await using var service = await client.CreateServiceAsync<IJsonQuotaProbe>(probe, Expose.On("hub"), ct);
+        await Task.WhenAll(hub.StartAsync(ct), client.StartAsync(ct));
+        await using var session = await client.OpenSessionAsync("hub", ct);
+        while (hub.Peers.Sessions.Count == 0) await Task.Delay(1, ct);
+        var remote = hub.Peers.Sessions.Single();
+        var proxy = remote.GetProxy<IJsonQuotaProbe>();
+        try
+        {
+            var admitted = proxy.Hold(0, ct).AsTask();
+            await probe.Started[0].Task.WaitAsync(ct);
+            var queued = proxy.Hold(1, ct).AsTask();
+            while (client.AdmissionSnapshot.Queued != 1) await Task.Delay(1, ct);
+            clock.Advance(lifetime);
+            await ExpectAsync<SharpLinkException>(() => queued.WaitAsync(ct), e => e.Code == SharpLinkErrorCode.AuthorizationDenied);
+            Check(!admitted.IsCompleted && !probe.Started[1].Task.IsCompleted &&
+                client.AdmissionSnapshot is { Active: 1, Queued: 0, IdentityPartitions: 1 },
+                "Expiry cancelled the live callback or admitted the queued one.");
+            probe.Resume[0].SetResult();
+            Check(await admitted.WaitAsync(ct) == 0, "The callback lost its response during drain.");
+            await Task.WhenAll(session.Completion, remote.Completion).WaitAsync(ct);
+            Check(client.AdmissionSnapshot == default && probe.Active == 0, "Expired callback retained a lease.");
+            await ExpectAsync<SharpLinkException>(() => proxy.Hold(2, ct).AsTask(),
+                e => e.Code == SharpLinkErrorCode.Unavailable);
+        }
+        finally { foreach (var resume in probe.Resume) resume.TrySetResult(); }
+    }
 }
