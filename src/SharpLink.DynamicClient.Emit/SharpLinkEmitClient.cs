@@ -82,11 +82,13 @@ public sealed class SharpLinkEmitClient : IDynamicExecution
         }
     }
 
-    private sealed class StreamItem(Codec codec, bool nullable) : IRpcCodec<object?>
+    private sealed class StreamItem(Codec codec, bool nullable) : IRpcCodec<object?>, IStreamItemProjection
     {
+        public bool AllowsNull { get; } = nullable || codec.ImmutableResponse is not null;
+
         public void Serialize(in object? value, IBufferWriter<byte> buffer)
         {
-            if (value is null && !nullable && codec.ImmutableResponse is null)
+            if (value is null && !AllowsNull)
                 throw Codec.Invalid("Unexpected null input item.");
             codec.Serialize(value, buffer);
         }

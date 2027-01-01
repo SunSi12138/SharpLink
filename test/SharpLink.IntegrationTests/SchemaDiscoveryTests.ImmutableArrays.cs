@@ -22,6 +22,7 @@ public interface ISchemaArrays : IService
     [NonCancellable] ValueTask<ImmutableArray<byte>> BytesAsync(ImmutableArray<byte> items);
     [NonCancellable] ValueTask<SchemaArrayEnvelope> CopyAsync(SchemaArrayEnvelope item);
     [NonCancellable] IAsyncEnumerable<ImmutableArray<int>> RelayAsync(IAsyncEnumerable<ImmutableArray<int>> items);
+    [NonCancellable] IAsyncEnumerable<int[]> StrictRelayAsync(IAsyncEnumerable<int[]> items);
 }
 
 // Keep this contract free of other CLR extensions that would already prevent strict binding.
@@ -40,6 +41,7 @@ public sealed partial class SchemaDiscoveryTests
         public ValueTask<ImmutableArray<byte>> BytesAsync(ImmutableArray<byte> items) => ValueTask.FromResult(items);
         public ValueTask<SchemaArrayEnvelope> CopyAsync(SchemaArrayEnvelope item) => ValueTask.FromResult(item);
         public IAsyncEnumerable<ImmutableArray<int>> RelayAsync(IAsyncEnumerable<ImmutableArray<int>> items) => items;
+        public IAsyncEnumerable<int[]> StrictRelayAsync(IAsyncEnumerable<int[]> items) => items;
     }
 
     [Test]
@@ -137,5 +139,48 @@ public sealed partial class SchemaDiscoveryTests
         try { emit.Create(envelope, null, null, null, null); }
         catch (SharpLinkException e) when (e.Code == SharpLinkErrorCode.InvalidArgument) { return; }
         throw new InvalidOperationException("Emit must still reject null for the ordinary int[] field.");
+    }
+
+    [Test]
+    public async Task EmitRequestItemHooksPreserveDefaultImmutableArraysAndRejectNullArrays()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = guard.Token;
+        var pipe = "emit-arrays-" + Guid.NewGuid().ToString("N");
+        await using var server = SharpLinkNode.CreateBuilder().ListenPipe("in", pipe)
+            .AllowAnonymous("in").AllowDiscovery("in").Build();
+        await using var registration = await server.CreateServiceAsync<ISchemaArrays>(new ArrayService(), Expose.On("in"), ct);
+        await using var client = SharpLinkNode.CreateBuilder().DialPipe("out", pipe).AllowAnonymous("out").Build();
+        await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
+        await using var peer = await client.OpenSessionAsync("out", ct);
+        var view = await SharpLinkDynamicClient.CreateAsync(peer, nameof(ISchemaArrays), ct);
+        using var emit = new SharpLinkEmitClient(view);
+        var seen = 0;
+        await client.ReplaceInterceptorsAsync([SharpLinkInterceptorRegistration.RequestMessages<object?>((item, _) =>
+        {
+            Interlocked.Increment(ref seen);
+            return item;
+        })], outbound: true, cancellationToken: ct);
+
+        var inputs = new Dictionary<string, IAsyncEnumerable<object?>> { ["items"] = Items() };
+        var results = new List<object?>();
+        await foreach (var item in emit.InvokeDuplexStreamingAsync(nameof(ISchemaArrays.RelayAsync), inputs, cancellationToken: ct))
+            results.Add(item);
+        Check(seen == 3 && results.Count == 3 && results[0] is null && results[1] is int[] { Length: 0 } &&
+            results[2] is int[] values && values is [42], "Interception changed an immutable array state.");
+
+        inputs["items"] = Items();
+        await using var reader = emit.InvokeDuplexStreamingAsync(nameof(ISchemaArrays.StrictRelayAsync), inputs,
+            cancellationToken: ct).GetAsyncEnumerator(ct);
+        await ExpectAsync(reader.MoveNextAsync().AsTask(), SharpLinkErrorCode.InvalidArgument, ct);
+        Check(seen == 4, "The first null array must fail at the message hook.");
+
+        static async IAsyncEnumerable<object?> Items()
+        {
+            await Task.Yield();
+            yield return null;
+            yield return Array.Empty<int>();
+            yield return new[] { 42 };
+        }
     }
 }

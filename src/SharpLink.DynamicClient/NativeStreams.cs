@@ -52,6 +52,13 @@ internal interface IStreamLifetime
     }
 }
 
+// A local representation can use null for a non-null wire value, such as
+// default(ImmutableArray<T>). Message hooks see that same local representation.
+internal interface IStreamItemProjection
+{
+    bool AllowsNull { get; }
+}
+
 // Both providers snapshot by ordinal name, then dispatch by declared stream slot.
 // Only the native sink pulls items and owns transport credit, cancellation and EOF.
 internal readonly struct NativeStreams<T> : IRpcClientStreamWriter
@@ -77,7 +84,9 @@ internal readonly struct NativeStreams<T> : IRpcClientStreamWriter
         foreach (var field in fields)
         {
             if (!named.TryGetValue(field.Name, out var source)) throw Invalid();
-            items[field.Slot] = new(source, codecs[field.Slot], field.IsNullable);
+            var codec = codecs[field.Slot];
+            items[field.Slot] = new(source, codec, codec is IStreamItemProjection projection
+                ? projection.AllowsNull : field.IsNullable);
         }
         return new(items, lifetime);
 
