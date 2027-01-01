@@ -257,11 +257,15 @@ public sealed partial class PeerSession
     {
         using var payload = request.Tail;
         RouteSelection routes = default;
-        bool pinned = false;
+        bool pinned = false, submitted = false;
         RpcDeliveryException? uncertain = null;
         for (int number = 1; ; ++number)
         {
-            try { if (!pinned) routes = await channel.ChooseAsync(method.MethodId, deadline, token).ConfigureAwait(false); }
+            try
+            {
+                if (!pinned)
+                    routes = await channel.ChooseAsync(method.MethodId, deadline, token, submitted).ConfigureAwait(false);
+            }
             catch (SharpLinkException error) when (uncertain != null && error.Code == SharpLinkErrorCode.Unavailable)
             { throw uncertain; }
             var session = routes.Session;
@@ -303,10 +307,14 @@ public sealed partial class PeerSession
                 failure = call == null ? error : session.Classify(error, call, routes.Binding, token);
                 // Only unsent callbacks can change sessions. A submitted
                 // retry keeps its exact grant, including the retirement check.
-                if (retry && call?.Submitted == true && (channel.IsFixed || session.TransportRole == PeerTransportRole.Listener))
+                if (retry && call?.Submitted == true)
                 {
-                    pinned = true;
-                    if (failure is RpcDeliveryException) retry = false;
+                    submitted = true;
+                    if (channel.IsFixed || session.TransportRole == PeerTransportRole.Listener)
+                    {
+                        pinned = true;
+                        if (failure is RpcDeliveryException) retry = false;
+                    }
                 }
                 if (!retry || failure is not SharpLinkException
                     { Code: SharpLinkErrorCode.ResourceExhausted or SharpLinkErrorCode.Unavailable })
@@ -552,7 +560,8 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
     private static SharpLinkException DeniedMethod()
         => new(SharpLinkErrorCode.AuthorizationDenied, "The method is outside the permitted view.");
 
-    internal ValueTask<RouteSelection> ChooseAsync(long method, RpcDeadline deadline, CancellationToken token)
+    internal ValueTask<RouteSelection> ChooseAsync(long method, RpcDeadline deadline, CancellationToken token,
+        bool submitted = false)
     {
         token.ThrowIfCancellationRequested();
         if (_fixedSession != null && Volatile.Read(ref _routes) is [{ Retired: false } single] published &&
@@ -561,7 +570,7 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
             if (!single.Routes.ContainsKey(method)) throw DeniedMethod();
             return new(new RouteSelection(single, null, published));
         }
-        return ChooseFromPoolAsync(method, deadline, token);
+        return ChooseFromPoolAsync(method, deadline, token, submitted);
     }
 
     // Published cohorts are immutable. Reuse the original array when every
@@ -587,7 +596,8 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         return count == published.Length ? published : ready[..count];
     }
 
-    private async ValueTask<RouteSelection> ChooseFromPoolAsync(long method, RpcDeadline deadline, CancellationToken token)
+    private async ValueTask<RouteSelection> ChooseFromPoolAsync(long method, RpcDeadline deadline, CancellationToken token,
+        bool submitted)
     {
         while (true)
         {
@@ -606,7 +616,9 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
                 if (ready.Length == 0) throw DeniedMethod();
                 if (active == current.Length) throw PeerSession.Unavailable();
             }
-            if (current.Length == 0 && options?.WaitForReconnect != true) throw PeerSession.Unavailable();
+            // Retry policy permits a fresh selection after backoff, not a new
+            // reconnect wait once any attempt of this logical call was sent.
+            if (current.Length == 0 && (submitted || options?.WaitForReconnect != true)) throw PeerSession.Unavailable();
             if (options?.RequireExplicitPreparation == true)
                 throw new SharpLinkException(SharpLinkErrorCode.NotPrepared, "Prepare this proxy before calling it.");
             if (current.Length == 0)
