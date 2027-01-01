@@ -139,12 +139,12 @@ public sealed partial class SharpLinkDynamicClient
     }
 
     /// <summary>Prepares the native contract binding eagerly. The first call otherwise binds on demand.</summary>
-    public ValueTask PrepareAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
+    public async ValueTask PrepareAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         EnsureOwner();
         SchemaChannelProjection.RequireBindings(Schema);
-        return _channel.PrepareAsync(timeout, cancellationToken);
+        await _channel.PrepareAsync(timeout, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Invokes a unary or one-way method. Acknowledgements and notifications return the JSON literal null.</summary>

@@ -158,8 +158,11 @@ public partial class IntegrationBehaviorTests
         var contract = manifest.Contracts.Single(item => item.ContractType == typeof(IJsonGateway));
         var schema = SharpLinkSchemaCodec.Decode(SharpLinkGeneratedSchemas.Get<IJsonGateway>());
         var methods = schema.Methods.Where(method => contract.Methods.Any(item => item.MethodId == method.MethodId)).ToArray();
+        // The entire document belongs to the simulated revision. An inconsistent
+        // local header would skip the remote ownership check this fixture exercises.
+        var revision = schema with { Methods = methods, AssemblyHash = manifest.RpcAssemblyHash };
         return new(new SharpLinkSchemaEntry(contract.ContractId, contract.ContractName, manifest.RpcAssemblyHash),
-            SharpLinkSchemaCodec.Encode(schema with { Methods = methods }));
+            SharpLinkSchemaCodec.Encode(revision));
     }
 
     // Project the real generated artifacts onto another owner revision, preserving

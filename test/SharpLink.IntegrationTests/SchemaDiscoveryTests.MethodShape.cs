@@ -96,10 +96,8 @@ public sealed partial class SchemaDiscoveryTests
             ? original with { Methods = original.Methods.Select(m => m with { CodecIdentity = null }).ToArray() }
             : original with { AssemblyHash = new RpcHash128(entry.AssemblyHash.High ^ 1, entry.AssemblyHash.Low) };
         var view = SharpLinkDynamicClient.Create(session, doc with { Utf8Json = SharpLinkSchemaCodec.Encode(stale) });
-        // A cached plan can reject the document synchronously, before any
-        // channel operation exists for the caller to await.
-        async Task PrepareAsync() => await view.PrepareAsync(TimeSpan.FromSeconds(5), ct);
-        await ExpectAsync(PrepareAsync(), SharpLinkErrorCode.FailedPrecondition, ct);
+        await ExpectAsync(view.PrepareAsync(TimeSpan.FromSeconds(5), ct).AsTask(),
+            SharpLinkErrorCode.FailedPrecondition, ct);
         await ExpectAsync(view.InvokeAsync("ProductAsync", cancellationToken: ct).AsTask(),
             SharpLinkErrorCode.FailedPrecondition, ct);
         using var emit = new SharpLinkEmitClient(view);
