@@ -44,6 +44,7 @@ def publish(root, framework, role, rid, feed, version, env):
     if role == "peer":
         sources.append(TEST / "SharpLink.IntegrationTests/CodecVectorExchange.cs")
     else:
+        sources.append(ENG / "v5-consumers/SingleServiceProbe.cs")
         sources.extend(TEST / "SharpLink.AotSmoke" / name for name in ("LayoutEcho.cs", "GlobalUsings.cs"))
     for source in sources:
         shutil.copyfile(source, project / source.name)
@@ -83,6 +84,17 @@ def parse(log, peer, child, rid):
     if rows.keys() != KINDS.keys():
         raise ValueError(f"Missing codec vectors: {sorted(KINDS.keys() - rows.keys())}")
     return dict(peer=parent_tag, child=child_tag, vectors=rows)
+
+
+def single_service(line, framework, runtime):
+    *counts, control = line.split()
+    reads, prepared, executed, calls, control_reads = map(int, counts)
+    if ((reads, prepared, executed, calls) != (0, 1, 1, 1) or
+            (runtime == "jit" and (control != "Created" or control_reads <= 0)) or
+            (runtime == "nativeaot" and (control != "PlatformNotSupported" or control_reads != 0))):
+        raise ValueError(f"Unexpected {framework} {runtime} single service observations: {line}")
+    return dict(framework=framework, runtime=runtime, groupReads=reads, stubPrepared=prepared,
+                stubExecuted=executed, instanceCalls=calls, assemblyControl=control, controlReads=control_reads)
 
 
 def diagnostic(value):
@@ -142,6 +154,12 @@ def collect(feed, evidence):
         binaries = {(framework, role): publish(root, framework, role, rid, feed, version, env)
                     for framework in TARGETS for role in ("peer", "jit", "nativeaot")}
         exchange(binaries, rid, evidence["results"])
+        evidence["singleService"] = []
+        for framework in TARGETS:
+            for runtime in ("jit", "nativeaot"):
+                binary = binaries[framework, runtime]
+                line = subprocess.check_output([binary, framework, runtime, "--single-service"], timeout=30, text=True)
+                evidence["singleService"].append(single_service(line, framework, runtime))
     if any(hashlib.sha256((feed / name).read_bytes()).hexdigest() != digest for name, digest in packages.items()):
         raise ValueError("The package batch changed during execution")
 

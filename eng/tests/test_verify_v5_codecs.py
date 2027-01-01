@@ -20,6 +20,18 @@ class CodecTests(unittest.TestCase):
         rows = [f"{name} layout={256 + kind} 00" for name, kind in CODECS["KINDS"].items()]
         return "\n".join(tags + rows)
 
+    def test_single_service_uses_generated_body_and_only_jit_group_control_reads_the_graph(self):
+        observe = CODECS["single_service"]
+        jit = "0 1 1 1 6 Created"
+        aot = "0 1 1 1 0 PlatformNotSupported"
+        self.assertEqual(observe(jit, "net10.0", "jit")["controlReads"], 6)
+        self.assertEqual(observe(aot, "net11.0", "nativeaot")["stubExecuted"], 1)
+        for mode, bad in (("jit", aot), ("jit", jit.replace("6", "0")), ("nativeaot", jit),
+                          ("nativeaot", "1" + aot[1:]), ("nativeaot", aot.replace("1 1 1", "1 0 1")),
+                          ("nativeaot", aot.replace("0 Platform", "1 Platform"))):
+            with self.subTest(mode=mode, bad=bad), self.assertRaises(ValueError):
+                observe(bad, "net11.0", mode)
+
     def test_rejects_wrong_framework_architecture_layout_and_incomplete_or_duplicate_rows(self):
         raw = self.transcript("net11.0", "net10.0")
 

@@ -27,6 +27,11 @@ var schema = new SharpLinkContractSchema(entry.ContractName, "1", entry.Contract
 Console.WriteLine(CodecVectorChecks.EnvironmentTag);
 await CodecVectorExchange.RunAsync(new(entry, SharpLinkSchemaCodec.Encode(schema)), child, expectedTag);
 #else
+if (args[2] == "--single-service")
+{
+    await SingleServiceProbe.RunAsync();
+    return 0;
+}
 if (args[2] != "--layout-echo")
     throw new InvalidDataException("Expected the static layout protocol.");
 return LayoutEcho.Run();
