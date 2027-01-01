@@ -277,6 +277,8 @@ public sealed partial class JsonRpcBridgeDispatcher
             private readonly StreamLimits _limits;
             private readonly Dictionary<string, SchemaFieldDescriptor> _fields;
             private readonly ReceiveSlot[] _inputs;
+            private readonly TaskCompletionSource? _receipt;
+            private int _completedInputs;
             private readonly Lock _gate = new();
             private bool _accepted;
             private bool _terminal;
@@ -285,6 +287,8 @@ public sealed partial class JsonRpcBridgeDispatcher
             internal string Name { get; }
             internal OutputStream? Output { get; }
             internal int InputCount => _inputs.Length;
+            internal bool OneWay => _receipt is not null;
+            internal bool Received => _receipt?.Task.IsCompletedSuccessfully == true;
 
             internal IncomingCall(Session session, string name, Call call, Route route, StreamLimits limits, int outputCredit)
             {
@@ -297,6 +301,8 @@ public sealed partial class JsonRpcBridgeDispatcher
                 _inputs = new ReceiveSlot[_fields.Count];
                 foreach (var field in _fields.Values)
                     _inputs[field.Slot] = new ReceiveSlot(session, limits, () => name, field.Name);
+                if (route.Kind == RpcMethodKind.OneWay)
+                    _receipt = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 if (route.HasOutput)
                 {
                     Output = new OutputStream(name, session.Options, route, session, session._inputEnded,
@@ -344,7 +350,14 @@ public sealed partial class JsonRpcBridgeDispatcher
                             if (slot == "$out" && Output is not null && method == "$/stream/credit")
                                 Output.Credit.Release(Positive(parameters, "credit"));
                             else if (_fields.TryGetValue(slot, out var field))
+                            {
                                 _inputs[field.Slot].Receive(method, parameters, _route.Schema, field.TypeIndex, field.IsNullable);
+                                if (_receipt is not null && method == "$/stream/complete" && ++_completedInputs == _inputs.Length)
+                                {
+                                    _terminal = true;
+                                    _receipt.SetResult();
+                                }
+                            }
                             else throw Invalid();
                             return;
                         }
@@ -353,6 +366,21 @@ public sealed partial class JsonRpcBridgeDispatcher
                     catch (SemaphoreFullException) { _error = Invalid(); }
                 }
                 _call.Cancel();
+            }
+
+            internal async ValueTask<ReadOnlyMemory<byte>> WaitForReceiptAsync(Task execution, CancellationToken token)
+            {
+                await Task.WhenAny(_receipt!.Task, execution).WaitAsync(token).ConfigureAwait(false);
+                // Completing the last queue can wake a handler that throws immediately.
+                // Serialize with Control so the receipt wins even if execution finishes first.
+                lock (_gate)
+                {
+                    if (Received) return default;
+                    _terminal = true;
+                }
+                // Early completion still needs stop frames for unfinished producers.
+                await execution.ConfigureAwait(false);
+                return default;
             }
 
             internal SharpLinkException? Finish()
@@ -368,6 +396,7 @@ public sealed partial class JsonRpcBridgeDispatcher
             {
                 if (Finish() is { } failure) throw failure;
                 _call.Token.ThrowIfCancellationRequested();
+                if (Received) return ResponseMessage(_session.Options.MaxJsonPayloadBytes, id, _route, default);
                 foreach (var field in _fields.Values)
                 {
                     var input = _inputs[field.Slot];
@@ -390,12 +419,19 @@ public sealed partial class JsonRpcBridgeDispatcher
                 return response;
             }
 
+            internal void DiscardInputs()
+            {
+                foreach (var input in _inputs) input.Close(discard: true);
+            }
+
             public void Dispose()
             {
                 Finish();
                 _eof.Dispose();
                 _session._uploads.TryRemove(Name, out _);
-                foreach (var input in _inputs) input.Close(discard: true);
+                // A OneWay receipt ends the wire call, but unread items remain charged
+                // to the session until the handler consumes them or Call.Release runs.
+                if (!Received) DiscardInputs();
                 Interlocked.Decrement(ref _session._streamCount);
             }
         }

@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using SharpLink.Runtime;
 using static SharpLink.Interop.JsonRpc.JsonRpcWire;
 
@@ -105,11 +106,9 @@ public sealed partial class JsonRpcBridgeDispatcher
                 var facts = metadata;
                 if (request.TryGetProperty("_meta", out var meta))
                     facts = ReadMetadata(meta, facts, ref budget, Options.MaxMetadataBytes);
-                var route = owner.CurrentCatalog.Resolve(method);
-                // Only explicit binary handlers with a scalar schema accept the raw wire value.
-                if (parameters.ValueKind is not (JsonValueKind.Array or JsonValueKind.Object or JsonValueKind.Undefined)
-                    && route?.PositionalScalar != true)
+                if (parameters.ValueKind is not (JsonValueKind.Array or JsonValueKind.Object or JsonValueKind.Undefined))
                     throw Invalid();
+                var route = owner.CurrentCatalog.Resolve(method);
                 if (route?.Method.TimeoutTicks is long ticks && ticks > 0 && ticks < budget.Ticks)
                     budget = TimeSpan.FromTicks(ticks);
                 var expiresFirst = false;
@@ -225,9 +224,9 @@ public sealed partial class JsonRpcBridgeDispatcher
                 throw Invalid();
             }
             if (parameters.ValueKind == JsonValueKind.Undefined) throw Invalid();
-            if (route.PositionalScalar && parameters.ValueKind == JsonValueKind.Array)
+            if (route.PositionalScalar)
             {
-                if (parameters.GetArrayLength() != 1) throw Invalid();
+                if (parameters.ValueKind != JsonValueKind.Array || parameters.GetArrayLength() != 1) throw Invalid();
                 parameters = parameters[0];
             }
             using var buffer = new BoundedWriter(Options.MaxJsonPayloadBytes);
@@ -318,6 +317,13 @@ public sealed partial class JsonRpcBridgeDispatcher
             return entry.WithResponseWriter(slot, slot.Generation);
         }
 
+        // Stream handlers and their first MoveNext can block before returning a ValueTask.
+        // Transfer lease, health and metadata ownership first, then let ExecuteAsync install
+        // a private deadline wait independently of the physical stream execution.
+        internal ConfiguredTaskAwaitable YieldForStream()
+            => Task.CompletedTask.ConfigureAwait(Upload is not null || Credit is not null
+                ? ConfigureAwaitOptions.ForceYielding : ConfigureAwaitOptions.None);
+
         internal ValueTask<ReadOnlyMemory<byte>> ExecuteAsync(Route route, ReadOnlyMemory<byte> arguments, OutputStream? stream)
         {
             var pending = route.Execute(this, arguments, stream);
@@ -325,6 +331,8 @@ public sealed partial class JsonRpcBridgeDispatcher
             // Convert an IValueTaskSource only once. The transport may have to stop waiting
             // before the method returns, including methods that declare no CancellationToken.
             _execution = pending.AsTask();
+            if (Upload is { OneWay: true } upload)
+                return upload.WaitForReceiptAsync(_execution, _deadline.WaitToken);
             return new ValueTask<ReadOnlyMemory<byte>>(_execution.WaitAsync(_deadline.WaitToken));
         }
 
@@ -369,6 +377,7 @@ public sealed partial class JsonRpcBridgeDispatcher
 
         private void Release()
         {
+            if (Upload is { Received: true } upload) upload.DiscardInputs();
             Credit?.Dispose();
             _deadline.Dispose();
             // Release the server permit before its generation. The gateway runtime stays

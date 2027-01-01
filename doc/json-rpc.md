@@ -25,7 +25,7 @@ HTTP 的每次 POST 互相隔离。普通请求、通知和批次无需协商。
 | 双工 | `inputs` 包含全部输入名，同时提供 `outputCredit` | 与仅输出相同 |
 | 带输入的 OneWay | 用 `sharplink.stream.open` 包装，省略 `outputCredit` | `null` 只表示网关已接收，无法据此推断远端业务结果 |
 
-例如，双工调用 `IMath.Double` 可以在输入 `x` 结束之前收到结果。上传多个输入时，每个名称只出现一次，每个输入槽都独立计数和关闭。带输入的 OneWay 将原方法名和普通参数放进 `"params":{"method":"契约.方法","params":{}}`，描述符仍位于最外层的 `_meta.streams`。
+例如，双工调用 `IMath.Double` 可以在输入 `x` 结束之前收到结果。上传多个输入时，每个名称只出现一次，每个输入槽都独立计数和关闭。带输入的 OneWay 将原方法名和普通参数放进 `"params":{"method":"契约.方法","params":{}}`，描述符仍位于最外层的 `_meta.streams`。网关校验完全部输入槽的 `complete` 后即可返回 `null`，无需等业务处理结束。已接收的输入仍可由处理器读取。后续业务异常不会再向原 ID 发送错误。
 
 [Python 与 Node.js 双向示例](../samples/JsonRpc.Gateway/streams.md)演示在上传结束之前读取首个结果、交叉传送两个输入，以及从网关反向调用。两个程序是 JSON-RPC 客户端，连接网关入口。
 
@@ -225,13 +225,13 @@ gateway.RegisterService<IQuotes>(quotes);
 [{"jsonrpc":"2.0","id":3,"result":750}]
 ```
 
-使用 `RegisterContract` 手写二进制处理器时，如果请求的根类型是单个标量，建议按 JSON-RPC 2.0 的位置参数格式发送一个元素。例如 `Values.Echo` 接收一个 `Int32` 时可发送以下请求。
+使用 `RegisterContract` 手写二进制处理器时，如果请求的根类型是单个标量，必须按 JSON-RPC 2.0 的位置参数格式发送一个元素。例如 `Values.Echo` 接收一个 `Int32` 时可发送以下请求。
 
 ```json
 {"jsonrpc":"2.0","id":5,"method":"Values.Echo","params":[42]}
 ```
 
-空数组、多项数组和类型不符的值返回 `-32602`。标量根没有参数名。为兼容 4.0，网关也接受直接传值的 `"params":42`。数组、字典、DTO 和 `Arguments` 根仍按原有结构读取整个 `params`，例如数组根的 `[42]` 就是一项数组，无需再包一层。可空类型按其内部类型区分。
+空数组、多项数组和类型不符的值返回 `-32602`。标量根没有参数名。普通请求的 `params` 只能使用数组、对象或省略。直接传入 `"params":42` 或 `"params":null` 会返回 `-32602`，不会调用处理器。传入可空标量的空值时使用 `"params":[null]`。数组、字典、DTO 和 `Arguments` 根仍按原有结构读取整个 `params`，例如数组根的 `[42]` 就是一项数组，无需再包一层。可空类型按其内部类型区分。
 
 仅含通知的 HTTP 请求返回 204。通知没有方法级结果或错误，不能用来确认业务成功。批次允许并发执行，客户端按 ID 匹配响应。需要先后顺序时，等待前一个调用成功后再发送下一项。
 
@@ -311,7 +311,7 @@ static async Task<int> AskAsync(ISharpLinkPeerRegistry peers, string subject, Ca
 
 请将代理和客户端接收单个 HTTP 响应体或重组后 WebSocket 文本消息的上限至少设为 `Math.Max(MaxJsonPayloadBytes, 16384)` 字节。若传输层还计入分帧开销，请另留相应空间。例如配置为 4 KiB 时，接收方应允许 16 KiB 的 JSON 内容。按整行计数的 NDJSON 读取器还需为网关写入的换行符预留 1 字节，共 16,385 字节。
 
-`RequestTimeout` 默认两分钟，包含准入和流信用等待。HTTP 头 `X-SharpLink-Timeout-Ms` 或消息中的 `"_meta":{"timeoutMs":1500}` 可缩短预算。HTTP 头或 `_meta` 中的 `X-SharpLink-Meta-Trace` 等字符串条目会转换成小写键 `trace`。同一键重复出现在请求头、消息或两者之间时会返回 `-32602`。两处同时指定超时时采用较短的预算。元数据和凭据各自默认上限为 8 KiB。身份只来自认证器。超时或取消会结束等待，仍在执行的异步方法会继续持有准入许可，直到实际完成。
+`RequestTimeout` 默认两分钟，包含准入和流信用等待。HTTP 头 `X-SharpLink-Timeout-Ms` 或消息中的 `"_meta":{"timeoutMs":1500}` 可缩短预算。HTTP 头或 `_meta` 中的 `X-SharpLink-Meta-Trace` 等字符串条目会转换成小写键 `trace`。同一键重复出现在请求头、消息或两者之间时会返回 `-32602`。两处同时指定超时时采用较短的预算。元数据和凭据各自默认上限为 8 KiB。身份只来自认证器。即使流枚举器的首次 `MoveNextAsync` 同步阻塞，超时或取消也会结束网关对业务结果的等待。尚未退出的处理器会继续持有准入许可和服务租约，直到实际完成。
 
 先检查 HTTP 状态或 WebSocket 升级结果，再解析 JSON-RPC 响应。HTTP 401 常见于认证失败，403 常见于授权或来源拒绝。HTTP 200 仍可能包含方法错误。例如认证通过后，若凭据在准入排队期间先于请求期限失效，网关会释放队列名额并返回 `-32006`（`AuthenticationExpired`），该请求不会进入业务方法。
 

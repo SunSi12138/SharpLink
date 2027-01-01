@@ -80,6 +80,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
                 using var output = new BoundedWriter(_options.MaxJsonPayloadBytes);
                 var bridge = new GeneratedBridge(call, stream);
                 var entry = call.CreateGeneratedEntry(in prepared, _options.MaxMetadataBytes);
+                await call.YieldForStream();
                 await prepared.Execute(service, bridge, prepared.Descriptor, Interlocked.Increment(ref _invocationSequence),
                     new ReadOnlySequence<byte>(request), output, call.Token, in entry).ConfigureAwait(false);
                 return output.WrittenMemory;
@@ -105,6 +106,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
                 var prepared = lease.Method;
                 var entry = call.CreateGeneratedEntry(in prepared, _options.MaxMetadataBytes);
                 using var output = new BoundedWriter(_options.MaxJsonPayloadBytes);
+                await call.YieldForStream();
                 await lease.ExecuteAsync(new GeneratedBridge(call, stream),
                     Interlocked.Increment(ref _invocationSequence), new ReadOnlySequence<byte>(request), output,
                     call.Token, in entry).ConfigureAwait(false);
@@ -153,6 +155,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
             ? SchemaChannelProjection.StreamOutput(schema, responseIndex, codec) : codec;
         return async (call, request, stream) =>
         {
+            await call.YieldForStream();
             var metadata = call.Context.Metadata is { } supplied
                 ? Metadata(supplied.Where(pair => _forwardedKeys.Contains(pair.Key)).ToList(), _options.MaxMetadataBytes)
                 : null;
