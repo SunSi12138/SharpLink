@@ -84,6 +84,8 @@ public sealed partial class JsonRpcBridgeDispatcher
 
             Call? call = null;
             IncomingCall? incoming = null;
+            NodeTelemetry.Scope? trace = null;
+            SharpLinkException? failure = null;
             var counted = false;
             try
             {
@@ -173,7 +175,14 @@ public sealed partial class JsonRpcBridgeDispatcher
                 using var scope = JsonRpcPeer.Enter(send is null ? null : new JsonRpcPeer(
                     (callback, data, token) => InvokeCallbackAsync(callback, data, token, call.Token)), _peer);
                 if (route.Acquire is { } acquire)
+                {
+                    // Only a mounted node enters local business admission. Forwarded
+                    // calls already have their own native telemetry.
+                    var invocation = SchemaChannelProjection.DescribeInvocation(route.Schema.ContractId, route.Method);
+                    trace = NodeTelemetry.Begin(true, invocation,
+                        ReferenceEquals(this, owner._local) ? null : PeerTransportRole.Listener);
                     await call.AcquireNodeLeaseAsync(acquire).ConfigureAwait(false);
+                }
                 call.Token.ThrowIfCancellationRequested();
                 if (incoming is not null)
                 {
@@ -200,11 +209,15 @@ public sealed partial class JsonRpcBridgeDispatcher
             catch (Exception e)
             {
                 call?.CompleteHealth(e);
-                return hasId ? Error(id, incoming?.Finish() ?? call?.Map(e, Options.EnableDetailedErrors)
-                    ?? Failure(e, Options.EnableDetailedErrors)) : null;
+                if (!hasId && trace is null) return null;
+                failure = incoming?.Finish() ?? call?.Map(e, Options.EnableDetailedErrors)
+                    ?? Failure(e, Options.EnableDetailedErrors);
+                return hasId ? Error(id, failure) : null;
             }
             finally
             {
+                // The logical terminal can precede the end of a detached handler.
+                trace?.Complete(failure);
                 incoming?.Dispose();
                 if (key is not null && call is not null)
                     _active.TryRemove(new KeyValuePair<string, Call>(key, call));
