@@ -14,6 +14,7 @@ internal sealed class DeadlineCancellation : IDisposable
 {
     private const int Deadline = 1, Caller = 2, Stopped = 3, Consumer = 4, CauseMask = 7;
     private const int Disposed = 8, CallbacksDone = 16, Finished = 32, ServiceDetached = 64, ScalarReply = 128;
+    private const int SharedSource = 256, OneOwnerDone = 512;
     private int _state;
     private IDisposable? _timer;
     private readonly CancellationTokenRegistration _callerRegistration, _closedRegistration;
@@ -53,7 +54,10 @@ internal sealed class DeadlineCancellation : IDisposable
 
     internal void HoldService(SharpLinkNode node, ServiceGeneration service, string session,
         bool stream, Func<ValueTask>? cleanup)
-        => _callbackLease = new ServiceCallbackLease(_callbackLease, node, service, session, stream, cleanup);
+    {
+        _callbackLease = new ServiceCallbackLease(this, _callbackLease, node, service, session, stream, cleanup);
+        Interlocked.Or(ref _state, SharedSource);
+    }
 
     // The execution owns all lease handoffs until this point. A slow physical
     // reply still owns the token and timers, but no longer needs the service
@@ -63,7 +67,7 @@ internal sealed class DeadlineCancellation : IDisposable
         if ((Interlocked.Or(ref _state, ServiceDetached) & CallbacksDone) != 0) ReleaseLease();
     }
 
-    private sealed class ServiceCallbackLease(ICallbackLease? pipeline, SharpLinkNode node,
+    private sealed class ServiceCallbackLease(DeadlineCancellation owner, ICallbackLease? pipeline, SharpLinkNode node,
         ServiceGeneration service, string session, bool stream, Func<ValueTask>? cleanup) : ICallbackLease, IThreadPoolWorkItem
     {
         // The reader can finish publishing a reserved cancellation after the
@@ -92,6 +96,7 @@ internal sealed class DeadlineCancellation : IDisposable
                 try { System.Diagnostics.Trace.TraceError("Service release failed: {0}", error); }
                 catch (Exception) { /* A failing listener cannot fault detached cleanup. */ }
             }
+            finally { owner.ReleaseSharedSource(); }
         }
     }
 
@@ -290,7 +295,7 @@ internal sealed class DeadlineCancellation : IDisposable
     private void CompleteCallbacks()
     {
         var prior = Interlocked.Or(ref _state, CallbacksDone);
-        if ((prior & Disposed) != 0) Release();
+        if ((prior & Disposed) != 0) Release(prior);
         else if ((prior & ServiceDetached) != 0) ReleaseLease();
     }
 
@@ -304,7 +309,7 @@ internal sealed class DeadlineCancellation : IDisposable
         _callerRegistration.Unregister();
         _consumer?.Registration.Unregister();
         _closedRegistration.Unregister();
-        if ((prior & CauseMask) == 0 || (prior & CallbacksDone) != 0) Release();
+        if ((prior & CauseMask) == 0 || (prior & CallbacksDone) != 0) Release(prior);
     }
 
     internal static void DisposeTimer(IDisposable? timer)
@@ -320,11 +325,19 @@ internal sealed class DeadlineCancellation : IDisposable
         }
     }
 
-    private void Release()
+    private void Release(int state)
     {
         _wait?.Dispose();
-        _source.Dispose();
+        if ((state & SharedSource) != 0) ReleaseSharedSource();
+        else _source.Dispose();
         if (_callbackLease != null) ReleaseLease();
+    }
+
+    // Both the physical receipt and a deferred service disposal can finish
+    // first. Only the second owner may close the application token's handle.
+    private void ReleaseSharedSource()
+    {
+        if ((Interlocked.Or(ref _state, OneOwnerDone) & OneOwnerDone) != 0) _source.Dispose();
     }
 
     // Dispose can observe CallbacksDone before the callback thread actually
