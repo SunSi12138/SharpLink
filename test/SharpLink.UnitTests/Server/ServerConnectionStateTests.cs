@@ -647,6 +647,14 @@ public class ServerConnectionStateTests
     [Test]
     public async Task CloseShouldPreserveCancellationAndSessionCleanupFailures()
     {
+        // A second CloseAsync call would observe the shared completion task itself.
+        await TaskFaultAssert.ObservedAsync(new InvalidOperationException("single close failure"), static async fault =>
+        {
+            var single = CreateState(() => throw fault);
+            var observed = await CaptureFailureAsync(single.CloseAsync().AsTask());
+            Ensure(ReferenceEquals(fault, observed), "a sole closer must observe the original session failure");
+        });
+
         var cleanup = new InvalidOperationException("session cleanup failed");
         var cancellation = new InvalidOperationException("connection cancellation failed");
         var state = CreateState(() => throw cleanup);
