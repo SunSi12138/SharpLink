@@ -498,11 +498,14 @@ public sealed partial class PeerSession
             trace?.Failure?.Stage(RpcFailureStage.Backoff);
             var delay = TimeSpan.FromMilliseconds(10 * number);
             if (deadline.Source is ForeignParentDeadline parent) parent.Refresh(ref deadline, session._node.Clock);
-            // An attempt observer may have cancelled the caller with time
-            // still left. An unaffordable delay has not yet expired the call.
-            bool cannotWait = deadline.WouldExpireBeforeOrAt(delay, session._node.Clock);
+            // An observer can cross the cutoff before or after it cancels
+            // the caller. The completed attempt retains its winning signal.
+            // With time still left, an unaffordable delay is not an expiry.
+            var available = deadline.GetRemaining(session._node.Clock);
+            if (available <= TimeSpan.Zero && call?.Cancellation.CallerCancellation.IsCancellationRequested != true)
+                throw Deadline();
             request.CheckCancellation(token);
-            if (cannotWait) throw Deadline();
+            if (available <= delay) throw Deadline();
             await WaitForRetryAsync(delay, deadline, session._node.Clock, request.Budget, token).ConfigureAwait(false);
             if (deadline.Source is ForeignParentDeadline resumed) resumed.Refresh(ref deadline, session._node.Clock);
             if (deadline.IsExpired(session._node.Clock)) throw Deadline();
