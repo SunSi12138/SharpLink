@@ -87,6 +87,7 @@ public sealed partial class PeerSession
             internal LinkedListNode<ReceiveWindow.Waiter>? Pending;
             internal void Cancel() => owner.Abandon(this);
             internal Items Items;
+            internal SharpLinkNode.CompressedInput? Compressed;
             internal int Received, Remaining, Width, Charged;
             internal bool Claimed, Abandoned, Ended, Decoding, Batch, Refused;
             internal Task? FirstCredit;
@@ -225,6 +226,7 @@ public sealed partial class PeerSession
                         // going through the next credit reservation.
                         LogicalBudget?.ObserveCallerCancellation();
                         byte[]? item = null;
+                        SharpLinkNode.CompressedInput? compressed = null;
                         while (true)
                         {
                             ValueTask ready;
@@ -236,6 +238,8 @@ public sealed partial class PeerSession
                                 if (item != null)
                                 {
                                     stream.Items[i] = null;
+                                    compressed = stream.Compressed;
+                                    stream.Compressed = null;
                                     stream.Decoding = true;
                                     break;
                                 }
@@ -248,7 +252,7 @@ public sealed partial class PeerSession
                         T? value;
                         try
                         {
-                            using var decoded = _session.DecodeBusiness(item.AsMemory(2), linked.Token);
+                            using var decoded = _session.DecodeBusiness(item.AsMemory(2), linked.Token, compressed);
                             value = codec.Deserialize(new ReadOnlySequence<byte>(decoded.Bytes));
                             if (!nullable && value is null)
                                 throw new SharpLinkException(SharpLinkErrorCode.DataLoss, "Unexpected null stream item.");

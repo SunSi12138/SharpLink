@@ -64,8 +64,8 @@ public sealed partial class SharpLinkNode
         }
     }
 
-    // A request can wait for admission before a decoder or output buffer is
-    // available. Its input reservation transfers to that decoder without a gap.
+    // A request can wait for admission and an item can wait for its credit
+    // flush. Transfer the input reservation to the decoder without a gap.
     internal sealed class CompressedInput(SharpLinkNode owner, int bytes) : IDisposable
     {
         private SharpLinkNode? _owner = owner;

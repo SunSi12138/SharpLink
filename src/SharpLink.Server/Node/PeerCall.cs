@@ -331,6 +331,18 @@ public sealed partial class PeerSession
                 // Already authorized items can arrive after a named input was
                 // dropped. Never retain them or grant more credit for that slot.
                 if (input.Abandoned) return;
+                if (_session._compression != null)
+                {
+                    // Compression always uses a single-item credit. Its input
+                    // can arrive before the credit's own flush has completed.
+                    try { input.Compressed = _session.RetainInput(frame.Body.AsMemory(2)); }
+                    catch (SharpLinkException error)
+                    {
+                        input.Failure = error;
+                        Abandon(input);
+                        return;
+                    }
+                }
                 input.Items[input.Received++] = frame.Body;
                 input.Wake();
             }
@@ -341,6 +353,8 @@ public sealed partial class PeerSession
             lock (_gate)
             {
                 input.Abandoned = true;
+                input.Compressed?.Dispose();
+                input.Compressed = null;
                 input.Items = default;
                 input.Wake();
                 // A decoder may still own the item it removed from its slot.

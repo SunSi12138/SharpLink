@@ -32,7 +32,7 @@ public sealed record NodeLimits
     public int ReceiveBytes { get; init; } = 4 * 1024 * 1024;
     /// <summary>Maximum simultaneous business payload decoders across the node.</summary>
     public int MaxDecoders { get; init; } = 32;
-    /// <summary>Maximum compressed bytes held by queued requests and active decoders.</summary>
+    /// <summary>Maximum compressed bytes held by queued requests, buffered stream items and active decoders.</summary>
     public int MaxCompressedBytes { get; init; } = 16 * 1024 * 1024;
     /// <summary>Maximum expanded output bytes reserved by active decoders.</summary>
     public int MaxExpandedBytes { get; init; } = 32 * 1024 * 1024;
