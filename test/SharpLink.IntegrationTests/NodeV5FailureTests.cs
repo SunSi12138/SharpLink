@@ -10,7 +10,7 @@ public sealed partial class NodeV5Tests
         private readonly ActivityListener _listener;
         private readonly ConcurrentQueue<Activity> _spans = new();
 
-        internal FailureSamples()
+        internal FailureSamples(Action<Activity>? stopped = null)
         {
             var source = NodeTelemetry.ActivitySource;
             _listener = new ActivityListener
@@ -19,7 +19,9 @@ public sealed partial class NodeV5Tests
                 Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
                 ActivityStopped = activity =>
                 {
-                    if (activity.Kind == ActivityKind.Client) _spans.Enqueue(activity);
+                    if (activity.Kind != ActivityKind.Client) return;
+                    stopped?.Invoke(activity);
+                    _spans.Enqueue(activity);
                 }
             };
             ActivitySource.AddActivityListener(_listener);
