@@ -100,11 +100,16 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             if (method != "NotifyAsync")
             {
                 await ((Task)codec.GetProperty("DecodeEntered")!.GetValue(null)!).WaitAsync(TimeSpan.FromSeconds(5));
-                try { await plugin.GetServiceStaticTask(serviceProbe, "HandlerTask").WaitAsync(TimeSpan.FromSeconds(5)); }
+                var handler = plugin.GetServiceStaticTask(serviceProbe, "HandlerTask");
+                try
+                {
+                    await handler.WaitAsync(TimeSpan.FromSeconds(5));
+                    Ensure(terminal is "success" or "replace", $"expected handler outcome {terminal}, got success");
+                }
                 catch (InvalidOperationException exception) when (
-                    terminal == "throw" && exception.Message == "DYNAMIC_INPUT_HANDLER_FAILURE")
+                    terminal == "throw" && handler.IsFaulted && exception.Message == "DYNAMIC_INPUT_HANDLER_FAILURE")
                 { }
-                catch (OperationCanceledException) when (terminal == "cancel") { }
+                catch (OperationCanceledException) when (terminal == "cancel" && handler.IsCanceled) { }
             }
             var activeStreams = module.RemainingStreams;
             var grace = TimeSpan.FromSeconds(2);

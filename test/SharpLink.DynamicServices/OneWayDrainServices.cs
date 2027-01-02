@@ -24,20 +24,19 @@ public abstract class OneWayDrainService : IAsyncDisposable
     public ValueTask NotifyStreamAsync(IAsyncEnumerable<DrainItem> values, CancellationToken cancellationToken)
         => ReceiveStreamAsync(values, cancellationToken);
     public ValueTask ReceiveStreamAsync(IAsyncEnumerable<DrainItem> values, CancellationToken cancellationToken)
-    {
-        var task = AwaitDecodeAsync();
-        Volatile.Write(ref _handlerTask, task);
-        return new ValueTask(task);
-    }
+        => PublishHandler(AwaitDecodeAsync());
     public ValueTask NotifyAsync(CancellationToken cancellationToken)
+        => PublishHandler(AwaitReleaseAsync());
+
+    private static ValueTask PublishHandler(Task task)
     {
-        var task = AwaitReleaseAsync();
+        // The test reads HandlerTask as soon as it observes HandlerEntered.
         Volatile.Write(ref _handlerTask, task);
+        _handlerEntered.TrySetResult();
         return new ValueTask(task);
     }
     private static async Task AwaitDecodeAsync()
     {
-        _handlerEntered.TrySetResult();
         await DrainItemCodec.DecodeEntered.ConfigureAwait(false);
         if (Outcome == "throw")
             throw new InvalidOperationException("DYNAMIC_INPUT_HANDLER_FAILURE");
@@ -46,7 +45,6 @@ public abstract class OneWayDrainService : IAsyncDisposable
     }
     private static async Task AwaitReleaseAsync()
     {
-        _handlerEntered.TrySetResult();
         await _handlerRelease.Task.ConfigureAwait(false);
     }
     public ValueTask DisposeAsync()
