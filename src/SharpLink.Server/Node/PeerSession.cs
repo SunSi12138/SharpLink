@@ -531,8 +531,7 @@ public sealed partial class PeerSession : IPeerSession
         if (_state != PeerSessionState.Active || _closed.IsCancellationRequested) throw Unavailable();
         // Timer setup can reenter drain or throw. Recheck after both application
         // callbacks, before allocating a transaction or registering a waiter.
-        using var timeout = new CancellationTokenSource(_node.Limits.HandshakeTimeout, _node.Clock);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, _closed.Token, timeout.Token);
+        using var linked = new DeadlineCancellation(_node.Limits.HandshakeTimeout, _node.Clock, token, _closed.Token);
         var now = _node.SampleExpiryClock(this);
         if (_node.State != NodeState.Running || !IsActiveAt(now)) throw Unavailable();
         var id = Interlocked.Increment(ref _transaction);
@@ -546,13 +545,13 @@ public sealed partial class PeerSession : IPeerSession
             var result = await promise.Task.WaitAsync(linked.Token).ConfigureAwait(false);
             return PeerFrame.ReadResult(result, out _).ToArray();
         }
-        catch (OperationCanceledException) when (timeout.IsCancellationRequested && !token.IsCancellationRequested)
+        catch (OperationCanceledException) when (linked.TimedOut)
         {
             Abort();
             throw Deadline();
         }
-        catch (OperationCanceledException) when (_closed.IsCancellationRequested) { throw Unavailable(); }
-        catch (OperationCanceledException error) when (token.IsCancellationRequested && error.CancellationToken == linked.Token)
+        catch (OperationCanceledException) when (linked.StoppedByOwner) { throw Unavailable(); }
+        catch (OperationCanceledException error) when (linked.CallerCancellation.IsCancellationRequested && error.CancellationToken == linked.Token)
         {
             // Closing or timing out the control has its own outcome. A caller
             // abandoning just this transaction must see the token it supplied.

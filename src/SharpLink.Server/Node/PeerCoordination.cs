@@ -144,8 +144,9 @@ public sealed partial class PeerSession
         using var control = BeginControl();
         if (!IsActive) throw Unavailable();
         if (!_canCoordinate) throw new SharpLinkException(SharpLinkErrorCode.Unimplemented, "The peer has not enabled coordinated promotion.");
-        using var deadline = new CancellationTokenSource(_node.Limits.HandshakeTimeout, _node.Clock);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token, _closed.Token);
+        // The deadline must preserve the first cause across a nested exchange.
+        // A custom timer's cleanup must not replace an already published receipt.
+        using var linked = new DeadlineCancellation(_node.Limits.HandshakeTimeout, _node.Clock, cancellationToken, _closed.Token);
         var op = Guid.NewGuid();
         var local = _node.Offer(this, rollout, op, expectedRevision);
         var pending = new Coordination(rollout, local, null);
@@ -187,11 +188,15 @@ public sealed partial class PeerSession
                 // The proposal has a private deadline. Only translate its
                 // cancellation before the local publication becomes irrevocable.
                 if (error is OperationCanceledException canceled && canceled.CancellationToken == linked.Token)
+                {
+                    if (linked.TimedOut) throw Deadline();
+                    if (linked.StoppedByOwner) throw Unavailable();
                     cancellationToken.ThrowIfCancellationRequested();
+                }
                 throw;
             }
             var code = error is SharpLinkException rpc ? rpc.Code :
-                deadline.IsCancellationRequested ? SharpLinkErrorCode.DeadlineExceeded : SharpLinkErrorCode.Unavailable;
+                linked.TimedOut ? SharpLinkErrorCode.DeadlineExceeded : SharpLinkErrorCode.Unavailable;
             return new(op, receipt, pending.Remote!.Offer, false, code);
         }
         finally { Interlocked.CompareExchange(ref _coordination, null, pending); }
