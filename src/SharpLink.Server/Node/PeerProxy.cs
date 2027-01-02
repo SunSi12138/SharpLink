@@ -497,18 +497,11 @@ public sealed partial class PeerSession
             request = request with { OwnsPrefix = false };
             trace?.Failure?.Stage(RpcFailureStage.Backoff);
             var delay = TimeSpan.FromMilliseconds(10 * number);
-            if (deadline.Source is ForeignParentDeadline parent) parent.Refresh(ref deadline, session._node.Clock);
-            // An observer can cross the cutoff before or after it cancels
-            // the caller. The completed attempt retains its winning signal.
-            // With time still left, an unaffordable delay is not an expiry.
-            var available = deadline.GetRemaining(session._node.Clock);
-            if (available <= TimeSpan.Zero && call?.Cancellation.CallerCancellation.IsCancellationRequested != true)
-                throw Deadline();
-            request.CheckCancellation(token);
-            if (available <= delay) throw Deadline();
+            // An unsent attempt can fail before it has its own timer. The
+            // logical budget also survives observer callbacks and timer disposal.
+            CheckRetryBudget(request, ref deadline, session._node.Clock, delay, token);
             await WaitForRetryAsync(delay, deadline, session._node.Clock, request.Budget, token).ConfigureAwait(false);
-            if (deadline.Source is ForeignParentDeadline resumed) resumed.Refresh(ref deadline, session._node.Clock);
-            if (deadline.IsExpired(session._node.Clock)) throw Deadline();
+            CheckRetryBudget(request, ref deadline, session._node.Clock, TimeSpan.Zero, token);
             if (pinned && !routes.CanSubmit)
             {
                 // A reverse retry stays on this grant. Its refusal followed
@@ -519,6 +512,16 @@ public sealed partial class PeerSession
                 throw uncertain;
             }
         }
+    }
+
+    private static void CheckRetryBudget(in PeerRequest request, ref RpcDeadline deadline, TimeProvider clock,
+        TimeSpan delay, CancellationToken token)
+    {
+        request.CheckCancellation(token);
+        if (deadline.Source is ForeignParentDeadline parent) parent.Refresh(ref deadline, clock, out _);
+        var remaining = deadline.GetRemaining(clock);
+        request.CheckCancellation(token);
+        if (remaining <= delay) throw Deadline();
     }
 
     // No physical attempt owns a timer during backoff. Arm the absolute

@@ -36,6 +36,7 @@ internal sealed class ForeignParentDeadline(SharpLinkParentDeadline parent) : IR
     private DeadlineCancellation? _watcher;
 
     internal RpcDeadline Current(in RpcDeadline original) => Volatile.Read(ref _cutoff)?.Deadline ?? original;
+    internal SharpLinkParentDeadline Parent => _parent;
     internal void Observe(DeadlineCancellation owner) => Volatile.Write(ref _watcher, owner);
 
     internal void StopObserving()

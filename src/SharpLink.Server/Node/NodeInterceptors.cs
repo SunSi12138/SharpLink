@@ -22,13 +22,14 @@ internal sealed class NodePipeline
         _counter.TrackBudget(_shared);
     }
 
-    internal DeadlineCancellation EnterPlain(CancellationToken caller, CancellationToken consumer = default)
+    internal DeadlineCancellation EnterPlain(CancellationToken caller, CancellationToken consumer = default,
+        RetryDeadline? retry = null)
     {
         if (!caller.CanBeCanceled) return _shared!;
         // The caller and grace expiry race for one cause. Keep the token used
         // by framework waits separate from application cancellation callbacks.
         var source = new DeadlineCancellation(Timeout.InfiniteTimeSpan, TimeProvider.System, caller,
-            separateWait: true, consumer: consumer);
+            separateWait: true, consumer: consumer, retry: retry);
         _counter.TrackBudget(source);
         return source;
     }
@@ -274,15 +275,16 @@ internal sealed partial class PeerChannel
         DeadlineCancellation? plain = null;
         try
         {
+            var retry = token.CanBeCanceled && Attempts(method) > 1 ? new RetryDeadline(deadline, Node.Clock) : null;
             if (pipeline.Chain?.AppliesTo(method) != true)
             {
-                plain = pipeline.EnterPlain(token);
+                plain = pipeline.EnterPlain(token, retry: retry);
                 return await SendScalarAsync(method, deadline, request, codec, response, streams, metadata,
                     plain.WaitToken, upload, trace, plain: plain).ConfigureAwait(false);
             }
 
             trace?.Failure?.Stage(RpcFailureStage.Interceptor);
-            budget = new(deadline, Node.Clock, token, Node.InterceptorShutdown) { Upload = upload };
+            budget = new(deadline, Node.Clock, token, Node.InterceptorShutdown, retry: retry) { Upload = upload };
             pipeline.TrackBudget(budget.Cancellation);
             return await InterceptScalarAsync(method, deadline, request, codec, response, streams, metadata,
                 pipeline, budget, trace).ConfigureAwait(false);
@@ -305,6 +307,7 @@ internal sealed partial class PeerChannel
     internal static Exception PlainFailure(DeadlineCancellation source, OperationCanceledException error)
     {
         if (source.StoppedByOwner) return PeerSession.Unavailable();
+        if (source.TimedOut) return PeerSession.Deadline();
         return source.CallerCancellation is { IsCancellationRequested: true } caller
             ? new OperationCanceledException(caller) : error;
     }
@@ -580,12 +583,12 @@ internal sealed class InterceptorBudget : ICallCancellationObserver
     internal DeadlineCancellation Cancellation => _stop;
 
     internal InterceptorBudget(RpcDeadline deadline, TimeProvider clock, CancellationToken caller, CancellationToken shutdown,
-        CancellationToken consumer = default)
+        CancellationToken consumer = default, RetryDeadline? retry = null)
     {
         _clock = clock;
         var customClock = !ReferenceEquals(clock, TimeProvider.System);
         var due = customClock ? Timeout.InfiniteTimeSpan : deadline.GetRemaining(clock);
-        _stop = new(due, clock, caller, shutdown, separateWait: true, observer: this, consumer: consumer);
+        _stop = new(due, clock, caller, shutdown, separateWait: true, observer: this, consumer: consumer, retry: retry);
         if (customClock)
         {
             try { _stop.ArmOutbound(ref deadline, clock); }
