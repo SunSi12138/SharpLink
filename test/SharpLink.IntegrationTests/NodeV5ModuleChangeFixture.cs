@@ -5,7 +5,8 @@ namespace SharpLink.IntegrationTests;
 public sealed partial class NodeV5Tests
 {
     // Pause after loading the generated service's external contract dependency.
-    private sealed class ModuleChangeManifest(ISharpLinkGeneratedAssemblyManifest source)
+    private sealed class ModuleChangeManifest(ISharpLinkGeneratedAssemblyManifest source,
+        Func<IReadOnlyList<string>>? dependencies = null)
         : ISharpLinkGeneratedAssemblyManifest
     {
         internal Action? Preparing;
@@ -22,7 +23,7 @@ public sealed partial class NodeV5Tests
         public string CompileTimeDescriptor => source.CompileTimeDescriptor;
         public IReadOnlyList<IRpcGeneratedCodecFactory> Codecs => source.Codecs;
         public IReadOnlyList<IRpcGeneratedCodecFactory> ContractCodecs => source.ContractCodecs;
-        public IReadOnlyList<string> Dependencies => source.Dependencies;
+        public IReadOnlyList<string> Dependencies => dependencies?.Invoke() ?? source.Dependencies;
         public IReadOnlyList<string> ContractDependencies => source.ContractDependencies;
         public IReadOnlyList<SharpLinkGeneratedContractDescriptor> Contracts => source.Contracts;
         public IReadOnlyList<SharpLinkGeneratedServiceDescriptor> Services => new ServiceList(source.Services, this);
