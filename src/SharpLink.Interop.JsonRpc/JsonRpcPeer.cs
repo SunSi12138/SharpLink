@@ -104,6 +104,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                 // transport, on the other hand, must terminate the whole session.
                 using var write = CancellationTokenSource.CreateLinkedTokenSource(_closed);
                 write.CancelAfter(Options.RequestTimeout);
+                item?.Credit.Spend();
                 try { await WriteAsync(data, write.Token).ConfigureAwait(false); }
                 catch
                 {

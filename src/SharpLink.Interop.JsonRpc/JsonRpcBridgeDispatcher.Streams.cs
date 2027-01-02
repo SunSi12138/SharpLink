@@ -352,7 +352,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                             if (!_accepted || !Unique(parameters)) throw Invalid();
                             var slot = Text(parameters, "slot");
                             if (slot == "$out" && Output is not null && method == "$/stream/credit")
-                                Output.Credit.Release(Positive(parameters, "credit"));
+                                Output.Credit.Grant(Positive(parameters, "credit"));
                             else if (_fields.TryGetValue(slot, out var field))
                             {
                                 _inputs[field.Slot].Receive(method, parameters, _route.Schema, field.TypeIndex, field.IsNullable);

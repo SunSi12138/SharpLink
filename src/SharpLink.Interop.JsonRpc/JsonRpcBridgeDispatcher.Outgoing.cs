@@ -16,7 +16,7 @@ public sealed partial class JsonRpcBridgeDispatcher
             private sealed class Producer(SchemaFieldDescriptor field, int window)
             {
                 internal readonly SchemaFieldDescriptor Field = field;
-                internal readonly SemaphoreSlim Credit = new(0, window);
+                internal readonly SendCredit Credit = new(0, window);
                 internal readonly CancellationTokenSource Stop = new();
                 internal bool Closed;
                 internal int Claimed;
@@ -114,7 +114,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                     using var binary = new BoundedWriter(_limits.ItemBytes);
                     await foreach (var item in stream.WithCancellation(token).ConfigureAwait(false))
                     {
-                        await producer.Credit.WaitAsync(token).ConfigureAwait(false);
+                        await producer.Credit.ReserveAsync(token).ConfigureAwait(false);
                         lock (_gate) if (!CanProduce()) return;
                         if (item is null && !field.IsNullable) throw Invalid();
                         binary.Clear();
@@ -131,7 +131,12 @@ public sealed partial class JsonRpcBridgeDispatcher
                         // Stop and protocol faults can arrive while this item waits for the writer.
                         await _session.SendAsync(default, token, () =>
                         {
-                            lock (_gate) return CanProduce() ? frame : default;
+                            lock (_gate)
+                            {
+                                if (!CanProduce()) return default;
+                                producer.Credit.Spend();
+                                return frame;
+                            }
                         }).ConfigureAwait(false);
                         // A frame already being flushed cannot be interrupted.
                         // Recheck before pulling even one more item to detect End.
@@ -174,7 +179,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                                 credits.ValueKind != JsonValueKind.Object || !Unique(credits) ||
                                 credits.EnumerateObject().Count() != _slots.Count) throw Invalid();
                             foreach (var (name, initial) in _slots)
-                                initial.Credit.Release(Positive(credits, name));
+                                initial.Credit.Grant(Positive(credits, name));
                             _accepted.TrySetResult();
                             return;
                         }
@@ -185,7 +190,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                         else if (_slots.TryGetValue(slot, out var producer))
                         {
                             if (producer.Closed) return;
-                            if (method == "$/stream/credit") producer.Credit.Release(Positive(parameters, "credit"));
+                            if (method == "$/stream/credit") producer.Credit.Grant(Positive(parameters, "credit"));
                             else if (method == "$/stream/stop")
                             {
                                 producer.Closed = true;

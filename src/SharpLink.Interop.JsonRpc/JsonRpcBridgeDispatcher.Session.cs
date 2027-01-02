@@ -540,14 +540,14 @@ public sealed partial class JsonRpcBridgeDispatcher
         private long _sequence;
         internal int Limit => limits.ItemBytes;
         internal long Count => _sequence;
-        internal SemaphoreSlim Credit { get; } = new(initialCredit, limits.Window);
+        internal SendCredit Credit { get; } = new(initialCredit, limits.Window);
 
         internal async ValueTask WaitForCreditAsync(CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
-            if (Credit.Wait(0)) return;
+            if (Credit.TryReserve()) return;
             using var wait = CancellationTokenSource.CreateLinkedTokenSource(token, inputEnded);
-            await Credit.WaitAsync(wait.Token).ConfigureAwait(false);
+            await Credit.ReserveAsync(wait.Token).ConfigureAwait(false);
         }
 
         internal ValueTask SendItemAsync(ReadOnlyMemory<byte> item, CancellationToken token)
