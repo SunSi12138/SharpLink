@@ -156,7 +156,8 @@ public sealed partial class NodeV5Tests
             .Listen("in", _ => ValueTask.FromResult<IServerTransportListener>(wire))
             .AllowAnonymous("in").AllowDiscovery("in").UseLimits(limits).Build();
         await using var handle = await server.CreateServiceAsync<INodeV5OutputLifecycle>(service, Expose.On("in"), ct);
-        await using var client = SharpLinkNode.CreateBuilder().Dial("out", () => wire).AllowAnonymous("out").UseLimits(limits).Build();
+        await using var client = SharpLinkNode.CreateBuilder().Dial("out", () => new RecoveryDialer(wire))
+            .AllowAnonymous("out").UseLimits(limits).Build();
         await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
         await using var peer = await client.OpenSessionAsync("out", ct);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);

@@ -2,22 +2,6 @@ namespace SharpLink.IntegrationTests;
 
 public sealed partial class NodeV5Tests
 {
-    // RecoveryWire.DisposeAsync completes the listener's accept queue. Only
-    // the listener owns it. Stopping a dialer must leave the peer running.
-    private sealed class RecoveryDialer(RecoveryWire wire) : IClientTransportFactory
-    {
-        internal readonly TaskCompletionSource Disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        public ValueTask<ITransportConnection> ConnectAsync(CancellationToken cancellationToken = default)
-            => wire.ConnectAsync(cancellationToken);
-
-        public ValueTask DisposeAsync()
-        {
-            Disposed.TrySetResult();
-            return default;
-        }
-    }
-
     private enum CoordinationOutcome { Staged, Weighted, Discarded, Promoted }
 
     // Each peer owns two activated singletons. Hold the leases independently of

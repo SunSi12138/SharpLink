@@ -17,7 +17,8 @@ public sealed partial class NodeV5Tests
             .OnPeerConnected(peer => { wire.Accepted.Writer.TryWrite(peer); return default; })
             .Gateway("local").AllowAnonymous("local")
             .ConfigureRuntime(runtime => runtime.UseTimeProvider(clock)).Build();
-        await using var client = SharpLinkNode.CreateBuilder().Dial("hub", () => wire).AllowAnonymous("hub").Build();
+        await using var client = SharpLinkNode.CreateBuilder().Dial("hub", () => new RecoveryDialer(wire))
+            .AllowAnonymous("hub").Build();
         await using var service = await server.CreateServiceAsync<INodeV5SessionProbe>(new SessionProbe(),
             Expose.On("api", "local"), ct);
         await Task.WhenAll(client.StartAsync(ct), server.StartAsync(ct));
@@ -63,7 +64,8 @@ public sealed partial class NodeV5Tests
             .Authenticate("api", verifier).AllowDiscovery("api")
             .OnPeerConnected(peer => { wire.Accepted.Writer.TryWrite(peer); return default; })
             .ConfigureRuntime(runtime => runtime.UseTimeProvider(clock)).Build();
-        await using var client = SharpLinkNode.CreateBuilder().Dial("hub", () => wire).AllowAnonymous("hub").Build();
+        await using var client = SharpLinkNode.CreateBuilder().Dial("hub", () => new RecoveryDialer(wire))
+            .AllowAnonymous("hub").Build();
         await using var service = await server.CreateServiceAsync<INodeV5SessionProbe>(new SessionProbe(), Expose.On("api"), ct);
         await Task.WhenAll(client.StartAsync(ct), server.StartAsync(ct));
         await using var session = await client.ConnectAsync("hub", ct);
@@ -92,5 +94,8 @@ public sealed partial class NodeV5Tests
         finally { release.Set(); }
         await dispose.WaitAsync(ct);
         Check(server.ProducersDrained.IsCompletedSuccessfully, "The catalog callback leaked its node lease.");
+        Check(!wire.Accepting && server is { State: NodeState.Stopped, Fault: null, RegisteredSessionCount: 0 } &&
+            client is { State: NodeState.Running, Fault: null, RegisteredSessionCount: 0 },
+            "Stopping the listener retained a session or stopped the dialer.");
     }
 }

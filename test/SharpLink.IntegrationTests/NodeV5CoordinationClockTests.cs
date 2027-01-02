@@ -50,7 +50,8 @@ public sealed partial class NodeV5Tests
             .Listen("api", _ => ValueTask.FromResult<IServerTransportListener>(wire))
             .Authenticate("api", verifier)
             .OnPeerConnected(peer => { wire.Accepted.Writer.TryWrite(peer); return default; });
-        var clientBuilder = SharpLinkNode.CreateBuilder().Dial("hub", () => wire).Authenticate("hub", verifier);
+        var clientBuilder = SharpLinkNode.CreateBuilder().Dial("hub", () => new RecoveryDialer(wire))
+            .Authenticate("hub", verifier);
         var clock = new PromotionClock();
         var sender = reverse ? serverBuilder : clientBuilder;
         var receiver = reverse ? clientBuilder : serverBuilder;
@@ -123,7 +124,7 @@ public sealed partial class NodeV5Tests
             .AllowCoordinatedPromotion("api", (_, _, _) => ValueTask.FromResult(approved))
             .OnPeerConnected(peer => { wire.Accepted.Writer.TryWrite(peer); return default; })
             .ConfigureRuntime(b => b.UseTimeProvider(listenerClock)).Build();
-        await using var client = SharpLinkNode.CreateBuilder().Dial("hub", () => wire)
+        await using var client = SharpLinkNode.CreateBuilder().Dial("hub", () => new RecoveryDialer(wire))
             .Authenticate("hub", verifier).ConfigureRuntime(b => b.UseTimeProvider(dialerClock)).Build();
         await using var service = await server.CreateServiceAsync<INodeV5Counter>(new Counter(1), Expose.On("api"), ct);
         await using var callback = await client.CreateServiceAsync<INodeV5Counter>(new Counter(2), Expose.On("hub"), ct);

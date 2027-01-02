@@ -71,11 +71,14 @@ public sealed partial class NodeV5Tests
             SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("peer", expiresAt: DateTimeOffset.MaxValue))));
         await using var server = SharpLinkNode.CreateBuilder()
             .Listen("api", _ => ValueTask.FromResult<IServerTransportListener>(wire))
-            .AllowAnonymous("api").Build();
-        await using var client = SharpLinkNode.CreateBuilder().Dial("hub", () => wire).Authenticate("hub", verifier)
+            .AllowAnonymous("api")
+            .OnPeerConnected(peer => { wire.Accepted.Writer.TryWrite(peer); return default; }).Build();
+        var dialer = new RecoveryDialer(wire);
+        await using var client = SharpLinkNode.CreateBuilder().Dial("hub", () => dialer).Authenticate("hub", verifier)
             .ConfigureRuntime(runtime => runtime.UseTimeProvider(clock)).Build();
         await Task.WhenAll(client.StartAsync(ct), server.StartAsync(ct));
         await using var session = await client.ConnectAsync("hub", ct);
+        await using var incoming = await wire.Accepted.Reader.ReadAsync(ct);
         Check(client.CheckLocalHealth([("hub", null)]) == NodeHealthStage.Ready,
             "The authenticated callback entry was not ready.");
         Task? stopping = null;
@@ -83,6 +86,7 @@ public sealed partial class NodeV5Tests
         Check(client.CheckLocalHealth([("hub", null)]) == NodeHealthStage.Node && stopping != null,
             "A callback session certified readiness while its clock stopped the node.");
         await stopping!.WaitAsync(ct);
+        await dialer.CheckDisconnectAsync(client, session, server, incoming, ct);
     }
 
     [Test]

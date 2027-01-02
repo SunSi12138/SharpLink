@@ -40,8 +40,10 @@ public sealed partial class NodeV5Tests
             SharpLinkAuthenticationResult.Authenticate(identity)));
         await using var server = SharpLinkNode.CreateBuilder()
             .Listen("api", _ => ValueTask.FromResult<IServerTransportListener>(wire))
-            .Authenticate("api", verifier).Build();
-        var builder = SharpLinkNode.CreateBuilder().Dial("hub", () => wire)
+            .Authenticate("api", verifier)
+            .OnPeerConnected(peer => { wire.Accepted.Writer.TryWrite(peer); return default; }).Build();
+        var dialer = new RecoveryDialer(wire);
+        var builder = SharpLinkNode.CreateBuilder().Dial("hub", () => dialer)
             .Authenticate("hub", verifier).ConfigureRuntime(b => b.UseTimeProvider(clock));
         var cold = operation is "exchange" or "timer";
         if (!cold) builder.RequireContract<INodeV5Counter>("hub");
@@ -49,6 +51,7 @@ public sealed partial class NodeV5Tests
         await using var service = await server.CreateServiceAsync<INodeV5Counter>(new Counter(1), Expose.On("api"), ct);
         await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
         await using var peer = await client.OpenSessionAsync("hub", ct);
+        await using var incoming = await wire.Accepted.Reader.ReadAsync(ct);
 
         bool completed = false;
         void Probe()
@@ -107,6 +110,7 @@ public sealed partial class NodeV5Tests
                     // Observe shutdown even if the assertion about session reuse fails.
                     if (closing != null) await closing.WaitAsync(ct);
                 }
+                await dialer.CheckDisconnectAsync(client, peer, server, incoming, ct, stopped: operation == "stop");
                 return;
             }
             Check(await client.ConnectAsync("hub", ct) == peer, "The required binding lost its session.");

@@ -127,7 +127,7 @@ public sealed partial class NodeV5Tests
         var wire = new RecoveryWire();
         var listener = SharpLinkNode.CreateBuilder().Listen("in", _ => ValueTask.FromResult<IServerTransportListener>(wire))
             .AllowAnonymous("in").OnPeerConnected(peer => { wire.Accepted.Writer.TryWrite(peer); return default; });
-        var dialer = SharpLinkNode.CreateBuilder().Dial("out", () => wire).AllowAnonymous("out");
+        var dialer = SharpLinkNode.CreateBuilder().Dial("out", () => new RecoveryDialer(wire)).AllowAnonymous("out");
         (incoming ? listener : dialer).ConfigureRuntime(b => b.UseTimeProvider(clock))
             .Dial("probe", () => new RollbackDialer(() => default)).AllowAnonymous("probe")
             .UseLimits(new() { MaxHandshakes = 1, MaxSessions = 2 });

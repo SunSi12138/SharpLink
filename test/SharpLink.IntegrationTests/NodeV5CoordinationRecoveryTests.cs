@@ -7,11 +7,42 @@ namespace SharpLink.IntegrationTests;
 
 public sealed partial class NodeV5Tests
 {
+    // RecoveryWire.DisposeAsync completes the listener's accept queue. Only
+    // the listener owns it. Stopping a dialer must leave the peer running.
+    private sealed class RecoveryDialer(RecoveryWire wire) : IClientTransportFactory
+    {
+        internal readonly TaskCompletionSource Disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public ValueTask<ITransportConnection> ConnectAsync(CancellationToken cancellationToken = default)
+            => wire.ConnectAsync(cancellationToken);
+
+        internal async Task CheckDisconnectAsync(SharpLinkNode client, PeerSession outgoing,
+            SharpLinkNode server, PeerSession incoming, CancellationToken ct, bool stopped = true)
+        {
+            // Zero grace can return before the dialer is released. GoAway
+            // closes the pair of sessions but retains both endpoints.
+            if (stopped) await Disposed.Task.WaitAsync(ct);
+            await Task.WhenAll(outgoing.Completion, incoming.Completion).WaitAsync(ct);
+            Check(Disposed.Task.IsCompleted == stopped && client.Fault == null &&
+                client.State == (stopped ? NodeState.Stopped : NodeState.Running) && client.RegisteredSessionCount == 0,
+                "The dialer did not distinguish session drain from node stop.");
+            Check(wire.Accepting && server is { State: NodeState.Running, Fault: null, RegisteredSessionCount: 0 },
+                "Disconnecting the dialer stopped the listener or retained the closed session.");
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            Disposed.TrySetResult();
+            return default;
+        }
+    }
+
     // Connect two real sessions. Drop a complete outbound control before
     // the other end can observe any of it, without editing node state.
-    private sealed class RecoveryWire : IClientTransportFactory, IServerTransportListener
+    private sealed class RecoveryWire : IServerTransportListener
     {
         private readonly Channel<ITransportConnection> _waiting = Channel.CreateUnbounded<ITransportConnection>();
+        internal bool Accepting => !_waiting.Reader.Completion.IsCompleted;
         internal readonly Channel<PeerSession> Accepted = Channel.CreateUnbounded<PeerSession>();
         internal int DropOperation, Checks, Dropped;
         internal byte Initiator;
@@ -23,7 +54,7 @@ public sealed partial class NodeV5Tests
         public ValueTask<ITransportConnection> AcceptAsync(CancellationToken cancellationToken = default)
             => _waiting.Reader.ReadAsync(cancellationToken);
 
-        public ValueTask<ITransportConnection> ConnectAsync(CancellationToken cancellationToken = default)
+        internal ValueTask<ITransportConnection> ConnectAsync(CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var toListener = new Pipe();
@@ -132,7 +163,7 @@ public sealed partial class NodeV5Tests
             .Listen("api", _ => ValueTask.FromResult<IServerTransportListener>(wire))
             .Authenticate("api", verifier)
             .OnPeerConnected(peer => { wire.Accepted.Writer.TryWrite(peer); return default; });
-        var clientBuilder = SharpLinkNode.CreateBuilder().Dial("hub", () => wire)
+        var clientBuilder = SharpLinkNode.CreateBuilder().Dial("hub", () => new RecoveryDialer(wire))
             .Authenticate("hub", verifier);
         var timeout = TimeSpan.FromSeconds(2);
         if (clock != null)

@@ -23,7 +23,7 @@ public sealed partial class NodeV5Tests
             .Authenticate("api", verifier).Gateway("local").AllowAnonymous("local").AllowDiscovery("api", "local")
             .OnPeerConnected(peer => { wire.Accepted.Writer.TryWrite(peer); return default; })
             .ConfigureRuntime(b => b.UseTimeProvider(clock)).Build();
-        var builder = SharpLinkNode.CreateBuilder().Dial("hub", () => wire)
+        var builder = SharpLinkNode.CreateBuilder().Dial("hub", () => new RecoveryDialer(wire))
             .Authenticate("hub", verifier).ConfigureRuntime(b => b.UseTimeProvider(clock));
         if (operation == "required") builder.RequireContract<INodeV5Counter>("hub");
         await using var client = builder.Build();
@@ -71,7 +71,8 @@ public sealed partial class NodeV5Tests
             .Authenticate("api", verifier).Gateway("local").AllowAnonymous("local").AllowDiscovery("api", "local")
             .OnPeerConnected(peer => { wire.Accepted.Writer.TryWrite(peer); return default; })
             .ConfigureRuntime(b => b.UseTimeProvider(listenerClock)).Build();
-        await using var client = SharpLinkNode.CreateBuilder().Dial("hub", () => wire)
+        var dialer = new RecoveryDialer(wire);
+        await using var client = SharpLinkNode.CreateBuilder().Dial("hub", () => dialer)
             .Authenticate("hub", verifier).ConfigureRuntime(b => b.UseTimeProvider(dialerClock)).Build();
         await using var service = await server.CreateServiceAsync<INodeV5Counter>(new Counter(1), Expose.On("api"), ct);
         await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
@@ -97,5 +98,6 @@ public sealed partial class NodeV5Tests
         dialerClock.OnUtcNow = () => stop = client.StopAsync(TimeSpan.Zero, ct);
         Check(client.Peers.Sessions.Count == 0, "A draining node still advertised a peer.");
         await stop!.WaitAsync(ct);
+        await dialer.CheckDisconnectAsync(client, outgoing, server, incoming, ct);
     }
 }
