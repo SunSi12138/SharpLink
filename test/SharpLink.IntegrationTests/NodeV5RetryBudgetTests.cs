@@ -78,10 +78,11 @@ public sealed partial class NodeV5Tests
 
         // The body fits the negotiated payload but exceeds the local request lane.
         // Both attempts fail inside OpenCall, before a writer owns the request.
-        // Read the W3C identifiers in the listener. After disposal, a lazily
-        // formatted ParentId can lose the sampled parent's trace flags.
-        var parents = new ConcurrentDictionary<Activity, string?>();
-        using var samples = new FailureSamples(activity => parents.TryAdd(activity, activity.ParentId));
+        // Read the complete W3C identifiers at the same point as an exporter.
+        // Keep these values for a second check after both spans have stopped.
+        var ids = new ConcurrentDictionary<Activity, (string? Parent, string? Id)>();
+        using var samples = new FailureSamples(activity =>
+            ids.TryAdd(activity, (activity.ParentId, activity.Id)));
         clock.ObserveAttempts = true;
         var pending = proxy.Service.Read(new byte[1024], ct).AsTask();
         await Task.WhenAny(pending, clock.BackoffArmed.Task).WaitAsync(ct);
@@ -96,9 +97,17 @@ public sealed partial class NodeV5Tests
             CheckFailureEvent(attempts[i], SharpLinkErrorCode.ResourceExhausted, "Queue", "framework", false,
                 SharpLinkErrorDetails.ResourceExhausted.SendQueueCapacity, number: i + 1, submitted: false);
             var attempt = attempts[i];
-            Check(parents[attempt] == logical.Id && attempt.ParentId == logical.Id &&
-                ReferenceEquals(attempt.Parent, logical) && attempt.TraceId == logical.TraceId &&
-                attempt.ParentSpanId == logical.SpanId, $"Attempt {i + 1} lost the logical call as its parent.");
+            var stopped = ids[attempt];
+            var parent = ids[logical];
+            Check(stopped.Parent != null && stopped.Parent == parent.Id &&
+                stopped.Id != null && stopped.Id == attempt.Id && parent.Id == logical.Id &&
+                attempt.ParentId == logical.Id && ReferenceEquals(attempt.Parent, logical) &&
+                attempt.TraceId == logical.TraceId && attempt.ParentSpanId == logical.SpanId,
+                $"Attempt {i + 1} lost the logical call as its parent. " +
+                $"At stop: {stopped.Parent} vs {parent.Id}, id {stopped.Id}. " +
+                $"After stop: {attempt.ParentId} vs {logical.Id}, id {attempt.Id}. " +
+                $"Same object: {ReferenceEquals(attempt.Parent, logical)}, " +
+                $"trace: {attempt.TraceId == logical.TraceId}, span: {attempt.ParentSpanId == logical.SpanId}.");
         }
     }
 
