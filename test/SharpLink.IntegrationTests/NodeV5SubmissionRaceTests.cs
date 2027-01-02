@@ -266,8 +266,15 @@ public sealed partial class NodeV5Tests
             var source = expire ? "deadline" : "caller";
             CheckFailureEvent(samples.Calls.Single(), code, "Queue", source, false, submitted: false);
             var change = await node.ReplaceInterceptorsAsync([], outbound: true);
-            await change.Retirement.WaitAsync(ct);
+            // The attempt must finish before the callback exits. The displaced
+            // interceptor still owns that callback, even after queue withdrawal.
+            var retired = change.Retirement.WaitAsync(ct);
+            while (samples.Attempts.Length == 0) await Task.Delay(1, ct);
             CheckFailureEvent(samples.Attempts.Single(), code, "Queue", source, false, submitted: false);
+            Check(!retired.IsCompleted && !change.Retirement.ReferencesReleased,
+                "The blocked cancellation callback lost its interceptor lease.");
+            release.Set();
+            await retired;
         }
         finally
         {
