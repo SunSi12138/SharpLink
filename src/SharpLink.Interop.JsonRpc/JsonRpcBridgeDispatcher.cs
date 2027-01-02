@@ -101,7 +101,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
             Register(schema, bytes, method => async (call, request, stream) =>
             {
                 var lease = (RpcServiceCall<TContract>)call.NodeLease!;
-                using var execution = new DeadlineCancellation(Timeout.InfiniteTimeSpan, TimeProvider.System, call.Token);
+                using var execution = call.BeginService();
                 call.NodeLease = null; // The physical execution owns it, including a detached timeout.
                 try
                 {
@@ -115,7 +115,11 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
                         execution.Token, in entry).ConfigureAwait(false);
                     return output.WrittenMemory;
                 }
-                finally { await lease.ReleaseGatewayAsync(execution).ConfigureAwait(false); }
+                finally
+                {
+                    call.EndService(execution);
+                    await lease.ReleaseGatewayAsync(execution).ConfigureAwait(false);
+                }
             });
             foreach (var method in schema.Methods)
             {

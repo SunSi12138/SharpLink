@@ -308,9 +308,10 @@ public sealed partial class JsonRpcBridgeDispatcher
         }
     }
 
-    internal sealed class Call : IDisposable, IGatewayHealthObserver
+    internal sealed class Call : IDisposable, IGatewayHealthObserver, ICallCancellationObserver
     {
         private readonly DeadlineCancellation _deadline;
+        private DeadlineCancellation? _service;
         private readonly bool _expiresFirst;
         private Task? _execution;
         private ResponseMetadataSlot? _responseMetadata;
@@ -361,8 +362,30 @@ public sealed partial class JsonRpcBridgeDispatcher
         {
             Context = context;
             _expiresFirst = expiresFirst;
-            _deadline = new(budget, TimeProvider.System, transport, separateWait: true);
+            _deadline = new(budget, TimeProvider.System, transport, separateWait: true, observer: this);
             Token = _deadline.Token;
+        }
+
+        // Publish the service's cancellation before releasing the private
+        // terminal waiter. Application callbacks on either token run separately.
+        void ICallCancellationObserver.OnCancellation(DeadlineCancellation reason)
+            => Volatile.Read(ref _service)?.Stop();
+
+        internal DeadlineCancellation BeginService()
+        {
+            var service = new DeadlineCancellation(Timeout.InfiniteTimeSpan, TimeProvider.System, default);
+            Interlocked.Exchange(ref _service, service);
+            if (_deadline.IsSignalled) service.Stop();
+            return service;
+        }
+
+        internal void EndService(DeadlineCancellation service)
+        {
+            // A concurrent parent may already have reserved cancellation, but
+            // not yet notified the observer. Join its decision before releasing
+            // the lease. A later cancellation no longer owns this service.
+            Interlocked.Exchange(ref _service, null);
+            if (_deadline.IsSignalled) service.Stop();
         }
 
         internal RpcGeneratedEntryDeadline CreateGeneratedEntry(in RpcGeneratedPreparedMethod method, int metadataLimit)

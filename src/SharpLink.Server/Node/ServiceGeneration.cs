@@ -337,7 +337,7 @@ internal sealed class RpcServiceCall<T>(SharpLinkNode node) : IAsyncDisposable
 
     internal ValueTask ReleaseGatewayAsync(DeadlineCancellation execution)
     {
-        if (!execution.DetachGatewayCaller()) return DisposeAsync();
+        if (!execution.HasPendingCallbacks) return DisposeAsync();
         // Admission attached the pipeline to the gateway's parent deadline.
         // The child can outlive the response and its parent's release.
         if (_pipeline.Chain != null) execution.HoldPipeline(_pipeline);
