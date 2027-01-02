@@ -180,6 +180,11 @@ internal static partial class Program
         }
         var bytes = new byte[checked((int)file.Length)];
         await file.ReadExactlyAsync(bytes, ct);
+        return DecodeSchema(bytes);
+    }
+
+    private static SharpLinkContractSchema DecodeSchema(ReadOnlySpan<byte> bytes)
+    {
         try { return SharpLinkSchemaCodec.Decode(bytes); }
         catch (SharpLinkException error)
         {

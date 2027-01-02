@@ -56,8 +56,17 @@ internal static partial class Program
             var assembly = new ContractSource.AssemblySource(selected.AssemblyHash);
             foreach (var entry in entries.Where(e => e.AssemblyHash == selected.AssemblyHash).OrderBy(e => e.ContractId))
             {
-                var document = await FetchAsync(client, entry, ct);
-                assembly.Add(Decode(document));
+                try
+                {
+                    var document = await FetchAsync(client, entry, ct);
+                    assembly.Add(Decode(document));
+                }
+                catch (Exception error) when (error is InvalidDataException or SharpLinkException)
+                {
+                    // A missing or inconsistent document cannot identify itself. Use the requested entry.
+                    error.Data["ContractId"] ??= entry.ContractId;
+                    throw;
+                }
             }
             await WriteAsync(assembly.Finish(), options, output, ct);
             return;
@@ -91,17 +100,18 @@ internal static partial class Program
 
     private static SharpLinkContractSchema Decode(SharpLinkSchemaDocument document)
     {
-        var schema = SharpLinkSchemaCodec.Decode(document.Utf8Json.Span);
+        var schema = DecodeSchema(document.Utf8Json.Span);
         var name = schema.Namespace.Length == 0 ? schema.ContractName : schema.Namespace + "." + schema.ContractName;
-        if (document.Entry.ContractId != schema.ContractId || document.Entry.ContractName != name)
-            throw new InvalidDataException("The document does not match its discovery entry.");
+        if (document.Entry.ContractId != schema.ContractId)
+            throw Mismatch("contractId");
+        if (document.Entry.ContractName != name)
+            throw Mismatch("contractName");
         if (document.Entry.AssemblyHash.IsEmpty || document.Entry.AssemblyHash != schema.AssemblyHash)
-        {
-            var error = new InvalidDataException("The document owner does not match its discovery entry.");
-            error.Data["SchemaPath"] = "assemblyHash";
-            throw error;
-        }
+            throw Mismatch("assemblyHash");
         return schema;
+
+        static InvalidDataException Mismatch(string path)
+            => new("The document does not match its discovery entry.") { Data = { ["SchemaPath"] = path } };
     }
 
     private static async Task InvokeAsync(
