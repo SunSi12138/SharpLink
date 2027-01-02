@@ -51,6 +51,8 @@ internal static partial class Program
                 ?? throw new SharpLinkException(SharpLinkErrorCode.NotFound, "No visible contract with this ID.");
         if (options.Assembly)
         {
+            if (options.Verbose)
+                await error.WriteLineAsync($"Contract {selected.ContractId} owner {selected.AssemblyHash}");
             var assembly = new ContractSource.AssemblySource(selected.AssemblyHash);
             foreach (var entry in entries.Where(e => e.AssemblyHash == selected.AssemblyHash).OrderBy(e => e.ContractId))
             {

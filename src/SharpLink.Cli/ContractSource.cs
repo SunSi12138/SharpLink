@@ -69,14 +69,18 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
         EndNamespace(indent);
 
         // Resolve the graph from methods only. Never emit additional, unreachable declarations.
-        Require(_arguments.Count + _payloads.Keys.Union(_packed.Keys).Count() == schema.Types.Count, "Unreferenced schema types.");
+        for (var index = 0; index < schema.Types.Count; index++)
+            Require(_arguments.Contains(index) || _payloads.ContainsKey(index) || _packed.ContainsKey(index),
+                "Unreferenced schema types.", $"types[{index}]");
         foreach (var pair in _payloads.OrderBy(p => p.Key))
         {
             var type = schema.Types[pair.Key];
-            if (type.Kind is K.GeneratedClass or K.GeneratedStruct or K.Enum or K.Struct)
+            if (type.Kind is not (K.GeneratedClass or K.GeneratedStruct or K.Enum or K.Struct))
+                continue;
+            if (type.Kind == K.Enum && _enumDeclarations[type.Name].Index != pair.Key)
+                continue;
+            try
             {
-                if (type.Kind == K.Enum && _enumDeclarations[type.Name].Index != pair.Key)
-                    continue;
                 var start = _source.Length;
                 if (type.Kind == K.Enum)
                     WriteEnumeration(type);
@@ -87,6 +91,11 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
                 if (assembly is not null && assembly.AlreadyDeclared(type.Name,
                     _source.ToString(start, _source.Length - start)))
                     _source.Length = start;
+            }
+            catch (InvalidDataException error)
+            {
+                error.Data["SchemaPath"] ??= $"types[{pair.Key}]";
+                throw;
             }
         }
         return _source.ToString();
@@ -238,8 +247,16 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
 
     private void Line(string text = "")
     {
-        Require(text.Length < MaxSourceLength - _source.Length, "Generated contract exceeds 1 MiB.");
+        if (text.Length >= MaxSourceLength - _source.Length)
+            throw SourceLimit("Generated contract exceeds 1 MiB.");
         _source.Append(text).Append('\n');
+    }
+
+    private static InvalidDataException SourceLimit(string message)
+    {
+        var error = new InvalidDataException(message);
+        error.Data["MaxSourceLength"] = MaxSourceLength;
+        return error;
     }
 
     private string BeginNamespace(string ns)

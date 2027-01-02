@@ -31,7 +31,7 @@ sharplink pull --schema schema.json --output Calculator.cs
 
 `list` 输出 JSON 数组，其中 `contractId` 为十进制字符串，避免 JavaScript 丢失 64 位整数精度。后续命令接受完整契约名、唯一短名或该 ID。已知非零 ID 时，`get`、单契约 `pull` 和 `call` 直接查询该契约。即使完整目录超过服务端的 `MaxSchemaListBytes`，已授权的单份查询仍然可用。`pull --assembly` 始终需要完整目录。`get` 输出经过校验的 UTF-8 JSON，保留 64 位数字的精度。离线拉取可直接读取该文件。
 
-CLI 通过 5.0 Node 连接 Protocol v4，使用空的本地契约目录。解释执行复用 Schema 客户端的解析、投影与指纹校验。命令不发布本地服务。远端授权可以在获取文档后变化，绑定与调用仍会重新检查权限。
+CLI 通过 5.0 Node 连接 Protocol v4，使用空的本地契约目录。解释执行复用 Schema 客户端的解析、投影与指纹校验。匿名连接和凭据连接都只允许 CLI 发起调用，不接受反向调用，也不发布本地服务。远端授权可以在获取文档后变化，绑定与调用仍会重新检查权限。
 
 ## 连接严格可移植端点
 
@@ -59,6 +59,8 @@ sharplink pull 127.0.0.1:5050 Shop.ICalculator --assembly --auth-env SL_TOKEN --
 审查并提交生成的 `.cs` 文件。将文件放入引用同版本 `SharpLink.Sdk` 的独立契约项目，设置 `AssemblyName` 与文件头中的原程序集名一致，再通过正常的 `dotnet build` 生成代理和编解码器。生成的接口不主动开启自省。工具统一使用 `ValueTask` 表达非流式异步返回值，保留方法的取消、幂等、单向和超时语义。服务端上下文注入参数不属于请求载荷。
 
 当前支持 ASCII 标识符、常规整数和浮点数、布尔值、字符串、Guid、DateTime、[PortableTimestamp 和 PortableUuid](portable-scalars.md)、具有完整声明的整数枚举、可空值、数组、List、Memory、ReadOnlyMemory、ImmutableArray、字符串键字典及带编号字段的原生 DTO。对不能证实布局一致的类型会停止生成，包括缺少枚举成员定义的枚举、不透明的 SharpPack 格式化器、联合类型、自定义编解码器和直接内存布局。默认限制为每份 Schema 256 KiB，生成源码合计 1 MiB。
+
+使用 `pull --assembly --verbose` 时，标准错误会显示所选契约 ID 和程序集指纹。合并失败时，按错误中的契约 ID 查找对应的 Schema。例如，`Check types[3].` 指向该文档的第四个类型，`Check $.` 配合源码上限提示表示加入该文档会使源码总量超限。若最终指纹不匹配，`Check assemblyHash.` 提示检查是否有未公开的契约或版本变化。
 
 参数名可以使用 `file`、`record`、`required` 等 C# 上下文关键字。`pull` 会把这些普通参数和流参数写成 `@file`、`@record`、`@required`，Schema 中的原名保持不变。其他不支持的标识符仍会使生成失败。
 

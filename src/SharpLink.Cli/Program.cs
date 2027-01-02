@@ -104,6 +104,10 @@ internal static partial class Program
                 message += $" ({rpc.Code})";
             if (failure.Data["SchemaPath"] is string path)
                 message += $" Check {path}.";
+            if (failure.Data["ContractId"] is long contractId)
+                message += $" Contract {contractId.ToString(CultureInfo.InvariantCulture)}.";
+            if (failure.Data["MaxSourceLength"] is int sourceLimit)
+                message += $" Source limit is {sourceLimit} bytes.";
             if (failure.Data["MaxSchemaBytes"] is int limit)
                 message += $" Schema limit is {limit} bytes.";
             // Transport, JSON and file exceptions may contain secrets, peer text or local paths.
@@ -142,6 +146,7 @@ internal static partial class Program
         var endpoint = options.Endpoint!;
         var builder = SharpLinkNode.CreateBuilder()
             .UseGeneratedManifests([])
+            .OutboundOnly("target")
             .UseLimits(new NodeLimits
             {
                 HandshakeTimeout = TimeSpan.FromSeconds(options.Timeout),
