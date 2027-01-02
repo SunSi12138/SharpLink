@@ -148,4 +148,115 @@ public sealed partial class NodeV5Tests
             finish.TrySetResult();
         }
     }
+
+    [Test, NotInParallel]
+    [Arguments(false, true)]
+    [Arguments(true, true)]
+    [Arguments(true, false)]
+    public async Task RoutedRejectionEndsBeforeItsObserverAndDoesNotDelayDrain(bool deferred, bool sampled)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = guard.Token;
+        var pipe = "n5-rejection-" + Guid.NewGuid().ToString("N");
+        var clock = new InboundClock();
+        var read = new ObservedRead();
+        await using var server = SharpLinkNode.CreateBuilder().ListenPipe("api", pipe).AllowAnonymous("api")
+            .UseLimits(new() { MaxCompressedBytes = deferred ? 1024 : 1 })
+            .ConfigureRuntime(b =>
+            {
+                if (deferred) b.UseTimeProvider(clock);
+                b.Configure(o => o.Compression.Providers.Add(new TestCompressionProvider()));
+            }).Build();
+        await using var client = SharpLinkNode.CreateBuilder().DialPipe("dial", pipe).AllowAnonymous("dial")
+            .ConfigureRuntime(b => b.Configure(o => o.Compression.Providers.Add(new TestCompressionProvider()))).Build();
+        await using var service = await server.CreateServiceAsync<IObservedRead>(read, Expose.On("api"), ct);
+        await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
+        await using var peer = await client.OpenSessionAsync("dial", ct);
+        var proxy = peer.GetProxy<IObservedRead>();
+        var data = Enumerable.Repeat((byte)42, 4096).ToArray();
+        var ambient = new AsyncLocal<object?>();
+        var arming = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var fail = new ManualResetEventSlim();
+        clock.OnTimer = () =>
+        {
+            ambient.Value = new object();
+            arming.TrySetResult();
+            fail.Wait(ct);
+            throw new InvalidOperationException("Cannot arm inbound deadline.");
+        };
+
+        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var resume = new ManualResetEventSlim();
+        void Pause()
+        {
+            blocked.TrySetResult();
+            resume.Wait(ct);
+        }
+        var stopped = new TaskCompletionSource<Activity>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source == NodeTelemetry.ActivitySource,
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStarted = span => { if (span.Kind == ActivityKind.Server) Pause(); },
+            ActivityStopped = span => { if (span.Kind == ActivityKind.Server) stopped.TrySetResult(span); }
+        };
+        if (sampled) ActivitySource.AddActivityListener(listener);
+        var duration = new TaskCompletionSource<(double Seconds, bool Leaked)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var meter = new MeterListener
+        {
+            InstrumentPublished = static (instrument, owner) =>
+            {
+                if (instrument.Meter.Name == "SharpLink" && instrument.Name == "rpc.duration")
+                    owner.EnableMeasurementEvents(instrument);
+            }
+        };
+        meter.SetMeasurementEventCallback<double>((_, seconds, tags, _) =>
+        {
+            foreach (var tag in tags)
+                if (tag.Key == "rpc.direction" && tag.Value is "inbound")
+                {
+                    if (!sampled) Pause();
+                    duration.TrySetResult((seconds, ambient.Value != null));
+                }
+        });
+        meter.Start();
+
+        var code = deferred ? SharpLinkErrorCode.RemoteError : SharpLinkErrorCode.ResourceExhausted;
+        var lower = TimeSpan.Zero;
+        TimeSpan upper;
+        try
+        {
+            var start = Stopwatch.GetTimestamp();
+            var call = ExpectAsync<SharpLinkException>(() => proxy.Read(data, ct).AsTask(), e => e.Code == code);
+            if (deferred)
+            {
+                await arming.Task.WaitAsync(ct);
+                var inside = Stopwatch.GetTimestamp();
+                await Task.Delay(50, ct);
+                lower = Stopwatch.GetElapsedTime(inside);
+                fail.Set();
+            }
+            await call.WaitAsync(ct);
+            upper = Stopwatch.GetElapsedTime(start);
+            await blocked.Task.WaitAsync(ct);
+            Check(await peer.SetResponseCompressionAsync(false, ct) == 1, "The observer blocked the reader.");
+            await peer.InitiateGoAwayAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            // Bound the real call by the caller's elapsed time. Even a slow
+            // machine spends longer than that interval inside ActivityStarted.
+            if (sampled) await Task.Delay(upper + TimeSpan.FromMilliseconds(5), ct);
+        }
+        finally
+        {
+            fail.Set();
+            resume.Set();
+        }
+        var result = await duration.Task.WaitAsync(ct);
+        Check(result.Seconds >= lower.TotalSeconds && result.Seconds <= upper.TotalSeconds,
+            $"Expected duration in [{lower}, {upper}], got {result.Seconds} seconds.");
+        Check(!result.Leaked && read.Executions == 0 && server.CompressionSnapshot == default,
+            "Rejection retained the clock context, executed the service or leaked input.");
+        if (sampled)
+            CheckFailureEvent(await stopped.Task.WaitAsync(ct), code, deferred ? "Admission" : "Decode",
+                "framework", false, deferred ? 0 : SharpLinkErrorDetails.ResourceExhausted.ServerRetainedCompressedBytes);
+    }
 }
