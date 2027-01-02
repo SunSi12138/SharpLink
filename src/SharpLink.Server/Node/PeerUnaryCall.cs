@@ -131,6 +131,9 @@ public sealed partial class PeerSession
                 error = new TaskCanceledException(null, null, caller);
             else if (_session._closed.IsCancellationRequested) error = Disconnected();
             else error = new TaskCanceledException(null, null, reason.Token);
+            // Publish the selected cause before resuming the reply waiter.
+            // A later disconnect or caller cancellation cannot reclassify it.
+            _failure = error;
             _reply.SetException(error);
         }
 
