@@ -147,6 +147,27 @@ internal sealed partial class PeerChannel
     {
         private int _owners = 1;
         private IRpcClientStreamWriter _inner = null!;
+        private DeadlineCancellation? _messages;
+
+        // A peer may close its inputs while response stages are still
+        // entitled to a successful result. Only request hooks need this
+        // separate signal. The original call still owns the sole deadline.
+        internal SharpLinkUnaryCallContext MessageContext(SharpLinkUnaryCallContext context)
+        {
+            var stop = new DeadlineCancellation(Timeout.InfiniteTimeSpan, context.Call.Clock!, default);
+            stop.HoldPipeline(pipeline);
+            Interlocked.Exchange(ref _messages, stop);
+            // Pair publication with the budget's cancellation observer.
+            if (context.CancellationToken.IsCancellationRequested) stop.Stop();
+            return new(context.Method, context.Call, stop.Token) { DeadlineSink = context.DeadlineSink };
+        }
+
+        internal void StopMessages() => Volatile.Read(ref _messages)?.Stop();
+
+        internal void StopRemainingInputs()
+        {
+            if (Volatile.Read(ref _owners) > 1) StopMessages();
+        }
 
         internal TrackedInputs Attach(IRpcClientStreamWriter inner)
         {
@@ -157,13 +178,25 @@ internal sealed partial class PeerChannel
         public async ValueTask WriteAsync(IRpcClientStreamSink sink, long requestId, CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref _owners);
-            try { await _inner.WriteAsync(sink, requestId, cancellationToken).ConfigureAwait(false); }
-            finally { Leave(); }
+            CancellationTokenRegistration registration = default;
+            try
+            {
+                if (_messages != null)
+                    registration = cancellationToken.UnsafeRegister(static state => ((DeadlineCancellation)state!).Stop(), _messages);
+                await _inner.WriteAsync(sink, requestId, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                registration.Unregister();
+                Leave();
+            }
         }
 
         internal void Leave()
         {
-            if (Interlocked.Decrement(ref _owners) == 0) pipeline.Leave(true);
+            if (Interlocked.Decrement(ref _owners) != 0) return;
+            _messages?.Dispose();
+            pipeline.Leave(true);
         }
     }
 
@@ -186,10 +219,10 @@ internal sealed partial class PeerChannel
 
     // Only the terminal knows which metadata the last Around stage forwarded.
     // Keep the transport's private observation off the item context.
-    private static TStreams InterceptInputs<TStreams>(TStreams streams, NodePipeline pipeline,
+    private static TStreams InterceptInputs<TStreams>(TStreams streams, NodePipeline pipeline, TrackedInputs? upload,
         SharpLinkUnaryCallContext context, SharpLinkMetadata? headers) where TStreams : struct, IRpcClientStreamWriter
-        => context.Method.HasClientStreams && pipeline.Chain is { HasRequestMessages: true } chain
-            ? streams.WithRequestInterceptors<TStreams>(chain, context.WithMetadata(headers?.RequestOnly))
+        => upload != null && pipeline.Chain is { HasRequestMessages: true } chain
+            ? streams.WithRequestInterceptors<TStreams>(chain, upload.MessageContext(context.WithMetadata(headers?.RequestOnly)))
             : streams;
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
@@ -242,7 +275,7 @@ internal sealed partial class PeerChannel
             budget.Check();
             try
             {
-                var inputs = InterceptInputs(streams, pipeline, context, headers);
+                var inputs = InterceptInputs(streams, pipeline, budget.Upload, context, headers);
                 var pending = SendScalarAsync(method, deadline, value, codec, response, inputs, headers, budget.Token,
                     budget.Upload, trace, budget);
                 return trace?.Failure is { } progress && !pending.IsCompletedSuccessfully
@@ -436,7 +469,7 @@ internal sealed partial class PeerChannel
                     progress?.NextFailed(error);
                     throw;
                 }
-                var inputs = InterceptInputs(streams, pipeline, context, headers);
+                var inputs = InterceptInputs(streams, pipeline, budget.Upload, context, headers);
                 var source = StreamAsync(method, deadline, encoded, response,
                     budget.Upload?.Attach(inputs), headers, trace, owner, default);
                 // The stream is lazy. Control returns to the interceptor until
@@ -493,7 +526,10 @@ internal sealed class InterceptorBudget : ICallCancellationObserver
     // attempt before signalling the private waiter. Only this physical call
     // can be withdrawn, even if its cleanup overlaps a subsequent retry.
     void ICallCancellationObserver.OnCancellation(DeadlineCancellation reason)
-        => Volatile.Read(ref _attempt)?.Withdraw();
+    {
+        Volatile.Read(ref _attempt)?.Withdraw();
+        Upload?.StopMessages();
+    }
 
     internal void ObserveAttempt(IQueuedAttempt attempt) => Interlocked.Exchange(ref _attempt, attempt);
     internal void ForgetAttempt(IQueuedAttempt attempt) => Interlocked.CompareExchange(ref _attempt, null, attempt);
@@ -611,6 +647,9 @@ internal sealed class InterceptorBudget : ICallCancellationObserver
     {
         _pending = null;
         if (_deadline.Source is ForeignParentDeadline parent) parent.StopObserving();
+        // The upload token may still be running other registrations. Signal
+        // a live input hook directly before detaching the logical budget.
+        Upload?.StopRemainingInputs();
         _stop.Dispose();
         pipeline.UntrackBudget(_stop);
         if (Upload != null) Upload.Leave();
