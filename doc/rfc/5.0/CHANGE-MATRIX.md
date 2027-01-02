@@ -1,6 +1,6 @@
 # RFC-512　配置写入屏障验收矩阵
 
-按 [RFC-512「验收」](./RFC-512-control-plane.md#验收) 和 [5.0 Server 公开接口](../../../eng/public-api/5.0.0/SharpLink.Server.api.txt) 逐项核对。**本表仅索引测试源码，未核实同版发现、执行和通过情况。** 新增分阶段用例按 `3a2157ef` 核对。补充断言沿用 `5de7e634` 基线，其中 P1、P2、I1、I2 另按 `cb9a5d1e` 核对。签收还需同一候选版本的逐例报告，参见[验收证据索引](./TEST-EVIDENCE.md)。
+按 [RFC-512「验收」](./RFC-512-control-plane.md#验收) 和 [5.0 Server 公开接口](../../../eng/public-api/5.0.0/SharpLink.Server.api.txt) 逐项核对。Linux 的首批逐例复核见下文。签收仍需按最终候选提交单独核对，参见[验收证据索引](./TEST-EVIDENCE.md)。
 
 ## 读表和复测
 
@@ -82,7 +82,7 @@
 
 ## 方法与断言索引
 
-以下新增方法位于 [SharpLink.IntegrationTests](../../../test/SharpLink.IntegrationTests/) 的 `NodeV5Tests`。表内组数按源码参数静态展开，合计 **2,227 组**，其中组写入按未标注的布尔参数展开两值，策略不含 P1、P2 原有的 6 组。发现清单、用例标识及执行结果均待同版报告核实。编号在多格出现时按方法与参数去重。
+以下新增方法位于 [SharpLink.IntegrationTests](../../../test/SharpLink.IntegrationTests/) 的 `NodeV5Tests`。表内组数按源码参数静态展开，合计 **2,227 组**，其中组写入按未标注的布尔参数展开两值，策略不含 P1、P2 原有的 6 组。编号在多格出现时按方法与参数去重。S17、R14、R15、P6 和 P7 共 120 组在 `3a2157ef` 已有源码，随后补录到索引。
 
 - `useTry/viaTry/tryWrite` 取 `false/true` 分别对应直接及 Try。`stamp/number/implicit` 依次为完整、数字和省略条件，G7–G9 用 `omitted` 表示省略，可空数字参数传 `null`。A 省略条件时，提交后到来的同修订 B 仍须显式使用旧条件。
 - `race/interruption/interference` 取 `stop/writer/cancel`，策略把写者记作 `compete`，拦截器分 `same/opposite`，会话另有 `replay`。阶段通常依次为 `before/prepared/published/draining`，G6–G10 用 `committed` 表示交换后，G8–G10 和 T12、T13 用 `drain` 表示排空中。即时核对用 `immediate`，其他取值见下表。
@@ -133,7 +133,7 @@ R14、R15 每项均为 `group=false/true` × `phase=before/gate/published/immedi
 | T11 | [`TargetWritersDiscardSupersededSnapshotsBeforePublication`](../../../test/SharpLink.IntegrationTests/NodeV5TargetChangeBarrierTests.cs) | 96 | `prepared` 在替换或刷新复制端点时暂停，撤回在取锁前。核复制及解析次数、原快照、源修订、赢家回执。准备前省略条件且 B 先撤回并同名重建时，原句柄不能改写新所有者，重复撤回复用旧回执。 |
 | T12 | [`TargetPublicationRetainsItsReceiptAndPendingResolver`](../../../test/SharpLink.IntegrationTests/NodeV5TargetChangeDrainTests.cs) | 96 | `published` 在替换或刷新交换后暂停期限定时器的释放，撤回只在同步返回后、读取结果前注入。`drain` 已取得修订 2 回执。B 持原完整条件撤回报 Conflict。停止另撤回替换或刷新结果至修订 3。核原回执、观察取消及旧解析器仅退出一次。迟到的源修订 77 不得覆盖刷新值 42、改写未刷新值 −1 或复活目标。 |
 | T13 | [`TargetDisposalJoinsOneWithdrawalAcrossThePublicationGate`](../../../test/SharpLink.IntegrationTests/NodeV5TargetChangeDrainTests.cs) | 8 | `prepared` 在取锁前，`published` 在释放调用返回后，`drain` 已重取撤回回执。两次释放与显式撤回共用同一退役，解析器实际退出前均不能完成清理。 |
-| T14 | [`TargetPoolChangeRetainsTheSubmittedStreamAndCancelledHandshakeUntilBothExit`](../../../test/SharpLink.IntegrationTests/NodeV5TargetPoolChangeTests.cs)，`operation` 同 T11 | 48 | 仅排空中，核所有条件的直接和 Try 入口。已取回执，旧流仍在原命名管道会话，另一条握手已取消，传输的 `DisposeAsync` 尚未完成。此时注入带宽限期的停止、原条件刷新或取消 A。核新路由、独立撤回和选择次数。旧流退出仅归还一个名额，回执和停止仍等握手清理。最后核实际释放及运行中节点的总容量恢复。 |
+| T14 | [`TargetPoolChangeRetainsTheSubmittedStreamAndCancelledHandshakeUntilBothExit`](../../../test/SharpLink.IntegrationTests/NodeV5TargetPoolChangeTests.cs)，`operation` 同 T11 | 48 | 仅排空中，核所有条件的直接和 Try 入口。已取回执，旧流仍在原命名管道会话，另一条握手已取消，传输的 `DisposeAsync` 尚未完成。此时注入带宽限期的停止、原条件刷新或取消 A。核新路由、独立撤回和选择次数。旧流退出仅归还一个名额，回执和停止仍等握手清理。分段核对 `RemainingCalls`、`RemainingStreams` 和 `ReferencesReleased`。最后核实际释放及运行中节点的总容量恢复。 |
 | T15 | [`TargetWritersWithoutAConditionObserveTheLastCommittedSnapshot`](../../../test/SharpLink.IntegrationTests/NodeV5TargetChangeBarrierTests.cs) | 6 | 直接或 Try 在第一次替换后省略条件，分别替换、刷新或撤回。最早的解析器仍在运行，核两份独立回执、后提交的回执先释放、旧解析器不能改写当前目标。 |
 | P4 | [`SynchronousPolicyUpdatesRecheckInsideTheGateAndDeliverTheWinningReceipt`](../../../test/SharpLink.IntegrationTests/NodeV5SynchronousPolicyChangeTests.cs) | 108 | `afterCommit=false/true` 对应取锁前及同步返回后、读取结果前。B 带原修订号写 22，A 写 11。核停机 InvalidState、冲突或原令牌，以及发布后的值、历史和原回执。 |
 | P5 | [`PolicyChangeChecksPreexistingWritersAndImmediateRetirement`](../../../test/SharpLink.IntegrationTests/NodeV5SynchronousPolicyChangeTests.cs) | 108 | `before/immediate`。B 先行时旧条件冲突，省略条件的 A 采用新修订，核两笔不同操作。交付后立即干预，核零剩余、已释放、两种历史查询仍为原对象。 |
@@ -194,7 +194,7 @@ R14、R15 每项均为 `group=false/true` × `phase=before/gate/published/immedi
 | --- | --- | --- |
 | T1 | `TargetChangeResultsShareReceiptsAndProtectThePublishedRevision` | 未启动创建被拒，停止时的创建另查 T10。同名创建、旧数字替换和撤回均不能覆盖当前目标，重复撤回复用回执。 |
 | T2 | `TargetChangeResultsPreserveCancellationArgumentsAndResolverFailures` | 四个 Try 入口预取消均核原令牌，注册表及修订不变。解析器抛出的四类异常在直接与 Try 入口均核对象身份。 |
-| T3 | `TargetChangeRechecksBudgetAndRevisionAfterCopyingEndpoints`、`TargetCommitRechecksOwnerRevisionAndCancellationAfterClockReturns` | 前者两种入口在复制时取消或撤回，核无额外拨号。后者直接替换在最终时钟读取中取消、撤回或再替换，核原快照或唯一赢家。 |
+| T3 | `TargetChangeRechecksBudgetAndRevisionAfterCopyingEndpoints`、`TargetCommitRechecksOwnerRevisionAndCancellationAfterClockReturns` | 前者两种入口在复制时取消、超时或撤回，核无额外拨号。两条超时路径均须返回 DeadlineExceeded。后者直接替换在最终时钟读取中取消、撤回或再替换，核原快照或唯一赢家。 |
 | T4 | `TargetRevisionRetiresInfiniteWarmupAndResolverWithoutClockProgress` | 挂起解析与预热，再 `stop`、`remove` 或 `replace`。两名旧写者都报 Conflict。停止后取回撤回回执，拨号和解析都返回才完成清理。 |
 | T5 | `TargetCancelledCandidateRetainsItsOnlySlotUntilPhysicalRelease` | 预热期间用户取消，核原令牌、旧修订仍就绪、迟退拨号仍占位。 |
 | T6 | `TargetChangeKeepsItsReceiptWhenInterruptedDuringDeadlineCleanup` | `replace/tryReplace/refresh/tryRefresh` 各交叉 `stop/remove/cancel`。交换后、结果交付前挂起定时器释放，原回执与历史同一对象。后续撤回使用修订 2，持有独立回执。 |
@@ -209,6 +209,18 @@ R14、R15 每项均为 `group=false/true` × `phase=before/gate/published/immedi
 | M1 | `ConcurrentImportsShareOneGraphAndReportTheLastDependent` | 16 次申请并发起跑，共享资产、独立计数。最后一份导入撤销后仍因依赖报 InUse，依赖释放才归零。未固定交换先后。 |
 | C1 | `DownloadKeepsItsCompressionDecisionAcrossLiveUpdates` | `peerPreference=true` 在两个方向核并发确认、旧号和同号重放、同号异值拒绝及长流。其余两例核节点响应压缩。 |
 | C2 | `OutgoingControlCapacityRejectsBeforeSendingAndRecoversAfterCancellation` | 已发偏好查询取消后归还控制名额，迟到应答不能消耗新事务。未固定远端交换时点。 |
+
+## Linux 逐例复核
+
+`333a708e`，Debian 13 x64，.NET 10.0.16，TUnit 1.90.6。按测试声明展开具名实参并重建标识与显示名，核对 4,667 条发现记录、3,185 条入选记录、执行结果和逐例跟踪。下表只计矩阵的 32 个方法、41 个编号，按参数去重。
+
+| 准备前 | 交换前 | 交换后 | 排空中或即时 | 合计 |
+|---:|---:|---:|---:|---:|
+| 547/547 | 549/549 | 548/548 | 583/583 | 2,227/2,227 |
+
+- 其中 228 组为即时核对。另有 52 个补充方法，补充表内 84 组及文末 24 组均通过。T8 的 `cancel=false` 另列，不计入这 108 组。
+- C3 的两组、C5 的四组及 R11 的四组指定取消均通过。R12 的 12 组均核对本地提交后的回执。协调晋升另测[期限与计时器](../../../test/SharpLink.IntegrationTests/NodeV5CoordinationTimerTests.cs)，4 组到期和 8 组定时器释放抛错均通过，不计入主矩阵。
+- 原始报告 `SharpLink.IntegrationTests-linux-net10.0.tunit-report.json` 的 SHA-256 为 `96b272c3f652a5e19d6f4c5de3be24820aa44fc1c4b93b4855ba4d442a921f40`。同批次提交、程序集摘要及前后复核另存。报告能定位断言与通过状态，未逐步记录所有业务操作 ID、双方快照及屏障通过顺序。
 
 ## 同版签收还需保留的证据
 
