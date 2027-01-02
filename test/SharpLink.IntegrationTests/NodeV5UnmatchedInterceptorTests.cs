@@ -57,4 +57,45 @@ public sealed partial class NodeV5Tests
             catch (Exception) when (pending.IsCompleted || ct.IsCancellationRequested) { }
         }
     }
+
+    [Test, MatrixDataSource, NotInParallel]
+    public async Task APausedOutputRetainsTheOriginalCancellationCauseAfterRetirement(
+        [Matrix(false, true)] bool callerFirst, [Matrix(false, true)] bool installed)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var caller = new CancellationTokenSource();
+        var ct = guard.Token;
+        var pipe = "n5-pause-" + Guid.NewGuid().ToString("N");
+        await using var server = SharpLinkNode.CreateBuilder().ListenPipe("api", pipe).AllowAnonymous("api").Build();
+        await using var client = SharpLinkNode.CreateBuilder().DialPipe("dial", pipe).AllowAnonymous("dial").Build();
+        await using var service = await server.CreateServiceAsync<INodeV5Counter>(new Counter(0), Expose.On("api"), ct);
+        if (installed)
+            await client.ReplaceInterceptorsAsync([SharpLinkInterceptorRegistration.RequestMessages<int>(
+                static (_, _) => throw new InvalidOperationException("A download has no input stream."))], outbound: true);
+        await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
+        var peer = await client.OpenSessionAsync("dial", ct);
+        var proxy = peer.GetProxy<INodeV5Counter>();
+        using var samples = new FailureSamples();
+        await using var reader = proxy.Count(512, caller.Token).GetAsyncEnumerator();
+        Check(await reader.MoveNextAsync() && reader.Current == 0, "The first output was not delivered.");
+        var retired = (await client.ReplaceInterceptorsAsync([], outbound: true)).Retirement;
+        Check(retired is { RemainingCalls: 1, RemainingStreams: 1, ReferencesReleased: false },
+            "The paused output was not charged to the original chain.");
+        if (callerFirst) caller.Cancel();
+        else Check(!await retired.DrainAsync(TimeSpan.Zero, ct), "The paused stream completed before grace expiry.");
+        await retired.WaitAsync(ct);
+        // Replay the cached outcome only after automatic cleanup, deliberately
+        // cancelling the caller late so the reader must retain the first cause.
+        if (!callerFirst) caller.Cancel();
+        Task Next() => reader.MoveNextAsync().AsTask().WaitAsync(ct);
+        if (callerFirst)
+            await ExpectAsync<OperationCanceledException>(Next, error => error.CancellationToken == caller.Token);
+        else
+            await ExpectAsync<SharpLinkException>(Next, error => error.Code == SharpLinkErrorCode.Unavailable);
+        var code = callerFirst ? SharpLinkErrorCode.Cancelled : SharpLinkErrorCode.Unavailable;
+        var source = callerFirst ? "caller" : "framework";
+        CheckFailureEvent(samples.Calls.Single(), code, "Stream", source, true);
+        CheckFailureEvent(samples.Attempts.Single(), code, "Stream", source, true);
+        Check(peer.IsActive && peer.ReservedStreamBytes == 0, "The reader leaked credit or closed its connection.");
+    }
 }
