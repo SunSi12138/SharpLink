@@ -187,23 +187,34 @@ public sealed partial class NodeV5Tests
     [Test]
     [Arguments(false)]
     [Arguments(true)]
-    public async Task DirectTargetChangesReportFrameworkDeadlinesAndRetainPhysicalTails(bool resolving)
+    public Task DirectTargetChangesReportFrameworkDeadlinesAndRetainPhysicalTails(bool resolving)
+        => CheckTargetDeadlineAsync(resolving, delayedSetup: false);
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public Task TargetChangeChargesTimerSetupToTheOriginalBudget(bool resolving)
+        => CheckTargetDeadlineAsync(resolving, delayedSetup: true);
+
+    private static async Task CheckTargetDeadlineAsync(bool resolving, bool delayedSetup)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
-        var clock = new ManualTimeProvider();
+        var timeout = TimeSpan.FromSeconds(delayedSetup ? 5 : 1);
+        var setup = delayedSetup ? new PreparationTimerClock(timeout) : null;
+        var clock = setup?.Time ?? new ManualTimeProvider();
         var dial = new FrozenTargetDialer();
-        await using var node = SharpLinkNode.CreateBuilder().ConfigureRuntime(b => b.UseTimeProvider(clock))
+        await using var node = SharpLinkNode.CreateBuilder().ConfigureRuntime(b => b.UseTimeProvider((TimeProvider?)setup ?? clock))
             .Dial("wait", () => dial).AllowAnonymous("wait").Build();
         await node.StartAsync(ct);
         await using var target = await node.CreateTargetAsync("target", new([]), ct);
         var original = target.Current;
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource<NodeTargetResolution>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var timeout = TimeSpan.FromSeconds(1);
+        Task pending = Task.CompletedTask;
         try
         {
-            Task pending = resolving
+            pending = resolving
                 ? (Task)target.RefreshAsync(_ =>
                 {
                     started.TrySetResult();
@@ -212,7 +223,15 @@ public sealed partial class NodeV5Tests
                 : target.ReplaceAsync(new(["wait"]), timeout, 1, ct).AsTask();
             Task ready = resolving ? started.Task : dial.Started.Task;
             await ready.WaitAsync(ct);
-            clock.Advance(timeout);
+            if (delayedSetup)
+            {
+                Check(clock.GetTimestamp() == TimeSpan.TicksPerSecond, "Timer setup did not spend a second.");
+                clock.Advance(TimeSpan.FromSeconds(4) - TimeSpan.FromTicks(1));
+                Check(!pending.IsCompleted && clock.HasActiveTimerAt(timeout.Ticks),
+                    "Timer registration shifted the target deadline.");
+                clock.Advance(TimeSpan.FromTicks(1));
+            }
+            else clock.Advance(timeout);
             await ExpectAsync<RpcChangeException>(() => pending.WaitAsync(ct), e => e.Code == RpcChangeCode.DeadlineExceeded);
             Check(target.Revision == 1 && target.Current == original && dial.Count == (resolving ? 0 : 1),
                 "A timed-out change altered the target.");
@@ -227,6 +246,7 @@ public sealed partial class NodeV5Tests
         {
             dial.Return.TrySetResult();
             release.TrySetCanceled();
+            await pending.WaitAsync(ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
     }
 
