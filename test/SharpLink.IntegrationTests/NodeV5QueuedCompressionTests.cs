@@ -1,14 +1,56 @@
+using System.Diagnostics.Metrics;
+
 namespace SharpLink.IntegrationTests;
 
 public sealed partial class NodeV5Tests
 {
     [Test]
+    [NotInParallel]
     [Arguments(false)]
     [Arguments(true)]
     public async Task QueuedCompressionFollowsTheRequestThroughAdmissionAndDecode(bool deferredAdmission)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var ct = guard.Token;
+        var rejected = new TaskCompletionSource<Activity>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var spans = 0;
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source == NodeTelemetry.ActivitySource,
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activity =>
+            {
+                if (activity.Kind != ActivityKind.Server || activity.GetTagItem("rpc.outcome") is not "capacity") return;
+                Interlocked.Increment(ref spans);
+                rejected.TrySetResult(activity);
+            }
+        };
+        ActivitySource.AddActivityListener(listener);
+        using var meter = new MeterListener
+        {
+            InstrumentPublished = (instrument, owner) =>
+            {
+                if (instrument.Meter.Name == "SharpLink" && instrument.Name is "rpc.calls" or "rpc.duration")
+                    owner.EnableMeasurementEvents(instrument);
+            }
+        };
+        static bool Capacity(ReadOnlySpan<KeyValuePair<string, object?>> tags)
+        {
+            var dimensions = tags.ToArray().ToDictionary(t => t.Key, t => t.Value);
+            return dimensions.GetValueOrDefault("rpc.direction") is "inbound" &&
+                dimensions.GetValueOrDefault("rpc.outcome") is "capacity";
+        }
+        long calls = 0;
+        int durations = 0;
+        meter.SetMeasurementEventCallback<long>((_, count, tags, _) =>
+        {
+            if (Capacity(tags)) Interlocked.Add(ref calls, count);
+        });
+        meter.SetMeasurementEventCallback<double>((_, seconds, tags, _) =>
+        {
+            if (Capacity(tags) && double.IsFinite(seconds) && seconds >= 0) Interlocked.Increment(ref durations);
+        });
+        meter.Start();
         var pipe = "n5-compressed-queue-" + Guid.NewGuid().ToString("N");
         var decoder = new PausedItemDecoder(ct);
         var clock = new InboundClock();
@@ -90,6 +132,11 @@ public sealed partial class NodeV5Tests
             Check(await replacement.WaitAsync(ct) == data.Length && read.Executions == 2 &&
                 server.CompressionSnapshot == default && one.IsActive && two.IsActive,
                 "The queued request leaked its budget or ran more than once.");
+            var span = await rejected.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            var fields = span.Events.Single(e => e.Name == "rpc.failure").Tags.ToDictionary(t => t.Key, t => t.Value);
+            Check(spans == 1 && calls == 1 && durations == 1 && Equals(fields["stage"], "decode") &&
+                Equals(fields["detail_code"], (int)SharpLinkErrorDetails.ResourceExhausted.ServerRetainedCompressedBytes),
+                "The routed capacity refusal must publish one inbound call, duration and decode failure.");
         }
         finally
         {
