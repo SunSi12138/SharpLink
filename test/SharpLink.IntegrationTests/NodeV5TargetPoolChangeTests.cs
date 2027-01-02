@@ -53,6 +53,7 @@ public sealed partial class NodeV5Tests
             while (old.State == PeerSessionState.Active) await Task.Delay(1, ct);
             Check(old.State == PeerSessionState.Draining && !stream.IsCompleted &&
                 target.Statistics is { ActiveDials: 0, DrainingSessions: 1, DrainedSessions: 0 } &&
+                receipt.Retirement is { RemainingCalls: 1, RemainingStreams: 1, ReferencesReleased: false } &&
                 !receipt.Retirement.WhenReleased.IsCompleted, "The interruption missed the physical drain.");
 
             // Reuse the name on removal. The stale proxy must stay withdrawn
@@ -109,7 +110,8 @@ public sealed partial class NodeV5Tests
             // even though no old session or handshake appears in the directory.
             await using var refill = stop == null ? await node.OpenSessionAsync("next", ct) : null;
             if (stop == null) await RefuseExtraSessionAsync();
-            Check(!receipt.Retirement.WhenReleased.IsCompleted && stop?.IsCompleted != true &&
+            Check(receipt.Retirement is { RemainingCalls: 0, RemainingStreams: 0, ReferencesReleased: false } &&
+                !receipt.Retirement.WhenReleased.IsCompleted && stop?.IsCompleted != true &&
                 handshake.Disposals == 1, "Closing the old peer released the blocked transport.");
             handshake.Release.SetResult();
             await receipt.Retirement.WaitAsync(ct);
@@ -129,7 +131,7 @@ public sealed partial class NodeV5Tests
                 node.AdmissionRejections.Session == (stop == null ? 2 : 1),
                 "Rejected calls, capacity probes or name reuse changed the selection counts.");
             var stoppedOwner = stop != null && reused == null;
-            Check(receipt.Retirement.ReferencesReleased && handshake.Disposals == 1 &&
+            Check(receipt.Retirement is { RemainingCalls: 0, RemainingStreams: 0, ReferencesReleased: true } && handshake.Disposals == 1 &&
                 target.Statistics is { ActiveDials: 0, DrainingSessions: 0 } &&
                 target.Statistics.DrainedSessions == (stoppedOwner ? 2 : 1) &&
                 target.Revision == (stoppedOwner ? 3 : 2) && target.SourceRevision == (publication.Refreshes ? 42 : -1) &&
@@ -148,6 +150,102 @@ public sealed partial class NodeV5Tests
 
         Task RefuseExtraSessionAsync() => ExpectAsync<SharpLinkException>(() => node.OpenSessionAsync("next", ct),
             e => e.Code == SharpLinkErrorCode.ResourceExhausted);
+    }
+
+    [Test]
+    public async Task TargetGraceCancelsOnlySubmittedAttemptsAndJoinsUploadAfterDisconnect()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = guard.Token;
+        var unary = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var direct = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var upload = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        async IAsyncEnumerable<int> HoldInput([EnumeratorCancellation] CancellationToken token = default)
+        {
+            using var registration = token.Register(() => cancelled.TrySetResult());
+            upload.SetResult(token);
+            try
+            {
+                await release.Task.WaitAsync(ct);
+                token.ThrowIfCancellationRequested();
+                yield return 1;
+            }
+            finally { exited.SetResult(); }
+        }
+
+        var oldCounter = new Counter(0)
+        {
+            Nested = async (value, token) =>
+            {
+                (value == 1 ? unary : direct).SetResult(token);
+                await finish.Task.WaitAsync(ct);
+                return value;
+            }
+        };
+        var pipe = "n5-target-grace-" + Guid.NewGuid().ToString("N");
+        await using var oldServer = SharpLinkNode.CreateBuilder().ListenPipe("api", pipe).AllowAnonymous("api").Build();
+        await using var oldService = await oldServer.CreateServiceAsync<INodeV5Counter>(oldCounter, Expose.On("api"), ct);
+        await using var nextServer = SharpLinkNode.CreateBuilder().ListenPipe("api", pipe + "b").AllowAnonymous("api").Build();
+        await using var nextService = await nextServer.CreateServiceAsync<INodeV5Counter>(new Counter(12), Expose.On("api"), ct);
+        var node = SharpLinkNode.CreateBuilder().DialPipe("old", pipe).DialPipe("next", pipe + "b")
+            .AllowAnonymous("old", "next").Build();
+        await using var cleanup = new ChangeCleanup(node);
+        await Task.WhenAll(oldServer.StartAsync(ct), nextServer.StartAsync(ct), node.StartAsync(ct));
+        var target = await node.CreateTargetAsync("owner", new(["old"]), ct);
+        await using var targetCleanup = new ChangeCleanup(target);
+        await target.WaitForReadyAsync(Timeout.InfiniteTimeSpan, ct);
+        var session = node.Peers.Sessions.Single();
+        var proxy = target.GetProxy<INodeV5Counter>();
+        try
+        {
+            var first = proxy.Add(1, ct).AsTask();
+            var second = session.GetProxy<INodeV5Counter>().Add(2, ct).AsTask();
+            var pending = proxy.Sum(HoldInput(), AsyncEnumerable.Empty<int>(), ct).AsTask();
+            var input = await upload.Task.WaitAsync(ct);
+            var fixedCall = await direct.Task.WaitAsync(ct);
+            var targetCall = await unary.Task.WaitAsync(ct);
+            var receipt = await target.ReplaceAsync(new(["next"]), Timeout.InfiniteTimeSpan, cancellationToken: ct);
+            var drain = receipt.Retirement;
+            await CancelChangeObserversAsync(drain, ct);
+            Check(drain is { RemainingCalls: 2, RemainingStreams: 1, ReferencesReleased: false } &&
+                !targetCall.IsCancellationRequested && !fixedCall.IsCancellationRequested && !input.IsCancellationRequested &&
+                !first.IsCompleted && !second.IsCompleted && !pending.IsCompleted,
+                "The old target counted a fixed call or observer cancellation reached submitted work.");
+
+            Check(!await drain.DrainAsync(TimeSpan.Zero, ct) && !await drain.DrainAsync(TimeSpan.Zero, ct),
+                "Grace expiry released a live producer.");
+            await cancelled.Task.WaitAsync(ct);
+            await ExpectAsync<OperationCanceledException>(() => first.WaitAsync(ct), _ => !ct.IsCancellationRequested);
+            await ExpectAsync<OperationCanceledException>(() => pending.WaitAsync(ct), _ => !ct.IsCancellationRequested);
+            while (!targetCall.IsCancellationRequested || drain.RemainingCalls != 1) await Task.Delay(1, ct);
+            Check(input.IsCancellationRequested && !fixedCall.IsCancellationRequested && !second.IsCompleted &&
+                !ct.IsCancellationRequested && await proxy.Add(30, ct) == 42,
+                "The cancellation missed the old pool or escaped into the caller, fixed session or replacement.");
+            finish.SetResult();
+            Check(await second.WaitAsync(ct) == 2, "The fixed call could not finish on the draining session.");
+
+            // A closed session joins inbound handlers, but an outgoing producer
+            // may still be in application code. Its original target owns that tail.
+            await session.DisposeAsync().AsTask().WaitAsync(ct);
+            while (target.Statistics.DrainedSessions == 0) await Task.Delay(1, ct);
+            Check(drain is { RemainingCalls: 1, RemainingStreams: 1, ReferencesReleased: false } &&
+                !drain.WhenReleased.IsCompleted && !exited.Task.IsCompleted, "Disconnect abandoned the producer.");
+            release.SetResult();
+            await drain.WaitAsync(ct);
+            Check(exited.Task.IsCompletedSuccessfully && drain is { RemainingCalls: 0, RemainingStreams: 0, ReferencesReleased: true } &&
+                await drain.DrainAsync(TimeSpan.Zero, ct) && await proxy.Add(30, ct) == 42,
+                "The last producer did not release exactly its original target.");
+        }
+        finally
+        {
+            finish.TrySetResult();
+            release.TrySetResult();
+        }
     }
 
     private static async Task ReadOldStreamAsync(INodeV5Counter proxy, InterceptorCounter counter, CancellationToken ct)
