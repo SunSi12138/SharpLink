@@ -93,9 +93,19 @@ internal static partial class Program
         ISharpLinkSchemaPeer client, SharpLinkSchemaEntry entry, CancellationToken ct)
     {
         var document = await client.GetSchemaAsync(entry.ContractId, ct);
-        if (document.Entry != entry)
-            throw new InvalidDataException("Contract identity changed between list and get.");
-        return document;
+        var current = document.Entry;
+        if (current == entry) return document;
+
+        // Prefer the changed identity over a revision that advanced with it.
+        var path = current.ContractId != entry.ContractId ? "contractId" :
+            current.ContractName != entry.ContractName ? "contractName" :
+            current.AssemblyHash != entry.AssemblyHash ? "assemblyHash" :
+            current.PublisherEpoch != entry.PublisherEpoch ? "publisherEpoch" :
+            current.CatalogRevision != entry.CatalogRevision ? "catalogRevision" : "$";
+        throw new InvalidDataException("Contract identity changed between list and get.")
+        {
+            Data = { ["SchemaPath"] = path }
+        };
     }
 
     private static SharpLinkContractSchema Decode(SharpLinkSchemaDocument document)

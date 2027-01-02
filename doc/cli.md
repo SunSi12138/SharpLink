@@ -60,7 +60,7 @@ sharplink pull 127.0.0.1:5050 Shop.ICalculator --assembly --auth-env SL_TOKEN --
 
 当前支持 ASCII 标识符、常规整数和浮点数、布尔值、字符串、Guid、DateTime、[PortableTimestamp 和 PortableUuid](portable-scalars.md)、具有完整声明的整数枚举、可空值、数组、List、Memory、ReadOnlyMemory、ImmutableArray、字符串键字典及带编号字段的原生 DTO。对不能证实布局一致的类型会停止生成，包括缺少枚举成员定义的枚举、不透明的 SharpPack 格式化器、联合类型、自定义编解码器和直接内存布局。默认限制为每份 Schema 256 KiB，生成源码合计 1 MiB。
 
-使用 `pull --assembly --verbose` 时，标准错误会显示所选契约 ID 和程序集指纹。获取、解析或合并某份文档失败时，错误行显示本次查询的契约 ID，可能与所选契约不同。例如，`Check types[3].` 指向该文档的第四个类型，`Check $.` 指向整份文档。若同时提示源码上限，表示加入该文档会使源码总量超限。`Check assemblyHash.` 带有契约 ID 时表示该文档的程序集指纹与目录不符。最终指纹校验失败时，错误行不附契约 ID，请检查是否有未公开的契约或版本变化。
+使用 `pull --assembly --verbose` 时，标准错误会显示所选契约 ID 和程序集指纹。获取、解析或合并某份文档失败时，错误行显示本次查询的契约 ID，可能与所选契约不同。例如，`Check types[3].` 指向该文档的第四个类型，`Check $.` 指向整份文档。若同时提示源码上限，表示加入该文档会使源码总量超限。若列表查询与文档读取之间的目录修订发生变化，工具会提示 `Check catalogRevision.`，即使契约本身没有变化，也请重新拉取。`Check publisherEpoch.` 表示发布节点的代次发生变化。`Check assemblyHash.` 带有契约 ID 时表示该契约的程序集指纹在查询期间发生变化，或文档内的指纹与查询结果不符。最终指纹校验失败时，错误行不附契约 ID，请检查是否有未公开的契约或版本变化。
 
 参数名可以使用 `file`、`record`、`required` 等 C# 上下文关键字。`pull` 会把这些普通参数和流参数写成 `@file`、`@record`、`@required`，Schema 中的原名保持不变。其他不支持的标识符仍会使生成失败。
 
