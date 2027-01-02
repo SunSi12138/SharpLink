@@ -61,10 +61,10 @@ internal static partial class Program
                     var document = await FetchAsync(client, entry, ct);
                     assembly.Add(Decode(document));
                 }
-                catch (Exception error) when (error is InvalidDataException or SharpLinkException)
+                catch (Exception failure) when (failure is InvalidDataException or SharpLinkException)
                 {
                     // A missing or inconsistent document cannot identify itself. Use the requested entry.
-                    error.Data["ContractId"] ??= entry.ContractId;
+                    failure.Data["ContractId"] ??= entry.ContractId;
                     throw;
                 }
             }
