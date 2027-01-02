@@ -92,11 +92,21 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
         output.Write(Body);
     }
 
-    internal async ValueTask FlushAsync(PipeWriter writer, CancellationToken token)
+    internal async ValueTask FlushAsync(PipeWriter writer, CancellationToken token,
+        SharpLinkNode.HandshakeAdmission? admission = null)
     {
-        Write(writer);
-        var result = await writer.FlushAsync(token).ConfigureAwait(false);
-        if (result.IsCanceled || result.IsCompleted) throw new EndOfStreamException();
+        try
+        {
+            Write(writer);
+            var result = await writer.FlushAsync(token).ConfigureAwait(false);
+            if (result.IsCanceled || result.IsCompleted) throw new EndOfStreamException();
+        }
+        catch (Exception error)
+        {
+            // Leave disposal to OpenAsync after the crossed read has also exited.
+            if (admission != null) admission.InterruptedWrite = error;
+            throw;
+        }
     }
 
     // Consume each fragment as we copy it. Waiting for a whole body to be
@@ -426,7 +436,7 @@ public sealed partial class PeerSession
         });
         if (hello.Length > 65536) throw PeerFrame.Protocol();
         var greeting = new PeerFrame(dialer ? PeerOp.Hello : PeerOp.Ack, 0, 0, hello);
-        if (dialer) await greeting.FlushAsync(connection.Output, token).ConfigureAwait(false);
+        if (dialer) await greeting.FlushAsync(connection.Output, token, admission).ConfigureAwait(false);
         var remote = await PeerFrame.ReadAsync(connection.Input, 65536, token).ConfigureAwait(false);
         CheckRejection(remote);
         if (remote.Kind != (dialer ? PeerOp.Ack : PeerOp.Hello) || remote.Id != 0 || remote.Origin != 0)
@@ -473,12 +483,12 @@ public sealed partial class PeerSession
                 admission.Reject();
                 var rejected = new SharpLinkException(SharpLinkErrorCode.AuthenticationRejected, "Peer authentication failed.");
                 var error = new PeerFrame(PeerOp.Control, origin, 0, Envelope(4, PeerFrame.Result(rejected)));
-                await error.FlushAsync(connection.Output, token).ConfigureAwait(false);
+                await error.FlushAsync(connection.Output, token, admission).ConfigureAwait(false);
                 throw rejected;
             }
             identity = auth.Context;
         }
-        if (!dialer) await greeting.FlushAsync(connection.Output, token).ConfigureAwait(false);
+        if (!dialer) await greeting.FlushAsync(connection.Output, token, admission).ConfigureAwait(false);
         var peer = new PeerSession(node, connection, endpoint.Name, identity, origin, Math.Min(size, limits.MaxPayloadBytes))
         {
             PortableOnly = endpoint.Portable || (required & 2) != 0,

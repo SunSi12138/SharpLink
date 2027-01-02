@@ -314,6 +314,10 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
     {
         private bool _rejected;
 
+        // Only an interrupted handshake write can leave a partial frame.
+        // A simultaneous read failure may be the error reported to the caller.
+        internal Exception? InterruptedWrite { get; set; }
+
         internal void Reject()
         {
             lock (node._gate)
@@ -348,7 +352,10 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
             try
             {
                 linked?.Dispose();
-                await connection.DisposeAsync().ConfigureAwait(false);
+                if (admission.InterruptedWrite is { } failure && connection is IQuiescentPumpFaultDisposal output)
+                    await output.DisposeAfterPumpFaultAsync(failure).ConfigureAwait(false);
+                else
+                    await connection.DisposeAsync().ConfigureAwait(false);
             }
             finally { lock (_gate) --_discardingConnections; }
             throw;

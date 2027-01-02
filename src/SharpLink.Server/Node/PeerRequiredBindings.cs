@@ -37,11 +37,12 @@ public sealed partial class PeerSession
 
     // After rejecting a request there is no further protocol work. The
     // opposite reader may itself be blocked on flushing its last reply.
-    private async ValueTask RejectHandshakeAsync(PeerFrame response, CancellationToken token)
+    private async ValueTask RejectHandshakeAsync(PeerFrame response, SharpLinkNode.HandshakeAdmission admission,
+        CancellationToken token)
     {
         try
         {
-            var send = response.FlushAsync(_transport.Output, token);
+            var send = response.FlushAsync(_transport.Output, token, admission);
             if (send.IsCompleted)
             {
                 await send.ConfigureAwait(false);
@@ -89,7 +90,7 @@ public sealed partial class PeerSession
                 var frame = await NextAsync(outgoing).ConfigureAwait(false);
                 outgoing = await AnswerAsync(frame).ConfigureAwait(false);
             }
-            if (outgoing is { } last) await last.FlushAsync(peer._transport.Output, token).ConfigureAwait(false);
+            if (outgoing is { } last) await last.FlushAsync(peer._transport.Output, token, admission).ConfigureAwait(false);
         }
 
         private async ValueTask<PeerFrame?> AnswerAsync(PeerFrame frame)
@@ -110,7 +111,7 @@ public sealed partial class PeerSession
             catch (SharpLinkException)
             {
                 admission.Reject();
-                await peer.RejectHandshakeAsync(reply, token).ConfigureAwait(false);
+                await peer.RejectHandshakeAsync(reply, admission, token).ConfigureAwait(false);
                 throw;
             }
             return reply;
@@ -118,7 +119,7 @@ public sealed partial class PeerSession
 
         private async ValueTask<PeerFrame> NextAsync(PeerFrame? outgoing)
         {
-            var write = outgoing is { } frame ? frame.FlushAsync(peer._transport.Output, token) : default;
+            var write = outgoing is { } frame ? frame.FlushAsync(peer._transport.Output, token, admission) : default;
             PeerFrame next;
             if (write.IsCompleted)
             {
