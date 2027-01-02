@@ -427,4 +427,52 @@ public sealed partial class JsonRpcGatewayTests
         Check(parameters.GetProperty("slot").ValueEquals("x") && parameters.GetProperty("call").ValueEquals("d:7"));
         Check(await DispatchAsync(FlowEnd) is null && session.BufferedStreamBytes == 0);
     }
+
+    [Test]
+    public async Task CancelledOutputFreesItsIdBeforeItsPhysicalReservation()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var held = new HeldIncoming(ct);
+        await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions
+        {
+            MaxConcurrentRequests = 2, MaxActiveStreams = 1, StreamWindow = 1
+        });
+        gateway.RegisterService<IJsonInboundLifetime>(held);
+        gateway.RegisterService<IJsonGateway>(new JsonGateway());
+        var frames = new List<JsonElement>();
+        var session = new JsonRpcBridgeDispatcher.Session(gateway, "reuse", null, send: (bytes, _) =>
+        {
+            frames.Add(Parse(bytes));
+            return default;
+        });
+        await NegotiateOutputAsync(session, ct);
+        var admission = GatewayAdmission(gateway);
+        Check(admission.ActivePermits == 0);
+        var pending = session.DispatchAsync("""
+            {"jsonrpc":"2.0","id":8,"method":"IJsonInboundLifetime.Block","_meta":{"streams":{"version":1,"call":"d:1","inputs":[],"outputCredit":1}}}
+            """u8.ToArray(), ct).AsTask();
+        try
+        {
+            await held.Entered.Task.WaitAsync(ct);
+            CheckAcceptedOutput(frames.Single(), "d:1");
+            Check(await session.DispatchAsync(Encoding.UTF8.GetBytes(Cancel), ct) is null);
+            var terminal = Parse((await pending.WaitAsync(ct))!);
+            Check(terminal.GetProperty("id").GetInt32() == 8 && Error(terminal) == -32001);
+            var reused = Parse((await session.DispatchAsync("""
+                {"jsonrpc":"2.0","id":8,"method":"IJsonGateway.AddAsync","params":[20,22]}
+                """u8.ToArray(), ct))!);
+            Check(reused.GetProperty("id").GetInt32() == 8 && reused.GetProperty("result").GetInt32() == 42);
+            Check(Active(session).IsEmpty && ActiveStreams(session) == 1 && admission.ActivePermits == 1);
+            var blocked = Parse((await session.DispatchAsync(Encoding.UTF8.GetBytes(OpenRange(8, 1, 2)), ct))!);
+            Check(blocked.GetProperty("id").GetInt32() == 8 && Error(blocked) == -32004);
+            Check(frames.Count == 1);
+        }
+        finally { held.Release.TrySetResult(); }
+        while (admission.ActivePermits != 0) await Task.Delay(1, ct);
+        Check(ActiveStreams(session) == 0);
+        var next = Parse((await session.DispatchAsync(Encoding.UTF8.GetBytes(OpenRange(8, 1, 3)), ct))!);
+        CheckAcceptedOutput(frames[1], "d:3");
+        CheckOutputResult(next, 8, "d:3", 1);
+    }
 }

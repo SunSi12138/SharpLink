@@ -494,7 +494,8 @@ public sealed partial class JsonRpcGatewayTests
                 (code == -32603 ? "Internal" : "ProtocolViolation"));
         }
         await SendAsync(socket, Cancel, token);
-        Check(Error(await ReceiveAsync(socket, token)) == -32001);
+        var waitCancelled = await ReceiveAsync(socket, token);
+        Check(waitCancelled.GetProperty("id").GetInt32() == 8 && Error(waitCancelled) == -32001);
         await CheckPendingCallbackLimitAsync(socket, token);
 
         await NegotiateOutputAsync(socket, token);
@@ -505,14 +506,28 @@ public sealed partial class JsonRpcGatewayTests
         Check(Error(await ReceiveAsync(socket, token)) == -32004);
         await SendAsync(socket, """{"jsonrpc":"2.0","method":"$/stream/credit","params":{"call":"d:1","slot":"$out","credit":1}}""", token);
         Check(OutputParams(await ReceiveAsync(socket, token), "item", "d:1").GetProperty("data").GetInt32() == 1);
+        var admission = GatewayAdmission(gateway);
+        Check(admission.ActivePermits > 0);
         await SendAsync(socket, """{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":4}}""", token);
         var cancelled = await ReceiveAsync(socket, token);
         Check(cancelled.GetProperty("id").GetInt32() == 4 && Error(cancelled) == -32001);
         await SendAsync(socket, """{"jsonrpc":"2.0","id":4,"method":"IJsonGateway.AddAsync","params":[20,22]}""", token);
         var reused = await ReceiveAsync(socket, token);
         Check(reused.GetProperty("id").GetInt32() == 4 && reused.GetProperty("result").GetInt32() == 42);
+        // The terminal frees ID 4 immediately. Call.Release returns the stream slot
+        // before its admission permit. Both sockets now have no outstanding requests.
+        while (admission.ActivePermits != 0)
+        {
+            token.ThrowIfCancellationRequested();
+            await Task.Yield();
+        }
         await SendAsync(socket, OpenRange(4, 4, 3), token);
-        CheckAcceptedOutput(await ReceiveAsync(socket, token), "d:3");
+        var opening = await ReceiveAsync(socket, token);
+        try { CheckAcceptedOutput(opening, "d:3"); }
+        catch (Exception error)
+        {
+            throw new InvalidOperationException($"Expected d:3 acceptance, received {opening.GetRawText()}", error);
+        }
         Check(OutputParams(await ReceiveAsync(socket, token), "item", "d:3").GetProperty("seq").GetInt32() == 0);
         await SendAsync(socket, """{"jsonrpc":"2.0","method":"$/stream/cancel","params":{"call":"d:1"}}""", token);
         await SendAsync(socket, """{"jsonrpc":"2.0","method":"$/stream/credit","params":{"call":"d:3","slot":"$out","credit":1}}""", token);
@@ -536,6 +551,9 @@ public sealed partial class JsonRpcGatewayTests
             return await http.PostAsync("/rpc", body, token);
         }
     }
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_admission")]
+    private static extern ref SharpLinkAdmissionController GatewayAdmission(JsonRpcBridgeDispatcher gateway);
 
     [Test]
     public async Task PreparedProxyShouldPassBinaryArgumentsAndMetadataToTheUpstreamService()
