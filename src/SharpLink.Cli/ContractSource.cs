@@ -58,7 +58,7 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
         Line(indent + "{");
         foreach (var (method, index) in schema.Methods.Select((method, index) => (method, index)).OrderBy(x => x.method.MethodId))
         {
-            try { WriteMethod(method, indent + "    "); }
+            try { WriteMethod(method, index, indent + "    "); }
             catch (InvalidDataException error)
             {
                 error.Data["SchemaPath"] ??= $"methods[{index}]";
@@ -101,11 +101,14 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
         return _source.ToString();
     }
 
-    private void WriteMethod(SchemaMethodDescriptor method, string indent)
+    private void WriteMethod(SchemaMethodDescriptor method, int index, string indent)
     {
         Identifier(method.Name);
         Require(method.Name != schema.ContractName, "A method cannot have the name of its contract.");
         var streams = method.Streams ?? [];
+        // The SDK includes the sole stream name in both the method and assembly signatures.
+        Require(streams.Count != 1 || method.StreamParameterName == streams[0].Name,
+            "Cannot reconstruct the single input stream name.", $"methods[{index}].streamParameterName");
         Require(method.IsOneWay == (method.Kind == SchemaMethodKind.OneWay) &&
             (method.Kind != SchemaMethodKind.NamedStream || streams.Count > 1), "Inconsistent RPC method shape.");
         IReadOnlyList<SchemaFieldDescriptor> values = [];
