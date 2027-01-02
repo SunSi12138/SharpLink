@@ -32,6 +32,11 @@ internal static partial class Smoke
 
     private static async Task<int> Main(string[] args)
     {
+        if (args.Contains("--verify-quic-unavailable") && args.Length != 1)
+        {
+            Console.Error.WriteLine("--verify-quic-unavailable must run alone in a fresh process.");
+            return 2;
+        }
         if (args is ["--transport-child", var backend])
             return await TransportCases.RunChildAsync(backend);
         if (args is ["--measure", ..]) return await TransportMeasure.RunAsync(args);
@@ -56,6 +61,8 @@ internal static partial class Smoke
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var token = guard.Token;
+        if (args is ["--verify-quic-unavailable"])
+            return await VerifyQuicUnavailableAsync(token);
         Progress("SessionAdapterSmoke.VerifyReaderAsync");
         await SessionAdapterSmoke.VerifyReaderAsync(token);
         Progress("SessionAdapterSmoke.VerifyWriterAsync");
