@@ -329,12 +329,9 @@ public sealed partial class PeerSession
     }
 
     private DecodedPayload DecodeReply(ReceivedReply reply, SharpLinkMetadata? metadata, CancellationToken token,
-        ref bool retry, RpcFailureTrace? progress)
+        RpcFailureTrace? progress)
     {
-        // Receipt of a final response rules out replay even when the local
-        // decoder fails. Expansion still runs under the attempt's deadline.
         var bytes = reply.Bytes;
-        retry = retry && PeerFrame.IsAdmissionRefusal(bytes.Span);
         var response = PeerFrame.ReadResult(bytes, out _, metadata?.Observation, progress: progress);
         var decoded = DecodeBusiness(response, token);
         if (reply.Owner == null || decoded.Owner != null) return decoded;
@@ -392,7 +389,7 @@ public sealed partial class PeerSession
             var session = routes.Session;
             session.CheckAttemptBudget(ref deadline, request, token);
             trace?.Select(session.TransportRole);
-            bool retry = number < maxAttempts;
+            bool retry = number < maxAttempts, refused = false;
             var attempt = NodeTelemetry.Begin(false, method, session.TransportRole, attempt: true, shared: trace?.Failure);
             var observation = trace?.Failure != null ? trace : attempt;
             var progress = observation?.Failure;
@@ -435,7 +432,14 @@ public sealed partial class PeerSession
                 }
                 completed = true;
                 progress?.Stage(RpcFailureStage.Decode);
-                try { decoded = session.DecodeReply(reply, metadata, call.Token, ref retry, progress); }
+                try
+                {
+                    // Only the explicit pre-execution marker permits replay.
+                    // Even on the last attempt it matters for a prior lost reply.
+                    refused = (retry || uncertain != null) && PeerFrame.IsAdmissionRefusal(reply.Bytes.Span);
+                    retry = retry && refused;
+                    decoded = session.DecodeReply(reply, metadata, call.Token, progress);
+                }
                 finally { if (call is UnaryCall) reply.Owner?.Dispose(); }
             }
             catch (Exception error)
@@ -455,11 +459,13 @@ public sealed partial class PeerSession
                 if (!retry || failure is not SharpLinkException
                     { Code: SharpLinkErrorCode.ResourceExhausted or SharpLinkErrorCode.Unavailable })
                 {
-                    // A new grant can still fail local encoding, admission or
-                    // queueing. Report that failure on its physical attempt only.
-                    if (!completed && uncertain != null && failure is SharpLinkException rejection &&
-                        (rejection.Code == SharpLinkErrorCode.Unavailable || call?.Submitted != true &&
-                            rejection.Code is not (SharpLinkErrorCode.Cancelled or SharpLinkErrorCode.DeadlineExceeded)))
+                    // A refusal proves only this attempt did not execute. Preserve
+                    // the original unknown delivery for the logical caller and
+                    // report the replacement's rejection on its own attempt.
+                    if (uncertain != null && failure is SharpLinkException rejection &&
+                        (refused && rejection.FromPeerResult || !completed &&
+                            (rejection.Code == SharpLinkErrorCode.Unavailable || call?.Submitted != true &&
+                                rejection.Code is not (SharpLinkErrorCode.Cancelled or SharpLinkErrorCode.DeadlineExceeded))))
                     {
                         progress?.PreserveLost(uncertain);
                         throw uncertain;
