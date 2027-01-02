@@ -199,6 +199,9 @@ public sealed partial class PeerSession
                     await PeerWriter.WaitForFlushAsync(flush, linked.Token).ConfigureAwait(false);
                     for (int i = 0; i < count; i++)
                     {
+                        // A pull can resume inside an existing batch without
+                        // going through the next credit reservation.
+                        LogicalBudget?.ObserveCallerCancellation();
                         byte[]? item = null;
                         while (true)
                         {
