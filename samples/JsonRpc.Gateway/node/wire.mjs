@@ -74,6 +74,8 @@ export class Peer {
   }
 
   frame(opcode, data) {
+    // A callback can finish after an unrelated RPC has returned and the caller has closed.
+    if (opcode === 1 && this.closing) throw new Error('WebSocket closing');
     const size = data.length;
     assert(size <= limit);
     const prefix = size < 126 ? 2 : size <= 65535 ? 4 : 10;
@@ -92,7 +94,20 @@ export class Peer {
     this.frame(1, Buffer.from(stringifyJson(message)));
   }
 
-  async receive(closing = false) {
+  async receive() {
+    if (this.closing) throw new Error('WebSocket closing');
+    assert(!this.reading, 'Concurrent WebSocket reads');
+    this.reading = this.readMessage();
+    try {
+      const message = await this.reading;
+      if (this.closing) throw new Error('WebSocket closing');
+      return message;
+    } finally {
+      this.reading = undefined;
+    }
+  }
+
+  async readMessage() {
     const parts = [];
     let length = 0;
     while (true) {
@@ -107,14 +122,14 @@ export class Peer {
         assert(final && size <= 125);
         const control = await this.read(size);
         if (opcode === 8) {
-          assert(closing && (!size || control.readUInt16BE() === 1000), 'Unexpected close');
+          assert(this.closing && (!size || control.readUInt16BE() === 1000), 'Unexpected close');
           return;
         }
         assert(opcode === 9 || opcode === 10);
         if (opcode === 9) this.frame(10, control);
         continue;
       }
-      assert(!closing && opcode === (parts.length ? 0 : 1), 'Expected a text message');
+      assert(opcode === (parts.length ? 0 : 1), 'Expected a text message');
       length += size;
       assert(length <= limit);
       parts.push(await this.read(size));
@@ -128,8 +143,19 @@ export class Peer {
     }
   }
 
-  async close() {
+  close() {
+    return this.closing ??= this.finish();
+  }
+
+  async finish() {
     this.frame(8, Buffer.from([3, 232]));
-    await this.receive(true);
+    // A failed RPC may have stopped waiting without cancelling the socket read.
+    // Let that reader consume the close frame, draining any data already in flight.
+    if (this.reading) {
+      let message = await this.reading;
+      while (message !== undefined) message = await this.readMessage();
+    } else {
+      assert.equal(await this.readMessage(), undefined, 'Expected WebSocket close');
+    }
   }
 }
