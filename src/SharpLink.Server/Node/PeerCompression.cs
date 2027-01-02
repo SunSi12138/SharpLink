@@ -64,8 +64,35 @@ public sealed partial class SharpLinkNode
         }
     }
 
-    // The compressed input and decoder are needed only while expanding. The
-    // result remains charged until the consumer has finished reading it.
+    // A request can wait for admission before a decoder or output buffer is
+    // available. Its input reservation transfers to that decoder without a gap.
+    internal sealed class CompressedInput(SharpLinkNode owner, int bytes) : IDisposable
+    {
+        private SharpLinkNode? _owner = owner;
+
+        public void Dispose()
+        {
+            var node = Interlocked.Exchange(ref _owner, null);
+            if (node != null) lock (node._decodeGate) node._compressedBytes -= bytes;
+        }
+    }
+
+    internal CompressedInput RetainCompressed(int bytes)
+    {
+        var input = new CompressedInput(this, bytes);
+        lock (_decodeGate) ChargeCompressed(bytes);
+        return input;
+    }
+
+    private void ChargeCompressed(int bytes)
+    {
+        if (_compressedBytes + bytes > Limits.MaxCompressedBytes)
+            throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
+                SharpLinkErrorDetails.ResourceExhausted.ServerRetainedCompressedBytes, "Compressed byte capacity exhausted.");
+        _compressedBytes += bytes;
+    }
+
+    // The result remains charged until the consumer has finished reading it.
     internal sealed class Expansion(SharpLinkNode owner, int size) : IBufferWriter<byte>, IDisposable
     {
         private SharpLinkNode? _owner = owner;
@@ -96,8 +123,11 @@ public sealed partial class SharpLinkNode
         }
     }
 
-    internal Expansion Expand(ISharpLinkCompressionProvider provider, ReadOnlyMemory<byte> data, int size, CancellationToken token)
+    internal Expansion Expand(ISharpLinkCompressionProvider provider, ReadOnlyMemory<byte> data, int size,
+        CancellationToken token, CompressedInput? retained = null)
     {
+        using var input = retained;
+        var charge = retained == null ? data.Length : 0;
         lock (_decodeGate)
         {
             if (_decoders >= Limits.MaxDecoders)
@@ -106,11 +136,8 @@ public sealed partial class SharpLinkNode
             if (_expandedBytes + size > Limits.MaxExpandedBytes)
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
                     SharpLinkErrorDetails.ResourceExhausted.ServerDecodedBytes, "Expanded byte capacity exhausted.");
-            if (_compressedBytes + data.Length > Limits.MaxCompressedBytes)
-                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
-                    SharpLinkErrorDetails.ResourceExhausted.ServerRetainedCompressedBytes, "Compressed byte capacity exhausted.");
+            ChargeCompressed(charge);
             ++_decoders;
-            _compressedBytes += data.Length;
             _expandedBytes += size;
         }
         bool transferred = false;
@@ -135,7 +162,7 @@ public sealed partial class SharpLinkNode
             lock (_decodeGate)
             {
                 --_decoders;
-                _compressedBytes -= data.Length;
+                _compressedBytes -= charge;
                 if (!transferred) _expandedBytes -= size;
             }
         }
@@ -267,15 +294,28 @@ public sealed partial class PeerSession
         public void Dispose() => Owner?.Dispose();
     }
 
-    private DecodedPayload DecodeBusiness(ReadOnlyMemory<byte> bytes, CancellationToken token)
+    private int ExpandedSize(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length < 5 || bytes[0] != 1) throw PeerFrame.Protocol();
+        var size = BinaryPrimitives.ReadInt32LittleEndian(bytes[1..]);
+        return size > 0 && size <= _maxPayload ? size : throw PeerFrame.Protocol();
+    }
+
+    private SharpLinkNode.CompressedInput? RetainInput(ReadOnlyMemory<byte> bytes)
+    {
+        if (_compression == null || bytes.IsEmpty || bytes.Span[0] == 0) return null;
+        _ = ExpandedSize(bytes.Span);
+        return _node.RetainCompressed(bytes.Length - 5);
+    }
+
+    private DecodedPayload DecodeBusiness(ReadOnlyMemory<byte> bytes, CancellationToken token,
+        SharpLinkNode.CompressedInput? retained = null)
     {
         if (_compression is not { } compression) return new(bytes);
         if (bytes.IsEmpty) throw PeerFrame.Protocol();
         if (bytes.Span[0] == 0) return new(bytes[1..]);
-        if (bytes.Span[0] != 1 || bytes.Length < 5) throw PeerFrame.Protocol();
-        var size = BinaryPrimitives.ReadInt32LittleEndian(bytes.Span[1..]);
-        if (size <= 0 || size > _maxPayload) throw PeerFrame.Protocol();
-        var expanded = _node.Expand(compression.Provider, bytes[5..], size, token);
+        var size = ExpandedSize(bytes.Span);
+        var expanded = _node.Expand(compression.Provider, bytes[5..], size, token, retained);
         return new(expanded.Bytes, expanded);
     }
 

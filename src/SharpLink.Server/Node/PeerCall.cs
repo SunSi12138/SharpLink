@@ -395,6 +395,7 @@ public sealed partial class PeerSession
     private void AcceptCall(PeerFrame frame)
     {
         bool reserved = false;
+        SharpLinkNode.CompressedInput? compressed = null;
         ReadOnlyMemory<byte> body = frame.Tail == null ? frame.Body : frame.Tail.Bytes;
         try
         {
@@ -428,6 +429,7 @@ public sealed partial class PeerSession
             reserved = true;
             if (Interlocked.Add(ref _buffered, body.Length) > _node.Limits.ReceiveBytes)
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Request buffer capacity exhausted.");
+            compressed = RetainInput(args);
             // Register before the reader can encounter Cancel, Credit or End,
             // and before GoAway can publish the boundary. A custom clock can
             // reenter drain even from the first timestamp or timer creation.
@@ -441,10 +443,11 @@ public sealed partial class PeerSession
             else pending = _node.AcquireAsync<object>(null, EndpointName, Authentication, SessionId, target.Contract,
                 target.Method.MethodId, target.Generation, call.Token, call.Cancellation, timing, dispatch.Lease, probe);
             frame.Tail?.Retain();
-            dispatch.Queue(call, new(pending, args, body.Length, deadline, metadata, timing, frame.Tail));
+            dispatch.Queue(call, new(pending, args, body.Length, deadline, metadata, timing, frame.Tail, compressed));
         }
         catch (Exception error)
         {
+            compressed?.Dispose();
             if (reserved) Interlocked.Add(ref _buffered, -body.Length);
             _ = RejectBeforeDispatchAsync(frame.Id, error);
         }
@@ -472,7 +475,10 @@ public sealed partial class PeerSession
         catch (Exception error)
         {
             if (!call.Token.IsCancellationRequested)
+            {
+                request.Compressed?.Dispose();
                 return new(RejectBeforeDispatchAsync(call.Id, error, request.Input, request.Bytes));
+            }
             // A Cancel, disconnect or inline timer tick already won. Preserve
             // the normal cancelled admission path, including OneWay semantics.
             deadline = default;
@@ -498,7 +504,7 @@ public sealed partial class PeerSession
 
     private readonly record struct InboundInvocation(ValueTask<RpcServiceCall<object>> Pending,
         ReadOnlyMemory<byte> Arguments, int Bytes, RpcDeadline Deadline, SharpLinkMetadata? Metadata,
-        NodeTelemetry.AdmissionTiming? Timing, PeerPayload? Input);
+        NodeTelemetry.AdmissionTiming? Timing, PeerPayload? Input, SharpLinkNode.CompressedInput? Compressed);
 
     // A directly receipted response can finish the invocation synchronously.
     // The dispatch keeps the call registered until both owners are done.
@@ -534,7 +540,7 @@ public sealed partial class PeerSession
                     // the negotiated discriminator for an empty argument list.
                     trace?.Failure?.Stage(RpcFailureStage.Decode);
                     using var decoded = request.Bytes == sizeof(ulong) ? new DecodedPayload(default) :
-                        DecodeBusiness(request.Arguments, call.Token);
+                        DecodeBusiness(request.Arguments, call.Token, request.Compressed);
                     trace?.Failure?.Stage(RpcFailureStage.Execute, "application");
                     await lease.ActivateAsync(SessionId).ConfigureAwait(false);
                     // The generated stub still has to validate the argument
@@ -566,6 +572,8 @@ public sealed partial class PeerSession
         {
             // Cancellation may precede the physical handler's return. The
             // request belongs to that handler until the invocation exits.
+            // Admission rejection and cancellation can bypass the decoder.
+            request.Compressed?.Dispose();
             request.Input?.Dispose();
             Interlocked.Add(ref _buffered, -request.Bytes);
             try { if (lease != null) await lease.DisposeAsync().ConfigureAwait(false); }
