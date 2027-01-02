@@ -11,12 +11,12 @@ public sealed partial class NodeV5Tests
         internal readonly TaskCompletionSource Cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly IOException Failure = new("Injected failure after writing frame bytes.");
-        internal bool Armed;
+        internal volatile bool Armed;
         internal int Attempts;
 
         public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            if (!Volatile.Read(ref Armed) || Interlocked.Increment(ref Attempts) != 1)
+            if (!Armed || Interlocked.Increment(ref Attempts) != 1)
             {
                 await base.WriteAsync(buffer, cancellationToken);
                 return;
@@ -56,7 +56,7 @@ public sealed partial class NodeV5Tests
         await using var peer = await OpenBudgetPeerAsync(node, wire, ct);
         try
         {
-            Volatile.Write(ref stream.Armed, true);
+            stream.Armed = true;
             await wire.WriteAsync(14, 1, 42, [5]);
             await stream.Sent.Task.WaitAsync(ct);
             if (cancel)
@@ -104,7 +104,7 @@ public sealed partial class NodeV5Tests
             .Dial("wire", () => new DrainPipeFactory(transport)).AllowAnonymous("wire").Build();
         await using var remote = new StreamTransportConnection(new NetworkStream(accepted, ownsSocket: true));
         await node.StartAsync(ct);
-        Volatile.Write(ref stream.Armed, !ready);
+        stream.Armed = !ready;
         var opening = node.OpenSessionAsync("wire", ct);
         byte[] hello = [.. WireHello(3), 1, 0, 0, 0, 0, 0];
         BinaryPrimitives.WriteInt32LittleEndian(hello.AsSpan(18), node.Limits.MaxPayloadBytes);
@@ -112,7 +112,7 @@ public sealed partial class NodeV5Tests
         {
             var wire = new WirePeer(remote, ct);
             (await wire.ReadAsync(0, 0, 0)).End(hello);
-            Volatile.Write(ref stream.Armed, true);
+            stream.Armed = true;
             try
             {
                 await wire.WriteAsync(1, 0, 0, hello);
