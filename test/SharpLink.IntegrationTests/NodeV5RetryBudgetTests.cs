@@ -82,7 +82,12 @@ public sealed partial class NodeV5Tests
         // Keep these values for a second check after both spans have stopped.
         var ids = new ConcurrentDictionary<Activity, (string? Parent, string? Id)>();
         using var samples = new FailureSamples(activity =>
-            ids.TryAdd(activity, (activity.ParentId, activity.Id)));
+        {
+            // An earlier span exporter can read the binary parent before a
+            // later listener needs the W3C string, including the trace flags.
+            _ = activity.ParentSpanId;
+            ids.TryAdd(activity, (activity.ParentId, activity.Id));
+        });
         clock.ObserveAttempts = true;
         var pending = proxy.Service.Read(new byte[1024], ct).AsTask();
         await Task.WhenAny(pending, clock.BackoffArmed.Task).WaitAsync(ct);
