@@ -221,9 +221,15 @@ public sealed partial class PeerSession
             else if (reason.CallerCancellation is { IsCancellationRequested: true } caller)
                 Result.TrySetCanceled(caller);
             else if (_session._closed.IsCancellationRequested) faulted = Result.TrySetException(Disconnected());
-            // A peer cancellation is an independent terminal. Keep its
-            // identity available to Classify even if the waiter runs late.
-            else faulted = Result.TrySetException(new TaskCanceledException(null, null, reason.Token));
+            else
+            {
+                // Complete may race Finish after checking the result. Keep the
+                // private token for Classify without reopening a disposed source.
+                // Only an observer firing during construction can lack the cache.
+                var token = Token;
+                if (!token.CanBeCanceled) token = reason.Token;
+                faulted = Result.TrySetException(new TaskCanceledException(null, null, token));
+            }
             // Cancellation can race admission, even before the writer is
             // obtained and the reply can be awaited.
             if (faulted) _ = Result.Task.Exception;
