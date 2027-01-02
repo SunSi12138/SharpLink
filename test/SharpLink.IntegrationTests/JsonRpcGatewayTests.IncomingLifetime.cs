@@ -436,7 +436,9 @@ public sealed partial class JsonRpcGatewayTests
         var held = new HeldIncoming(ct);
         await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions
         {
-            MaxConcurrentRequests = 2, MaxActiveStreams = 1, StreamWindow = 1
+            MaxConcurrentRequests = 2,
+            MaxActiveStreams = 1,
+            StreamWindow = 1
         });
         gateway.RegisterService<IJsonInboundLifetime>(held);
         gateway.RegisterService<IJsonGateway>(new JsonGateway());
