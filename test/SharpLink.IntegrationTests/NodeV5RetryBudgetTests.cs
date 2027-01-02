@@ -9,7 +9,7 @@ public sealed partial class NodeV5Tests
 {
     // Model a timer thread that runs the first retry callback late. Keep
     // request, control and logical deadlines on the same monotonic clock.
-    private sealed class LateBackoffClock(int delayMs) : TimeProvider
+    private class LateBackoffClock(int delayMs) : TimeProvider
     {
         private readonly ManualTimeProvider _clock = new();
         internal readonly TaskCompletionSource BackoffArmed = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -25,6 +25,74 @@ public sealed partial class NodeV5Tests
             var timer = _clock.CreateTimer(callback, state, TimeSpan.FromMilliseconds(delayMs), period);
             BackoffArmed.TrySetResult();
             return timer;
+        }
+    }
+
+    private sealed class RetryCleanupClock() : LateBackoffClock(10)
+    {
+        internal bool ObserveAttempts;
+        internal int Disposals;
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = base.CreateTimer(callback, state, dueTime, period);
+            return ObserveAttempts && state is DeadlineCancellation ? new AttemptTimer(this, timer) : timer;
+        }
+
+        private sealed class AttemptTimer(RetryCleanupClock clock, ITimer timer) : ITimer
+        {
+            public bool Change(TimeSpan dueTime, TimeSpan period) => timer.Change(dueTime, period);
+            public ValueTask DisposeAsync() => timer.DisposeAsync();
+            public void Dispose()
+            {
+                timer.Dispose();
+                if (Interlocked.Increment(ref clock.Disposals) != 1) return;
+                // A failed cleanup left context flow suppressed before backoff.
+                _ = ExecutionContext.SuppressFlow();
+                throw new InvalidOperationException("Injected attempt timer disposal failure.");
+            }
+        }
+    }
+
+    [Test]
+    [NotInParallel]
+    public async Task RejectedAttemptTimerCannotDetachTheRetryFromItsLogicalActivity()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var clock = new RetryCleanupClock();
+        var requests = new Pipe();
+        var replies = new Pipe();
+        await using var remote = new DrainPipe(replies, requests);
+        await using var node = SharpLinkNode.CreateBuilder()
+            .UseLimits(new() { SendBytes = 1024, ControlReserve = 64, ResponseReserve = 64, MaxIdempotentAttempts = 2 })
+            .ConfigureRuntime(builder => builder.UseTimeProvider(clock))
+            .Dial("wire", () => new DrainPipeFactory(new DrainPipe(requests, replies)))
+            .AllowAnonymous("wire").Build();
+        var wire = new WirePeer(remote, ct);
+        await using var peer = await OpenBudgetPeerAsync(node, wire, ct);
+        var proxy = peer.CreateProxy<IObservedRead>();
+        var preparing = proxy.PrepareAsync(TimeSpan.FromSeconds(10), ct).AsTask();
+        await wire.GrantAsync(0, 1, node.ResolveContract(typeof(IObservedRead)).Contract, 0x1000001);
+        await preparing.WaitAsync(ct);
+
+        // The body fits the negotiated payload but exceeds the local request lane.
+        // Both attempts fail inside OpenCall, before a writer owns the request.
+        using var samples = new FailureSamples();
+        clock.ObserveAttempts = true;
+        var pending = proxy.Service.Read(new byte[1024], ct).AsTask();
+        await Task.WhenAny(pending, clock.BackoffArmed.Task).WaitAsync(ct);
+        clock.Advance(10);
+        await ExpectAsync<SharpLinkException>(() => pending.WaitAsync(ct),
+            error => error.Code == SharpLinkErrorCode.ResourceExhausted);
+        var logical = samples.Calls.Single();
+        var attempts = samples.Attempts;
+        Check(attempts.Length == 2 && clock.Disposals == 2, "Expected two rejected attempts and two timer disposals.");
+        for (int i = 0; i < attempts.Length; ++i)
+        {
+            CheckFailureEvent(attempts[i], SharpLinkErrorCode.ResourceExhausted, "Queue", "framework", false,
+                SharpLinkErrorDetails.ResourceExhausted.SendQueueCapacity, number: i + 1, submitted: false);
+            Check(attempts[i].ParentId == logical.Id, $"Attempt {i + 1} lost the logical call as its parent.");
         }
     }
 
