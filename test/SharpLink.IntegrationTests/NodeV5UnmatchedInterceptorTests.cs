@@ -98,4 +98,65 @@ public sealed partial class NodeV5Tests
         CheckFailureEvent(samples.Attempts.Single(), code, "Stream", source, true);
         Check(peer.IsActive && peer.ReservedStreamBytes == 0, "The reader leaked credit or closed its connection.");
     }
+
+    [Test, NotInParallel]
+    public async Task CallerCancellationAlreadyVisibleAtAttemptEntryPreventsSubmission()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var caller = new CancellationTokenSource();
+        using var resume = new ManualResetEventSlim();
+        var ct = guard.Token;
+        var pipe = "n5-caller-" + Guid.NewGuid().ToString("N");
+        var calls = 0;
+        var instance = new Counter(2)
+        {
+            Nested = (value, _) =>
+            {
+                Interlocked.Increment(ref calls);
+                return new(value);
+            }
+        };
+        await using var server = SharpLinkNode.CreateBuilder().ListenPipe("api", pipe).AllowAnonymous("api").Build();
+        await using var client = SharpLinkNode.CreateBuilder().DialPipe("dial", pipe).AllowAnonymous("dial").Build();
+        await using var service = await server.CreateServiceAsync<INodeV5Counter>(instance, Expose.On("api"), ct);
+        await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
+        var peer = await client.OpenSessionAsync("dial", ct);
+        var proxy = peer.CreateProxy<INodeV5Counter>();
+        await proxy.PrepareAsync(TimeSpan.FromSeconds(5), ct);
+        Task? cancelled = null;
+        CancellationTokenRegistration registration = default;
+        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var observer = new ActivityListener
+        {
+            ShouldListenTo = source => source == NodeTelemetry.ActivitySource,
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+            ActivityStarted = activity =>
+            {
+                if (activity.Kind != ActivityKind.Client || activity.OperationName != "rpc.attempt" || cancelled != null) return;
+                // The new callback must delay all earlier registrations. The
+                // original token is already signalled before OpenCall runs.
+                registration = caller.Token.Register(() =>
+                {
+                    blocked.SetResult();
+                    resume.Wait(ct);
+                });
+                cancelled = caller.CancelAsync();
+            }
+        };
+        try
+        {
+            var pending = proxy.Service.Add(1, caller.Token).AsTask();
+            await blocked.Task.WaitAsync(ct);
+            Check(caller.IsCancellationRequested && cancelled is { IsCompleted: false }, "The caller was not held.");
+            await ExpectAsync<OperationCanceledException>(() => pending.WaitAsync(ct), e => e.CancellationToken == caller.Token);
+            Check(Volatile.Read(ref calls) == 0, "Cancellation visible during preparation was ignored at submission.");
+        }
+        finally
+        {
+            resume.Set();
+            if (cancelled != null) await cancelled.WaitAsync(ct);
+            registration.Dispose();
+        }
+        Check(await proxy.Service.Add(40, ct) == 42 && calls == 1 && peer.IsActive, "The next request was affected.");
+    }
 }
