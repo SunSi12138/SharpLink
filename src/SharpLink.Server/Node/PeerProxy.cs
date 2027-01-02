@@ -616,9 +616,17 @@ public sealed partial class PeerSession
             // the upload. Inner disposal also returns straight to a wrapper.
             if (request.Interceptor?.Upload != null) _ = call.StopUpload();
             owner.ObserveOutput(null);
-            // Only the owner's cached failure has already been translated.
-            var caller = failure == null ? request.Plain?.CallerCancellation ?? token : token;
-            failure ??= owner.Failure;
+            // The owner may have translated a paused stream's cancellation
+            // back to either original caller. Direct physical errors still
+            // carry the token of the physical pull, including an interceptor's next.
+            var caller = token;
+            if (failure == null)
+            {
+                failure = owner.Failure;
+                if (failure is OperationCanceledException cancelled &&
+                    request.Budget?.CallerCancellation is { IsCancellationRequested: true } original &&
+                    cancelled.CancellationToken == original) caller = original;
+            }
             progress?.FinishAttempt(failure);
             attempt?.Complete(failure, abandoned: failure == null && !completed, submitted: call.Submitted,
                 caller: caller, progress: progress, interceptor: request.Budget);
