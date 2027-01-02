@@ -1,0 +1,2899 @@
+{
+  "baseline": "a21e0a4ef2da74cc54bdf19fa9ed173e3b34b867",
+  "baselineTag": "refs/tags/v3.3.0",
+  "candidate": "24b8b66c2edfa77fa7ee9afef344fc124153ae77",
+  "runtime": "10.0.16",
+  "profile": "full",
+  "rounds": 6,
+  "results": [
+    {
+      "cell": {
+        "shape": "unary",
+        "workers": 1,
+        "operations": 8192,
+        "rate": 0
+      },
+      "candidate": {
+        "setupMs": {
+          "median": 131.51187,
+          "min": 128.857849,
+          "max": 154.622646
+        },
+        "residentBytes": {
+          "median": 77398016.0,
+          "min": 76824576,
+          "max": 77996032
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 28304.41,
+          "min": 24579.251,
+          "max": 29679.543
+        },
+        "warmMedianUs": {
+          "median": 53.485,
+          "min": 46.9185,
+          "max": 59.38
+        },
+        "p50Us": {
+          "median": 39.077,
+          "min": 38.578,
+          "max": 40.746
+        },
+        "p99Us": {
+          "median": 67.88050000000001,
+          "min": 65.679,
+          "max": 75.274
+        },
+        "p999Us": {
+          "median": 103.9125,
+          "min": 94.778,
+          "max": 260.699
+        },
+        "throughput": {
+          "median": 24199.82969612777,
+          "min": 23257.034918771442,
+          "max": 24446.168063752837
+        },
+        "cpuMs": {
+          "median": 997.9735000000001,
+          "min": 963.539,
+          "max": 1034.203
+        },
+        "allocatedBytesPerOperation": {
+          "median": 2370.97607421875,
+          "min": 2370.3955078125,
+          "max": 2371.3876953125
+        }
+      },
+      "status": "Review",
+      "baseline": {
+        "setupMs": {
+          "median": 176.72457,
+          "min": 169.783829,
+          "max": 724.145965
+        },
+        "residentBytes": {
+          "median": 64870400.0,
+          "min": 64200704,
+          "max": 65646592
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 20835.879999999997,
+          "min": 17994.63,
+          "max": 24254.726
+        },
+        "warmMedianUs": {
+          "median": 50.469,
+          "min": 37.3915,
+          "max": 54.322
+        },
+        "p50Us": {
+          "median": 32.1035,
+          "min": 31.658,
+          "max": 34.047
+        },
+        "p99Us": {
+          "median": 55.7265,
+          "min": 54.502,
+          "max": 61.013
+        },
+        "p999Us": {
+          "median": 130.2725,
+          "min": 71.543,
+          "max": 276.298
+        },
+        "throughput": {
+          "median": 28960.31971403765,
+          "min": 27776.25565569508,
+          "max": 29499.601344864932
+        },
+        "cpuMs": {
+          "median": 821.351,
+          "min": 798.997,
+          "max": 857.437
+        },
+        "allocatedBytesPerOperation": {
+          "median": 569.00439453125,
+          "min": 568.91796875,
+          "max": 569.1640625
+        }
+      },
+      "pairedMedianChangePercent": {
+        "throughput": -16.60587541538201,
+        "p99Us": 19.329436105437416
+      }
+    },
+    {
+      "cell": {
+        "shape": "unary",
+        "workers": 1,
+        "operations": 8192,
+        "rate": 2000
+      },
+      "candidate": {
+        "setupMs": {
+          "median": 121.861151,
+          "min": 119.349985,
+          "max": 124.600963
+        },
+        "residentBytes": {
+          "median": 87791616.0,
+          "min": 87678976,
+          "max": 87883776
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 22930.315499999997,
+          "min": 22598.117,
+          "max": 23633.207
+        },
+        "warmMedianUs": {
+          "median": 48.149249999999995,
+          "min": 46.9565,
+          "max": 54.172
+        },
+        "p50Us": {
+          "median": 31.254,
+          "min": 29.513,
+          "max": 35.783
+        },
+        "p99Us": {
+          "median": 81.142,
+          "min": 75.792,
+          "max": 83.669
+        },
+        "p999Us": {
+          "median": 422.1855,
+          "min": 158.119,
+          "max": 699.55
+        },
+        "throughput": {
+          "median": 2000.2267615474002,
+          "min": 2000.2257178542127,
+          "max": 2000.228433802865
+        },
+        "cpuMs": {
+          "median": 16184.9515,
+          "min": 16172.381,
+          "max": 16221.902
+        },
+        "allocatedBytesPerOperation": {
+          "median": 2616.98388671875,
+          "min": 2608.6396484375,
+          "max": 2624.71484375
+        }
+      },
+      "status": "Review",
+      "baseline": {
+        "setupMs": {
+          "median": 167.08536700000002,
+          "min": 161.636184,
+          "max": 172.211199
+        },
+        "residentBytes": {
+          "median": 75208704.0,
+          "min": 74911744,
+          "max": 75501568
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 16921.7975,
+          "min": 16800.878,
+          "max": 21561.376
+        },
+        "warmMedianUs": {
+          "median": 37.171,
+          "min": 36.185,
+          "max": 43.5755
+        },
+        "p50Us": {
+          "median": 28.039,
+          "min": 25.598,
+          "max": 41.491
+        },
+        "p99Us": {
+          "median": 70.489,
+          "min": 67.656,
+          "max": 129.899
+        },
+        "p999Us": {
+          "median": 643.4685,
+          "min": 257.157,
+          "max": 1282.154
+        },
+        "throughput": {
+          "median": 2000.2262978192516,
+          "min": 2000.218728508308,
+          "max": 2000.2272367528376
+        },
+        "cpuMs": {
+          "median": 16180.146,
+          "min": 12002.206,
+          "max": 16222.922
+        },
+        "allocatedBytesPerOperation": {
+          "median": 570.05810546875,
+          "min": 569.5078125,
+          "max": 572.4375
+        }
+      },
+      "pairedMedianChangePercent": {
+        "throughput": 4.3535223748225604e-05,
+        "p99Us": 12.288735302765863
+      }
+    },
+    {
+      "cell": {
+        "shape": "unary",
+        "workers": 8,
+        "operations": 8192,
+        "rate": 0
+      },
+      "candidate": {
+        "setupMs": {
+          "median": 122.1027955,
+          "min": 118.569835,
+          "max": 125.077733
+        },
+        "residentBytes": {
+          "median": 77172736.0,
+          "min": 77033472,
+          "max": 77447168
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 23170.184999999998,
+          "min": 22774.956,
+          "max": 24772.704
+        },
+        "warmMedianUs": {
+          "median": 275.50175,
+          "min": 195.1555,
+          "max": 393.376
+        },
+        "p50Us": {
+          "median": 80.8625,
+          "min": 76.846,
+          "max": 81.804
+        },
+        "p99Us": {
+          "median": 132.67000000000002,
+          "min": 125.34,
+          "max": 139.521
+        },
+        "p999Us": {
+          "median": 411.828,
+          "min": 219.301,
+          "max": 681.461
+        },
+        "throughput": {
+          "median": 96651.97811016516,
+          "min": 94835.46348077546,
+          "max": 100860.34291113017
+        },
+        "cpuMs": {
+          "median": 294.577,
+          "min": 286.853,
+          "max": 302.736
+        },
+        "allocatedBytesPerOperation": {
+          "median": 2371.20703125,
+          "min": 2370.509765625,
+          "max": 2372.830078125
+        }
+      },
+      "status": "Review",
+      "baseline": {
+        "setupMs": {
+          "median": 162.216376,
+          "min": 161.644377,
+          "max": 165.139963
+        },
+        "residentBytes": {
+          "median": 64385024.0,
+          "min": 64327680,
+          "max": 64557056
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 16851.839500000002,
+          "min": 16540.174,
+          "max": 17494.479
+        },
+        "warmMedianUs": {
+          "median": 418.70375,
+          "min": 355.623,
+          "max": 537.3935
+        },
+        "p50Us": {
+          "median": 73.081,
+          "min": 71.828,
+          "max": 75.204
+        },
+        "p99Us": {
+          "median": 124.213,
+          "min": 115.37,
+          "max": 126.021
+        },
+        "p999Us": {
+          "median": 340.9385,
+          "min": 331.472,
+          "max": 396.981
+        },
+        "throughput": {
+          "median": 106680.42622078385,
+          "min": 103454.75746148494,
+          "max": 108637.07875531772
+        },
+        "cpuMs": {
+          "median": 267.96799999999996,
+          "min": 262.9,
+          "max": 272.348
+        },
+        "allocatedBytesPerOperation": {
+          "median": 570.60986328125,
+          "min": 570.025390625,
+          "max": 571.5302734375
+        }
+      },
+      "pairedMedianChangePercent": {
+        "throughput": -9.488575707608204,
+        "p99Us": 8.675658526339191
+      }
+    },
+    {
+      "cell": {
+        "shape": "unary",
+        "workers": 8,
+        "operations": 8192,
+        "rate": 2000
+      },
+      "candidate": {
+        "setupMs": {
+          "median": 122.74255249999999,
+          "min": 121.609686,
+          "max": 124.310544
+        },
+        "residentBytes": {
+          "median": 88178688.0,
+          "min": 87924736,
+          "max": 88248320
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 23440.066,
+          "min": 22829.693,
+          "max": 24006.147
+        },
+        "warmMedianUs": {
+          "median": 278.17575,
+          "min": 218.28,
+          "max": 296.0985
+        },
+        "p50Us": {
+          "median": 50.2645,
+          "min": 47.426,
+          "max": 58.854
+        },
+        "p99Us": {
+          "median": 1114.2615,
+          "min": 755.185,
+          "max": 1902.977
+        },
+        "p999Us": {
+          "median": 2664.7484999999997,
+          "min": 1577.618,
+          "max": 3073.703
+        },
+        "throughput": {
+          "median": 2000.1927236491517,
+          "min": 2000.1862605089357,
+          "max": 2000.2096665089687
+        },
+        "cpuMs": {
+          "median": 15338.2165,
+          "min": 15008.578,
+          "max": 15580.225
+        },
+        "allocatedBytesPerOperation": {
+          "median": 3080.56640625,
+          "min": 3056.298828125,
+          "max": 3131.98046875
+        }
+      },
+      "status": "Passed",
+      "baseline": {
+        "setupMs": {
+          "median": 163.07208450000002,
+          "min": 162.601177,
+          "max": 167.249058
+        },
+        "residentBytes": {
+          "median": 79208448.0,
+          "min": 79011840,
+          "max": 79659008
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 17059.8325,
+          "min": 16622.949,
+          "max": 17602.784
+        },
+        "warmMedianUs": {
+          "median": 416.8285,
+          "min": 342.0925,
+          "max": 456.315
+        },
+        "p50Us": {
+          "median": 43.684,
+          "min": 41.724,
+          "max": 46.15
+        },
+        "p99Us": {
+          "median": 1171.8355000000001,
+          "min": 961.847,
+          "max": 1510.01
+        },
+        "p999Us": {
+          "median": 2384.9025,
+          "min": 2028.893,
+          "max": 2665.048
+        },
+        "throughput": {
+          "median": 2000.2036345009292,
+          "min": 2000.2006866394495,
+          "max": 2000.21008016999
+        },
+        "cpuMs": {
+          "median": 15284.948,
+          "min": 14972.877,
+          "max": 15429.257
+        },
+        "allocatedBytesPerOperation": {
+          "median": 1038.4248046875,
+          "min": 1015.0,
+          "max": 1069.2568359375
+        }
+      },
+      "pairedMedianChangePercent": {
+        "throughput": -0.0004740079253662266,
+        "p99Us": -3.1913708503608307
+      }
+    },
+    {
+      "cell": {
+        "shape": "unary",
+        "workers": 128,
+        "operations": 8192,
+        "rate": 0
+      },
+      "candidate": {
+        "setupMs": {
+          "median": 122.7161585,
+          "min": 121.473425,
+          "max": 123.659238
+        },
+        "residentBytes": {
+          "median": 77821952.0,
+          "min": 77746176,
+          "max": 78016512
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 22785.768,
+          "min": 22539.236,
+          "max": 25723.705
+        },
+        "warmMedianUs": {
+          "median": 1083.8577500000001,
+          "min": 867.132,
+          "max": 1258.669
+        },
+        "p50Us": {
+          "median": 553.553,
+          "min": 527.209,
+          "max": 592.978
+        },
+        "p99Us": {
+          "median": 1775.7545,
+          "min": 1580.171,
+          "max": 2100.759
+        },
+        "p999Us": {
+          "median": 2078.0045,
+          "min": 1921.127,
+          "max": 2247.071
+        },
+        "throughput": {
+          "median": 216897.9646736735,
+          "min": 203147.1893884558,
+          "max": 226822.78564463175
+        },
+        "cpuMs": {
+          "median": 137.9125,
+          "min": 134.949,
+          "max": 148.674
+        },
+        "allocatedBytesPerOperation": {
+          "median": 2451.14453125,
+          "min": 2439.6455078125,
+          "max": 2467.9033203125
+        }
+      },
+      "status": "Review",
+      "baseline": {
+        "setupMs": {
+          "median": 163.492047,
+          "min": 160.415316,
+          "max": 167.114854
+        },
+        "residentBytes": {
+          "median": 65273856.0,
+          "min": 65110016,
+          "max": 65380352
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 16913.7575,
+          "min": 16625.958,
+          "max": 17055.734
+        },
+        "warmMedianUs": {
+          "median": 1065.75025,
+          "min": 842.553,
+          "max": 1307.431
+        },
+        "p50Us": {
+          "median": 473.551,
+          "min": 446.836,
+          "max": 514.794
+        },
+        "p99Us": {
+          "median": 991.788,
+          "min": 804.156,
+          "max": 1034.981
+        },
+        "p999Us": {
+          "median": 1188.2355,
+          "min": 902.871,
+          "max": 2040.618
+        },
+        "throughput": {
+          "median": 256579.52263778556,
+          "min": 242155.443575742,
+          "max": 275675.1416132972
+        },
+        "cpuMs": {
+          "median": 115.5755,
+          "min": 110.424,
+          "max": 119.74
+        },
+        "allocatedBytesPerOperation": {
+          "median": 616.7890625,
+          "min": 600.87109375,
+          "max": 627.826171875
+        }
+      },
+      "pairedMedianChangePercent": {
+        "throughput": -16.914876580789894,
+        "p99Us": 98.33472330403856
+      }
+    },
+    {
+      "cell": {
+        "shape": "unary",
+        "workers": 128,
+        "operations": 8192,
+        "rate": 2000
+      },
+      "candidate": {
+        "setupMs": {
+          "median": 122.1877145,
+          "min": 121.797792,
+          "max": 127.094312
+        },
+        "residentBytes": {
+          "median": 89006080.0,
+          "min": 88760320,
+          "max": 89186304
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 23156.09,
+          "min": 22886.644,
+          "max": 24399.573
+        },
+        "warmMedianUs": {
+          "median": 915.95075,
+          "min": 739.1465,
+          "max": 1262.994
+        },
+        "p50Us": {
+          "median": 49.6135,
+          "min": 46.801,
+          "max": 52.249
+        },
+        "p99Us": {
+          "median": 1330.954,
+          "min": 1091.366,
+          "max": 1586.836
+        },
+        "p999Us": {
+          "median": 2441.3599999999997,
+          "min": 2178.65,
+          "max": 3019.475
+        },
+        "throughput": {
+          "median": 2000.2244241063272,
+          "min": 2000.2211328456024,
+          "max": 2000.226755198233
+        },
+        "cpuMs": {
+          "median": 15043.2065,
+          "min": 14636.055,
+          "max": 15292.551
+        },
+        "allocatedBytesPerOperation": {
+          "median": 13789.48681640625,
+          "min": 11879.7900390625,
+          "max": 13853.8173828125
+        }
+      },
+      "status": "Review",
+      "baseline": {
+        "setupMs": {
+          "median": 164.0874485,
+          "min": 159.666704,
+          "max": 165.082312
+        },
+        "residentBytes": {
+          "median": 88135680.0,
+          "min": 87572480,
+          "max": 88481792
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 17006.3175,
+          "min": 16859.853,
+          "max": 17470.745
+        },
+        "warmMedianUs": {
+          "median": 985.601,
+          "min": 880.572,
+          "max": 1327.0375
+        },
+        "p50Us": {
+          "median": 46.379000000000005,
+          "min": 44.261,
+          "max": 51.697
+        },
+        "p99Us": {
+          "median": 1127.346,
+          "min": 986.354,
+          "max": 1500.91
+        },
+        "p999Us": {
+          "median": 2771.3785,
+          "min": 2175.677,
+          "max": 3041.305
+        },
+        "throughput": {
+          "median": 2000.2190422976907,
+          "min": 2000.2070267989234,
+          "max": 2000.2259547241038
+        },
+        "cpuMs": {
+          "median": 15054.2675,
+          "min": 14965.301,
+          "max": 15159.167
+        },
+        "allocatedBytesPerOperation": {
+          "median": 11579.2744140625,
+          "min": 10680.5791015625,
+          "max": 11850.154296875
+        }
+      },
+      "pairedMedianChangePercent": {
+        "throughput": 0.0002217290032135999,
+        "p99Us": 22.580150062645757
+      }
+    },
+    {
+      "cell": {
+        "shape": "bidi",
+        "workers": 1,
+        "operations": 8192,
+        "rate": 0
+      },
+      "candidate": {
+        "setupMs": {
+          "median": 124.8640145,
+          "min": 121.469949,
+          "max": 130.177349
+        },
+        "residentBytes": {
+          "median": 77953024.0,
+          "min": 77328384,
+          "max": 78393344
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 23815.2065,
+          "min": 23224.917,
+          "max": 24352.462
+        },
+        "warmMedianUs": {
+          "median": 49.9805,
+          "min": 40.9145,
+          "max": 56.568
+        },
+        "p50Us": {
+          "median": 33.798500000000004,
+          "min": 32.73,
+          "max": 36.996
+        },
+        "p99Us": {
+          "median": 53.581,
+          "min": 51.318,
+          "max": 60.857
+        },
+        "p999Us": {
+          "median": 127.78800000000001,
+          "min": 67.813,
+          "max": 137.123
+        },
+        "throughput": {
+          "median": 28115.385309648897,
+          "min": 25919.804542398917,
+          "max": 28739.558597707684
+        },
+        "cpuMs": {
+          "median": 1122.2694999999999,
+          "min": 1112.035,
+          "max": 1216.77
+        },
+        "allocatedBytesPerOperation": {
+          "median": 2370.888671875,
+          "min": 2370.12109375,
+          "max": 2371.0966796875
+        }
+      },
+      "status": "Unsupported",
+      "reason": "v3.3.0 has no reverse service publication on the same session"
+    },
+    {
+      "cell": {
+        "shape": "bidi",
+        "workers": 1,
+        "operations": 8192,
+        "rate": 2000
+      },
+      "candidate": {
+        "setupMs": {
+          "median": 122.5104715,
+          "min": 119.99945,
+          "max": 130.990528
+        },
+        "residentBytes": {
+          "median": 87924736.0,
+          "min": 87715840,
+          "max": 88125440
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 23209.1215,
+          "min": 22691.997,
+          "max": 24598.311
+        },
+        "warmMedianUs": {
+          "median": 50.74425,
+          "min": 45.784,
+          "max": 53.9115
+        },
+        "p50Us": {
+          "median": 32.775,
+          "min": 31.475,
+          "max": 35.8
+        },
+        "p99Us": {
+          "median": 83.846,
+          "min": 78.501,
+          "max": 90.341
+        },
+        "p999Us": {
+          "median": 472.23249999999996,
+          "min": 293.024,
+          "max": 663.466
+        },
+        "throughput": {
+          "median": 2000.2260204127779,
+          "min": 2000.2221877668974,
+          "max": 2000.2276010934943
+        },
+        "cpuMs": {
+          "median": 16175.296,
+          "min": 16074.037,
+          "max": 16204.361
+        },
+        "allocatedBytesPerOperation": {
+          "median": 2615.70556640625,
+          "min": 2610.94921875,
+          "max": 2624.66015625
+        }
+      },
+      "status": "Unsupported",
+      "reason": "v3.3.0 has no reverse service publication on the same session"
+    },
+    {
+      "cell": {
+        "shape": "bidi",
+        "workers": 8,
+        "operations": 8192,
+        "rate": 0
+      },
+      "candidate": {
+        "setupMs": {
+          "median": 123.333376,
+          "min": 120.955473,
+          "max": 124.77394
+        },
+        "residentBytes": {
+          "median": 77332480.0,
+          "min": 77049856,
+          "max": 77590528
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 23599.203999999998,
+          "min": 22773.32,
+          "max": 23969.99
+        },
+        "warmMedianUs": {
+          "median": 322.26125,
+          "min": 288.086,
+          "max": 348.3765
+        },
+        "p50Us": {
+          "median": 78.874,
+          "min": 76.756,
+          "max": 80.652
+        },
+        "p99Us": {
+          "median": 133.132,
+          "min": 127.403,
+          "max": 142.426
+        },
+        "p999Us": {
+          "median": 584.1745000000001,
+          "min": 173.753,
+          "max": 709.724
+        },
+        "throughput": {
+          "median": 98512.90180038569,
+          "min": 96091.25140532869,
+          "max": 100519.65915197138
+        },
+        "cpuMs": {
+          "median": 292.233,
+          "min": 289.75,
+          "max": 295.73
+        },
+        "allocatedBytesPerOperation": {
+          "median": 2370.6611328125,
+          "min": 2369.2392578125,
+          "max": 2371.09765625
+        }
+      },
+      "status": "Unsupported",
+      "reason": "v3.3.0 has no reverse service publication on the same session"
+    },
+    {
+      "cell": {
+        "shape": "bidi",
+        "workers": 8,
+        "operations": 8192,
+        "rate": 2000
+      },
+      "candidate": {
+        "setupMs": {
+          "median": 125.6935395,
+          "min": 119.274116,
+          "max": 129.958928
+        },
+        "residentBytes": {
+          "median": 88500224.0,
+          "min": 88084480,
+          "max": 88813568
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 23449.769999999997,
+          "min": 22699.687,
+          "max": 26854.477
+        },
+        "warmMedianUs": {
+          "median": 307.67275,
+          "min": 272.5975,
+          "max": 330.2795
+        },
+        "p50Us": {
+          "median": 49.242999999999995,
+          "min": 45.894,
+          "max": 51.177
+        },
+        "p99Us": {
+          "median": 1092.188,
+          "min": 1032.633,
+          "max": 1435.793
+        },
+        "p999Us": {
+          "median": 2562.568,
+          "min": 2100.083,
+          "max": 3088.507
+        },
+        "throughput": {
+          "median": 2000.1964946507705,
+          "min": 2000.1857687182494,
+          "max": 2000.2067684446977
+        },
+        "cpuMs": {
+          "median": 15280.131000000001,
+          "min": 15097.251,
+          "max": 15552.691
+        },
+        "allocatedBytesPerOperation": {
+          "median": 3106.71826171875,
+          "min": 3081.1513671875,
+          "max": 3129.390625
+        }
+      },
+      "status": "Unsupported",
+      "reason": "v3.3.0 has no reverse service publication on the same session"
+    },
+    {
+      "cell": {
+        "shape": "bidi",
+        "workers": 128,
+        "operations": 8192,
+        "rate": 0
+      },
+      "candidate": {
+        "setupMs": {
+          "median": 124.46206000000001,
+          "min": 120.267208,
+          "max": 129.050714
+        },
+        "residentBytes": {
+          "median": 77907968.0,
+          "min": 77656064,
+          "max": 78233600
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 23328.629,
+          "min": 22631.128,
+          "max": 24653.594
+        },
+        "warmMedianUs": {
+          "median": 1046.5985,
+          "min": 800.033,
+          "max": 1220.6945
+        },
+        "p50Us": {
+          "median": 531.9325,
+          "min": 511.744,
+          "max": 554.889
+        },
+        "p99Us": {
+          "median": 1788.451,
+          "min": 1622.164,
+          "max": 1868.032
+        },
+        "p999Us": {
+          "median": 2272.8815,
+          "min": 1919.68,
+          "max": 2460.839
+        },
+        "throughput": {
+          "median": 224151.83017332037,
+          "min": 218848.45692736714,
+          "max": 229584.502216547
+        },
+        "cpuMs": {
+          "median": 137.569,
+          "min": 134.607,
+          "max": 140.872
+        },
+        "allocatedBytesPerOperation": {
+          "median": 2441.47021484375,
+          "min": 2432.126953125,
+          "max": 2460.4033203125
+        }
+      },
+      "status": "Unsupported",
+      "reason": "v3.3.0 has no reverse service publication on the same session"
+    },
+    {
+      "cell": {
+        "shape": "bidi",
+        "workers": 128,
+        "operations": 8192,
+        "rate": 2000
+      },
+      "candidate": {
+        "setupMs": {
+          "median": 125.9032245,
+          "min": 123.124937,
+          "max": 129.666843
+        },
+        "residentBytes": {
+          "median": 89114624.0,
+          "min": 89001984,
+          "max": 89395200
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 24055.8415,
+          "min": 22698.641,
+          "max": 24884.198
+        },
+        "warmMedianUs": {
+          "median": 1140.74825,
+          "min": 811.388,
+          "max": 1250.687
+        },
+        "p50Us": {
+          "median": 49.979,
+          "min": 48.019,
+          "max": 55.353
+        },
+        "p99Us": {
+          "median": 1057.226,
+          "min": 794.824,
+          "max": 1092.372
+        },
+        "p999Us": {
+          "median": 2486.9809999999998,
+          "min": 1744.197,
+          "max": 3611.391
+        },
+        "throughput": {
+          "median": 2000.224316171845,
+          "min": 2000.2196261659594,
+          "max": 2000.226221385945
+        },
+        "cpuMs": {
+          "median": 15075.998,
+          "min": 14981.347,
+          "max": 15311.522
+        },
+        "allocatedBytesPerOperation": {
+          "median": 12512.97119140625,
+          "min": 12099.2099609375,
+          "max": 13779.3330078125
+        }
+      },
+      "status": "Unsupported",
+      "reason": "v3.3.0 has no reverse service publication on the same session"
+    },
+    {
+      "cell": {
+        "shape": "callback",
+        "workers": 8,
+        "operations": 2048,
+        "rate": 0
+      },
+      "candidate": {
+        "setupMs": {
+          "median": 124.274808,
+          "min": 121.828134,
+          "max": 126.598907
+        },
+        "residentBytes": {
+          "median": 77514752.0,
+          "min": 77328384,
+          "max": 77713408
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 29447.868,
+          "min": 27997.109,
+          "max": 30291.978
+        },
+        "warmMedianUs": {
+          "median": 506.79825,
+          "min": 351.575,
+          "max": 579.3845
+        },
+        "p50Us": {
+          "median": 268.8995,
+          "min": 255.972,
+          "max": 291.881
+        },
+        "p99Us": {
+          "median": 421.38,
+          "min": 384.752,
+          "max": 483.667
+        },
+        "p999Us": {
+          "median": 1012.517,
+          "min": 949.722,
+          "max": 1086.765
+        },
+        "throughput": {
+          "median": 28901.39098116161,
+          "min": 26701.14521576885,
+          "max": 30406.09808549963
+        },
+        "cpuMs": {
+          "median": 252.4925,
+          "min": 247.124,
+          "max": 260.947
+        },
+        "allocatedBytesPerOperation": {
+          "median": 11652.21484375,
+          "min": 11525.4296875,
+          "max": 11778.62890625
+        }
+      },
+      "status": "Unsupported",
+      "reason": "v3.3.0 has no simultaneous peer callback"
+    },
+    {
+      "cell": {
+        "shape": "callback",
+        "workers": 8,
+        "operations": 2048,
+        "rate": 500
+      },
+      "candidate": {
+        "setupMs": {
+          "median": 124.76086699999999,
+          "min": 121.325248,
+          "max": 128.070049
+        },
+        "residentBytes": {
+          "median": 84035584.0,
+          "min": 83845120,
+          "max": 84262912
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 29136.9965,
+          "min": 28274.535,
+          "max": 29446.845
+        },
+        "warmMedianUs": {
+          "median": 534.211,
+          "min": 478.068,
+          "max": 588.4055
+        },
+        "p50Us": {
+          "median": 110.8665,
+          "min": 107.093,
+          "max": 121.486
+        },
+        "p99Us": {
+          "median": 383.80999999999995,
+          "min": 273.971,
+          "max": 1080.265
+        },
+        "p999Us": {
+          "median": 1880.2440000000001,
+          "min": 841.775,
+          "max": 3100.888
+        },
+        "throughput": {
+          "median": 500.234460172387,
+          "min": 500.22948064062285,
+          "max": 500.2349180604152
+        },
+        "cpuMs": {
+          "median": 14337.9615,
+          "min": 12800.992,
+          "max": 14758.466
+        },
+        "allocatedBytesPerOperation": {
+          "median": 13561.595703125,
+          "min": 13374.98828125,
+          "max": 13605.859375
+        }
+      },
+      "status": "Unsupported",
+      "reason": "v3.3.0 has no simultaneous peer callback"
+    },
+    {
+      "cell": {
+        "shape": "output",
+        "workers": 8,
+        "operations": 1024,
+        "rate": 0
+      },
+      "candidate": {
+        "setupMs": {
+          "median": 122.573943,
+          "min": 118.405295,
+          "max": 128.793943
+        },
+        "residentBytes": {
+          "median": 71047168.0,
+          "min": 70926336,
+          "max": 71192576
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 30325.9155,
+          "min": 29839.208,
+          "max": 31482.302
+        },
+        "warmMedianUs": {
+          "median": 488.5565,
+          "min": 433.8365,
+          "max": 543.297
+        },
+        "p50Us": {
+          "median": 305.6225,
+          "min": 302.398,
+          "max": 306.093
+        },
+        "p99Us": {
+          "median": 464.903,
+          "min": 441.007,
+          "max": 515.01
+        },
+        "p999Us": {
+          "median": 540.1320000000001,
+          "min": 489.251,
+          "max": 669.983
+        },
+        "throughput": {
+          "median": 25704.174407871156,
+          "min": 25470.11451428156,
+          "max": 26007.34656744932
+        },
+        "cpuMs": {
+          "median": 148.379,
+          "min": 145.901,
+          "max": 152.868
+        },
+        "allocatedBytesPerOperation": {
+          "median": 8901.0546875,
+          "min": 8815.0,
+          "max": 8955.8046875
+        }
+      },
+      "status": "Review",
+      "baseline": {
+        "setupMs": {
+          "median": 162.67583050000002,
+          "min": 159.769782,
+          "max": 170.401809
+        },
+        "residentBytes": {
+          "median": 62246912.0,
+          "min": 62062592,
+          "max": 62386176
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 29807.91,
+          "min": 27823.448,
+          "max": 31843.661
+        },
+        "warmMedianUs": {
+          "median": 953.04925,
+          "min": 868.7945,
+          "max": 1550.567
+        },
+        "p50Us": {
+          "median": 271.586,
+          "min": 258.892,
+          "max": 297.991
+        },
+        "p99Us": {
+          "median": 541.039,
+          "min": 470.832,
+          "max": 833.28
+        },
+        "p999Us": {
+          "median": 1119.2334999999998,
+          "min": 624.635,
+          "max": 1467.43
+        },
+        "throughput": {
+          "median": 28287.85645930306,
+          "min": 24754.34276144218,
+          "max": 29868.924135062025
+        },
+        "cpuMs": {
+          "median": 130.039,
+          "min": 125.388,
+          "max": 146.712
+        },
+        "allocatedBytesPerOperation": {
+          "median": 1917.24609375,
+          "min": 1843.1328125,
+          "max": 2048.921875
+        }
+      },
+      "pairedMedianChangePercent": {
+        "throughput": -8.824573666517587,
+        "p99Us": -14.072492846367673
+      }
+    },
+    {
+      "cell": {
+        "shape": "output",
+        "workers": 8,
+        "operations": 1024,
+        "rate": 250
+      },
+      "candidate": {
+        "setupMs": {
+          "median": 123.44234,
+          "min": 118.140251,
+          "max": 125.618772
+        },
+        "residentBytes": {
+          "median": 81025024.0,
+          "min": 80912384,
+          "max": 81129472
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 30352.9765,
+          "min": 29510.669,
+          "max": 31488.812
+        },
+        "warmMedianUs": {
+          "median": 491.07075,
+          "min": 398.978,
+          "max": 548.49
+        },
+        "p50Us": {
+          "median": 116.883,
+          "min": 113.068,
+          "max": 141.347
+        },
+        "p99Us": {
+          "median": 296.2825,
+          "min": 272.353,
+          "max": 371.515
+        },
+        "p999Us": {
+          "median": 924.1625,
+          "min": 435.552,
+          "max": 1251.513
+        },
+        "throughput": {
+          "median": 250.23821309410715,
+          "min": 250.23640510098915,
+          "max": 250.23892055797512
+        },
+        "cpuMs": {
+          "median": 7821.486,
+          "min": 7638.417,
+          "max": 7878.061
+        },
+        "allocatedBytesPerOperation": {
+          "median": 13319.70703125,
+          "min": 13222.3125,
+          "max": 13411.625
+        }
+      },
+      "status": "Passed",
+      "baseline": {
+        "setupMs": {
+          "median": 165.88805250000001,
+          "min": 164.236813,
+          "max": 170.910598
+        },
+        "residentBytes": {
+          "median": 79370240.0,
+          "min": 79200256,
+          "max": 79425536
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 29117.8525,
+          "min": 28418.176,
+          "max": 30220.609
+        },
+        "warmMedianUs": {
+          "median": 879.901,
+          "min": 772.2925,
+          "max": 927.228
+        },
+        "p50Us": {
+          "median": 104.3005,
+          "min": 94.41,
+          "max": 108.267
+        },
+        "p99Us": {
+          "median": 327.3505,
+          "min": 279.283,
+          "max": 827.985
+        },
+        "p999Us": {
+          "median": 1381.472,
+          "min": 1142.981,
+          "max": 1863.548
+        },
+        "throughput": {
+          "median": 250.23902901136185,
+          "min": 250.23280013906668,
+          "max": 250.23987844457145
+        },
+        "cpuMs": {
+          "median": 7730.4615,
+          "min": 7675.586,
+          "max": 7794.502
+        },
+        "allocatedBytesPerOperation": {
+          "median": 6749.15234375,
+          "min": 6724.9921875,
+          "max": 6774.4453125
+        }
+      },
+      "pairedMedianChangePercent": {
+        "throughput": -0.00026286030102018465,
+        "p99Us": -9.251544216881625
+      }
+    },
+    {
+      "cell": {
+        "shape": "duplex",
+        "workers": 8,
+        "operations": 256,
+        "rate": 0
+      },
+      "candidate": {
+        "setupMs": {
+          "median": 122.311328,
+          "min": 120.852018,
+          "max": 124.236347
+        },
+        "residentBytes": {
+          "median": 72155136.0,
+          "min": 71806976,
+          "max": 72732672
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 31333.8855,
+          "min": 30904.188,
+          "max": 31658.915
+        },
+        "warmMedianUs": {
+          "median": 2832.3075,
+          "min": 2791.463,
+          "max": 2991.751
+        },
+        "p50Us": {
+          "median": 2720.5254999999997,
+          "min": 2662.617,
+          "max": 2863.252
+        },
+        "p99Us": {
+          "median": 3454.17,
+          "min": 3123.245,
+          "max": 5329.403
+        },
+        "p999Us": {
+          "median": 3557.5519999999997,
+          "min": 3181.844,
+          "max": 5594.033
+        },
+        "throughput": {
+          "median": 2902.457512070655,
+          "min": 2612.3602949767032,
+          "max": 2933.554654753104
+        },
+        "cpuMs": {
+          "median": 331.05899999999997,
+          "min": 319.966,
+          "max": 336.392
+        },
+        "allocatedBytesPerOperation": {
+          "median": 37989.75,
+          "min": 36871.28125,
+          "max": 39331.0
+        }
+      },
+      "status": "Passed",
+      "baseline": {
+        "setupMs": {
+          "median": 164.196553,
+          "min": 162.829285,
+          "max": 168.304278
+        },
+        "residentBytes": {
+          "median": 76206080.0,
+          "min": 73764864,
+          "max": 77242368
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 33162.299,
+          "min": 32650.716,
+          "max": 37877.282
+        },
+        "warmMedianUs": {
+          "median": 3053.53975,
+          "min": 2771.588,
+          "max": 3157.096
+        },
+        "p50Us": {
+          "median": 2641.1305,
+          "min": 2551.068,
+          "max": 2731.343
+        },
+        "p99Us": {
+          "median": 22830.261,
+          "min": 20418.2,
+          "max": 27675.389
+        },
+        "p999Us": {
+          "median": 23690.352,
+          "min": 20758.003,
+          "max": 40085.233
+        },
+        "throughput": {
+          "median": 1942.3490843197965,
+          "min": 1789.4875630404663,
+          "max": 2009.562029928313
+        },
+        "cpuMs": {
+          "median": 374.07399999999996,
+          "min": 366.773,
+          "max": 392.158
+        },
+        "allocatedBytesPerOperation": {
+          "median": 22271.71875,
+          "min": 12544.96875,
+          "max": 25007.40625
+        }
+      },
+      "pairedMedianChangePercent": {
+        "throughput": 46.24237463716776,
+        "p99Us": -84.23581988260739
+      }
+    },
+    {
+      "cell": {
+        "shape": "duplex",
+        "workers": 8,
+        "operations": 256,
+        "rate": 50
+      },
+      "candidate": {
+        "setupMs": {
+          "median": 123.1495275,
+          "min": 120.810873,
+          "max": 125.28465
+        },
+        "residentBytes": {
+          "median": 84115456.0,
+          "min": 83996672,
+          "max": 84467712
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 31744.2815,
+          "min": 30941.381,
+          "max": 33191.35
+        },
+        "warmMedianUs": {
+          "median": 2743.97525,
+          "min": 2688.8895,
+          "max": 2799.937
+        },
+        "p50Us": {
+          "median": 780.5085,
+          "min": 755.801,
+          "max": 889.571
+        },
+        "p99Us": {
+          "median": 2484.116,
+          "min": 1528.733,
+          "max": 3376.734
+        },
+        "p999Us": {
+          "median": 3327.1805000000004,
+          "min": 1900.537,
+          "max": 5524.587
+        },
+        "throughput": {
+          "median": 50.18905744480699,
+          "min": 50.18845116451773,
+          "max": 50.18936675497219
+        },
+        "cpuMs": {
+          "median": 3652.183,
+          "min": 3591.327,
+          "max": 3785.232
+        },
+        "allocatedBytesPerOperation": {
+          "median": 59546.140625,
+          "min": 59219.5625,
+          "max": 59692.59375
+        }
+      },
+      "status": "Review",
+      "baseline": {
+        "setupMs": {
+          "median": 166.9490715,
+          "min": 157.950025,
+          "max": 173.919624
+        },
+        "residentBytes": {
+          "median": 83003392.0,
+          "min": 82399232,
+          "max": 84086784
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 34445.432499999995,
+          "min": 33820.716,
+          "max": 35303.67
+        },
+        "warmMedianUs": {
+          "median": 2931.0384999999997,
+          "min": 2463.687,
+          "max": 2964.4645
+        },
+        "p50Us": {
+          "median": 228.537,
+          "min": 209.234,
+          "max": 238.613
+        },
+        "p99Us": {
+          "median": 1093.479,
+          "min": 953.289,
+          "max": 1468.608
+        },
+        "p999Us": {
+          "median": 2159.3379999999997,
+          "min": 1427.08,
+          "max": 2374.036
+        },
+        "throughput": {
+          "median": 50.19414035200613,
+          "min": 50.194017327233595,
+          "max": 50.19441312837557
+        },
+        "cpuMs": {
+          "median": 3308.342,
+          "min": 3234.422,
+          "max": 3414.02
+        },
+        "allocatedBytesPerOperation": {
+          "median": 29470.78125,
+          "min": 29321.3125,
+          "max": 29756.78125
+        }
+      },
+      "pairedMedianChangePercent": {
+        "throughput": -0.010189259038395626,
+        "p99Us": 143.84542710781977
+      }
+    },
+    {
+      "cell": {
+        "shape": "bulk",
+        "workers": 1,
+        "operations": 128,
+        "rate": 0
+      },
+      "candidate": {
+        "setupMs": {
+          "median": 123.60879249999999,
+          "min": 121.670055,
+          "max": 177.935956
+        },
+        "residentBytes": {
+          "median": 82630656.0,
+          "min": 77664256,
+          "max": 82845696
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 28750.73,
+          "min": 28053.305,
+          "max": 31131.701
+        },
+        "warmMedianUs": {
+          "median": 1209.9375,
+          "min": 1165.8135,
+          "max": 1321.8295
+        },
+        "p50Us": {
+          "median": 1101.656,
+          "min": 1072.863,
+          "max": 1141.586
+        },
+        "p99Us": {
+          "median": 1995.5629999999999,
+          "min": 1639.81,
+          "max": 6885.356
+        },
+        "p999Us": {
+          "median": 4227.2995,
+          "min": 1790.278,
+          "max": 7056.854
+        },
+        "throughput": {
+          "median": 901.6987718564667,
+          "min": 851.373177136863,
+          "max": 959.4423840794028
+        },
+        "cpuMs": {
+          "median": 297.797,
+          "min": 292.486,
+          "max": 312.104
+        },
+        "allocatedBytesPerOperation": {
+          "median": 2098998.28125,
+          "min": 2098983.0625,
+          "max": 2099107.1875
+        }
+      },
+      "status": "Review",
+      "baseline": {
+        "setupMs": {
+          "median": 164.532046,
+          "min": 163.090811,
+          "max": 168.280972
+        },
+        "residentBytes": {
+          "median": 82040832.0,
+          "min": 78651392,
+          "max": 93396992
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 20700.052499999998,
+          "min": 20430.273,
+          "max": 21013.917
+        },
+        "warmMedianUs": {
+          "median": 1276.4985000000001,
+          "min": 855.739,
+          "max": 1319.8165
+        },
+        "p50Us": {
+          "median": 824.637,
+          "min": 780.16,
+          "max": 860.191
+        },
+        "p99Us": {
+          "median": 1738.53,
+          "min": 1612.289,
+          "max": 2991.314
+        },
+        "p999Us": {
+          "median": 1957.926,
+          "min": 1684.188,
+          "max": 7211.008
+        },
+        "throughput": {
+          "median": 998.4816180322543,
+          "min": 958.8878985957468,
+          "max": 1026.9273756077455
+        },
+        "cpuMs": {
+          "median": 285.73199999999997,
+          "min": 272.611,
+          "max": 290.418
+        },
+        "allocatedBytesPerOperation": {
+          "median": 2130307.71875,
+          "min": 2113875.4375,
+          "max": 2146631.25
+        }
+      },
+      "pairedMedianChangePercent": {
+        "throughput": -10.195319571236556,
+        "p99Us": 18.0410188098577
+      }
+    },
+    {
+      "cell": {
+        "shape": "bulk",
+        "workers": 1,
+        "operations": 128,
+        "rate": 25
+      },
+      "candidate": {
+        "setupMs": {
+          "median": 122.112896,
+          "min": 119.208747,
+          "max": 125.093482
+        },
+        "residentBytes": {
+          "median": 103692288.0,
+          "min": 92786688,
+          "max": 110452736
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 28538.024,
+          "min": 28418.281,
+          "max": 32181.536
+        },
+        "warmMedianUs": {
+          "median": 1277.575,
+          "min": 1168.548,
+          "max": 1416.207
+        },
+        "p50Us": {
+          "median": 1260.2959999999998,
+          "min": 1192.217,
+          "max": 1315.227
+        },
+        "p99Us": {
+          "median": 7031.8245,
+          "min": 1991.436,
+          "max": 7194.063
+        },
+        "p999Us": {
+          "median": 7233.7355,
+          "min": 2855.948,
+          "max": 7448.344
+        },
+        "throughput": {
+          "median": 25.190451882564428,
+          "min": 25.162989574066568,
+          "max": 25.19253725775163
+        },
+        "cpuMs": {
+          "median": 2110.9985,
+          "min": 2087.06,
+          "max": 2132.695
+        },
+        "allocatedBytesPerOperation": {
+          "median": 2155687.6875,
+          "min": 2122744.625,
+          "max": 2172172.8125
+        }
+      },
+      "status": "Review",
+      "baseline": {
+        "setupMs": {
+          "median": 167.44703099999998,
+          "min": 159.709914,
+          "max": 175.086537
+        },
+        "residentBytes": {
+          "median": 102496256.0,
+          "min": 96243712,
+          "max": 123203584
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 21543.703999999998,
+          "min": 20660.783,
+          "max": 22512.594
+        },
+        "warmMedianUs": {
+          "median": 1408.48925,
+          "min": 1296.9975,
+          "max": 1552.138
+        },
+        "p50Us": {
+          "median": 1015.1845000000001,
+          "min": 800.44,
+          "max": 1117.059
+        },
+        "p99Us": {
+          "median": 2979.3965,
+          "min": 1944.352,
+          "max": 7420.933
+        },
+        "p999Us": {
+          "median": 6698.869500000001,
+          "min": 2050.221,
+          "max": 8022.435
+        },
+        "throughput": {
+          "median": 25.19048068548028,
+          "min": 25.187496952251376,
+          "max": 25.193127786717287
+        },
+        "cpuMs": {
+          "median": 2036.714,
+          "min": 1948.264,
+          "max": 2100.334
+        },
+        "allocatedBytesPerOperation": {
+          "median": 2169747.375,
+          "min": 2153322.4375,
+          "max": 2186164.5625
+        }
+      },
+      "pairedMedianChangePercent": {
+        "throughput": -0.0029613800517525046,
+        "p99Us": 31.25899015926066
+      }
+    },
+    {
+      "cell": {
+        "shape": "queue",
+        "workers": 8,
+        "operations": 4096,
+        "rate": 0
+      },
+      "candidate": {
+        "setupMs": {
+          "median": 126.902837,
+          "min": 121.314018,
+          "max": 129.005016
+        },
+        "residentBytes": {
+          "median": 70449152.0,
+          "min": 70168576,
+          "max": 70565888
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 23623.841500000002,
+          "min": 23400.788,
+          "max": 24465.545
+        },
+        "warmMedianUs": {
+          "median": 285.71725000000004,
+          "min": 232.6115,
+          "max": 346.474
+        },
+        "p50Us": {
+          "median": 84.83,
+          "min": 80.191,
+          "max": 87.528
+        },
+        "p99Us": {
+          "median": 139.1475,
+          "min": 133.031,
+          "max": 144.098
+        },
+        "p999Us": {
+          "median": 200.5285,
+          "min": 156.697,
+          "max": 539.506
+        },
+        "throughput": {
+          "median": 92366.53633259627,
+          "min": 89356.85859157142,
+          "max": 97018.56455917521
+        },
+        "cpuMs": {
+          "median": 153.41899999999998,
+          "min": 151.213,
+          "max": 160.327
+        },
+        "allocatedBytesPerOperation": {
+          "median": 2374.38671875,
+          "min": 2373.09765625,
+          "max": 2375.306640625
+        }
+      },
+      "status": "Unsupported",
+      "reason": "v3.3.0 has no equivalent Node byte-reserve configuration"
+    },
+    {
+      "cell": {
+        "shape": "queue",
+        "workers": 8,
+        "operations": 4096,
+        "rate": 1000
+      },
+      "candidate": {
+        "setupMs": {
+          "median": 125.56578999999999,
+          "min": 123.767266,
+          "max": 141.509123
+        },
+        "residentBytes": {
+          "median": 86798336.0,
+          "min": 86704128,
+          "max": 87035904
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 24586.59,
+          "min": 22961.536,
+          "max": 25913.673
+        },
+        "warmMedianUs": {
+          "median": 288.61424999999997,
+          "min": 248.248,
+          "max": 392.2235
+        },
+        "p50Us": {
+          "median": 48.048,
+          "min": 45.082,
+          "max": 58.369
+        },
+        "p99Us": {
+          "median": 805.0895,
+          "min": 134.81,
+          "max": 1367.021
+        },
+        "p999Us": {
+          "median": 1651.203,
+          "min": 495.702,
+          "max": 2087.847
+        },
+        "throughput": {
+          "median": 1000.2232759152648,
+          "min": 1000.2212813764899,
+          "max": 1000.2258180721328
+        },
+        "cpuMs": {
+          "median": 15175.9615,
+          "min": 14779.35,
+          "max": 15336.865
+        },
+        "allocatedBytesPerOperation": {
+          "median": 3710.501953125,
+          "min": 3691.658203125,
+          "max": 3717.673828125
+        }
+      },
+      "status": "Unsupported",
+      "reason": "v3.3.0 has no equivalent Node byte-reserve configuration"
+    },
+    {
+      "cell": {
+        "shape": "slow",
+        "workers": 1,
+        "operations": 128,
+        "rate": 0
+      },
+      "candidate": {
+        "setupMs": {
+          "median": 124.07624849999999,
+          "min": 122.896363,
+          "max": 125.403662
+        },
+        "residentBytes": {
+          "median": 68689920.0,
+          "min": 68501504,
+          "max": 68919296
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 47423.0155,
+          "min": 46540.867,
+          "max": 49531.505
+        },
+        "warmMedianUs": {
+          "median": 17569.8835,
+          "min": 17535.133,
+          "max": 17999.4295
+        },
+        "p50Us": {
+          "median": 17472.073,
+          "min": 17463.371,
+          "max": 17753.588
+        },
+        "p99Us": {
+          "median": 19272.175,
+          "min": 17967.082,
+          "max": 25499.221
+        },
+        "p999Us": {
+          "median": 20994.67,
+          "min": 18918.492,
+          "max": 31196.667
+        },
+        "throughput": {
+          "median": 57.175145631878294,
+          "min": 54.97257920292561,
+          "max": 57.3948087461777
+        },
+        "cpuMs": {
+          "median": 844.4815,
+          "min": 798.559,
+          "max": 941.646
+        },
+        "allocatedBytesPerOperation": {
+          "median": 11173.125,
+          "min": 11063.5625,
+          "max": 11415.75
+        }
+      },
+      "status": "Passed",
+      "baseline": {
+        "setupMs": {
+          "median": 167.231536,
+          "min": 165.49258,
+          "max": 172.627672
+        },
+        "residentBytes": {
+          "median": 72699904.0,
+          "min": 72622080,
+          "max": 72871936
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 46052.517,
+          "min": 45370.171,
+          "max": 47500.883
+        },
+        "warmMedianUs": {
+          "median": 17452.92675,
+          "min": 17422.453,
+          "max": 17505.828
+        },
+        "p50Us": {
+          "median": 17431.230499999998,
+          "min": 17401.586,
+          "max": 17456.269
+        },
+        "p99Us": {
+          "median": 18380.987999999998,
+          "min": 17959.798,
+          "max": 25339.952
+        },
+        "p999Us": {
+          "median": 19455.142,
+          "min": 17979.768,
+          "max": 26375.579
+        },
+        "throughput": {
+          "median": 57.273926748633194,
+          "min": 56.33217222648197,
+          "max": 57.59855912308477
+        },
+        "cpuMs": {
+          "median": 1146.326,
+          "min": 1025.521,
+          "max": 1192.763
+        },
+        "allocatedBytesPerOperation": {
+          "median": 4634.21875,
+          "min": 4396.75,
+          "max": 4733.125
+        }
+      },
+      "pairedMedianChangePercent": {
+        "throughput": -0.3437053278619151,
+        "p99Us": 2.06668687588234
+      }
+    },
+    {
+      "cell": {
+        "shape": "slow",
+        "workers": 1,
+        "operations": 128,
+        "rate": 25
+      },
+      "candidate": {
+        "setupMs": {
+          "median": 128.070716,
+          "min": 124.668699,
+          "max": 134.710296
+        },
+        "residentBytes": {
+          "median": 69449728.0,
+          "min": 69210112,
+          "max": 69570560
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 48597.3295,
+          "min": 45198.419,
+          "max": 52870.996
+        },
+        "warmMedianUs": {
+          "median": 17999.80525,
+          "min": 17534.9945,
+          "max": 18757.3725
+        },
+        "p50Us": {
+          "median": 17469.7895,
+          "min": 17399.338,
+          "max": 18063.307
+        },
+        "p99Us": {
+          "median": 22007.782,
+          "min": 19738.795,
+          "max": 25113.939
+        },
+        "p999Us": {
+          "median": 25133.9335,
+          "min": 22637.378,
+          "max": 33323.648
+        },
+        "throughput": {
+          "median": 25.110508047797417,
+          "min": 25.10633472281231,
+          "max": 25.115976588168323
+        },
+        "cpuMs": {
+          "median": 1944.3000000000002,
+          "min": 1784.07,
+          "max": 2031.197
+        },
+        "allocatedBytesPerOperation": {
+          "median": 15161.59375,
+          "min": 15022.375,
+          "max": 15418.375
+        }
+      },
+      "status": "Passed",
+      "baseline": {
+        "setupMs": {
+          "median": 167.9240785,
+          "min": 164.054491,
+          "max": 177.089821
+        },
+        "residentBytes": {
+          "median": 73668608.0,
+          "min": 73592832,
+          "max": 74170368
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "firstCallUs": {
+          "median": 47267.893,
+          "min": 46827.456,
+          "max": 57386.26
+        },
+        "warmMedianUs": {
+          "median": 17486.6725,
+          "min": 17400.6355,
+          "max": 17586.2455
+        },
+        "p50Us": {
+          "median": 17441.659,
+          "min": 17407.15,
+          "max": 17902.287
+        },
+        "p99Us": {
+          "median": 21052.273,
+          "min": 18521.88,
+          "max": 27475.297
+        },
+        "p999Us": {
+          "median": 23013.539,
+          "min": 19068.928,
+          "max": 28448.953
+        },
+        "throughput": {
+          "median": 25.110717353930085,
+          "min": 25.10843425023932,
+          "max": 25.116234711320907
+        },
+        "cpuMs": {
+          "median": 2171.2685,
+          "min": 2043.679,
+          "max": 2336.425
+        },
+        "allocatedBytesPerOperation": {
+          "median": 8725.84375,
+          "min": 8336.375,
+          "max": 9032.5625
+        }
+      },
+      "pairedMedianChangePercent": {
+        "throughput": -0.0010541362658045283,
+        "p99Us": 5.7861205422914175
+      }
+    },
+    {
+      "cell": {
+        "shape": "idle",
+        "workers": 1,
+        "operations": 0,
+        "rate": 0
+      },
+      "candidate": {
+        "setupMs": {
+          "median": 238.92687899999999,
+          "min": 237.655879,
+          "max": 297.724654
+        },
+        "residentBytes": {
+          "median": 120010752.0,
+          "min": 119590912,
+          "max": 120287232
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "residentDeltaPerSession": {
+          "median": 26454016.0,
+          "min": 26087424.0,
+          "max": 26808320.0
+        },
+        "serverDeltaPerSession": {
+          "median": 8734720.0,
+          "min": 8556544.0,
+          "max": 8835072.0
+        },
+        "clientDeltaPerSession": {
+          "median": 17741824.0,
+          "min": 17530880.0,
+          "max": 17973248.0
+        }
+      },
+      "status": "Passed",
+      "baseline": {
+        "setupMs": {
+          "median": 280.225212,
+          "min": 275.654154,
+          "max": 285.345977
+        },
+        "residentBytes": {
+          "median": 116860928.0,
+          "min": 116690944,
+          "max": 117186560
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "residentDeltaPerSession": {
+          "median": 23693312.0,
+          "min": 23482368.0,
+          "max": 23797760.0
+        },
+        "serverDeltaPerSession": {
+          "median": 7049216.0,
+          "min": 6823936.0,
+          "max": 7155712.0
+        },
+        "clientDeltaPerSession": {
+          "median": 16672768.0,
+          "min": 16498688.0,
+          "max": 16740352.0
+        }
+      }
+    },
+    {
+      "cell": {
+        "shape": "idle",
+        "workers": 1000,
+        "operations": 0,
+        "rate": 0
+      },
+      "candidate": {
+        "setupMs": {
+          "median": 547.420601,
+          "min": 495.497451,
+          "max": 621.095087
+        },
+        "residentBytes": {
+          "median": 158601216.0,
+          "min": 157958144,
+          "max": 161918976
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "residentDeltaPerSession": {
+          "median": 65011.712,
+          "min": 64438.272,
+          "max": 68325.376
+        },
+        "serverDeltaPerSession": {
+          "median": 26411.008,
+          "min": 26132.48,
+          "max": 26607.616
+        },
+        "clientDeltaPerSession": {
+          "median": 38535.168,
+          "min": 38305.792,
+          "max": 41865.216
+        }
+      },
+      "status": "Passed",
+      "baseline": {
+        "setupMs": {
+          "median": 634.2112609999999,
+          "min": 597.423424,
+          "max": 653.847332
+        },
+        "residentBytes": {
+          "median": 213694464.0,
+          "min": 199135232,
+          "max": 216481792
+        },
+        "contexts": {
+          "median": 17.0,
+          "min": 17,
+          "max": 17
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "residentDeltaPerSession": {
+          "median": 120377.34400000001,
+          "min": 105967.616,
+          "max": 123088.896
+        },
+        "serverDeltaPerSession": {
+          "median": 54128.64,
+          "min": 53768.192,
+          "max": 56254.464
+        },
+        "clientDeltaPerSession": {
+          "median": 66295.808,
+          "min": 52199.424,
+          "max": 66985.984
+        }
+      }
+    },
+    {
+      "cell": {
+        "shape": "idle",
+        "workers": 10000,
+        "operations": 0,
+        "rate": 0
+      },
+      "candidate": {
+        "setupMs": {
+          "median": 3200.7405955,
+          "min": 3086.601056,
+          "max": 3281.339439
+        },
+        "residentBytes": {
+          "median": 348557312.0,
+          "min": 346992640,
+          "max": 350109696
+        },
+        "contexts": {
+          "median": 2.0,
+          "min": 2,
+          "max": 2
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "residentDeltaPerSession": {
+          "median": 25512.96,
+          "min": 25354.24,
+          "max": 25634.4064
+        },
+        "serverDeltaPerSession": {
+          "median": 11984.2816,
+          "min": 11921.408,
+          "max": 12046.336
+        },
+        "clientDeltaPerSession": {
+          "median": 13524.3776,
+          "min": 13409.8944,
+          "max": 13650.7392
+        }
+      },
+      "status": "Passed",
+      "baseline": {
+        "setupMs": {
+          "median": 3857.1180455,
+          "min": 3797.456164,
+          "max": 3945.768312
+        },
+        "residentBytes": {
+          "median": 988602368.0,
+          "min": 983498752,
+          "max": 993599488
+        },
+        "contexts": {
+          "median": 158.0,
+          "min": 158,
+          "max": 158
+        },
+        "errors": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "residentDeltaPerSession": {
+          "median": 89524.01920000001,
+          "min": 89028.608,
+          "max": 90051.3792
+        },
+        "serverDeltaPerSession": {
+          "median": 51016.499200000006,
+          "min": 50960.384,
+          "max": 51139.3792
+        },
+        "clientDeltaPerSession": {
+          "median": 38470.0416,
+          "min": 38023.5776,
+          "max": 38912.0
+        }
+      }
+    }
+  ],
+  "status": "Review",
+  "skipped": []
+}
