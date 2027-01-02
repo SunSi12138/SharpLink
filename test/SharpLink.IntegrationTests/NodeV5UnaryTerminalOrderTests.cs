@@ -11,7 +11,21 @@ public sealed partial class NodeV5Tests
     [Arguments(false, true)]
     [Arguments(true, false)]
     [Arguments(true, true)]
-    public async Task UnaryPeerCancellationWinsBeforeTheWaitingContinuationResumes(bool disconnect, bool upload)
+    public Task UnaryPeerCancellationWinsBeforeTheWaitingContinuationResumes(bool disconnect, bool upload)
+        => CheckUnaryTerminalOrderAsync(UnaryTerminal.Peer, disconnect, upload);
+
+    [Test]
+    [Arguments(false, false)]
+    [Arguments(false, true)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public Task SubmittedUnaryKeepsTheFirstOfDisconnectAndCallerCancellation(bool disconnectFirst, bool upload)
+        => CheckUnaryTerminalOrderAsync(disconnectFirst ? UnaryTerminal.Disconnect : UnaryTerminal.Caller,
+            disconnectLater: !disconnectFirst, upload);
+
+    private enum UnaryTerminal { Peer, Disconnect, Caller }
+
+    private static async Task CheckUnaryTerminalOrderAsync(UnaryTerminal first, bool disconnectLater, bool upload)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var caller = new CancellationTokenSource();
@@ -31,7 +45,7 @@ public sealed partial class NodeV5Tests
         await preparing.WaitAsync(ct);
 
         // Only the RPC inherits this marker. Pause its first continuation
-        // after the remote terminal, before the attempt classifies its result.
+        // after the first signal, before the attempt classifies its result.
         var resumed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var release = new ManualResetEventSlim();
         var armed = 0;
@@ -63,11 +77,17 @@ public sealed partial class NodeV5Tests
             Check(bytes.Length == length && bytes[1] == 4 && bytes[2] == 0 &&
                 BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(8)) == 1 &&
                 (upload || BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(34)) == 7),
-                "The peer must receive the entire request before cancelling it.");
+                "The peer must receive the entire request before the first signal.");
             Volatile.Write(ref armed, 1);
-            await wire.WriteAsync(6, 0, 1, []);
+            if (first == UnaryTerminal.Peer) await wire.WriteAsync(6, 0, 1, []);
+            else if (first == UnaryTerminal.Caller) caller.Cancel();
+            else peer.Abort();
             await resumed.Task.WaitAsync(ct);
-            if (disconnect) peer.Abort();
+            // An upload can resume on the failed flush before WriteFailed
+            // publishes the delivery error. Join the pump and failure snapshot
+            // before cancelling the caller, with the attempt still paused.
+            if (first == UnaryTerminal.Disconnect) await peer.Completion.WaitAsync(ct);
+            if (disconnectLater) peer.Abort();
             else caller.Cancel();
         }
         finally
@@ -77,9 +97,13 @@ public sealed partial class NodeV5Tests
             outgoing.Reader.AdvanceTo(read.Buffer.End);
         }
 
-        await ExpectAsync<OperationCanceledException>(() => pending.WaitAsync(ct),
-            error => error.CancellationToken.IsCancellationRequested &&
-                error.CancellationToken != caller.Token && error.CancellationToken != ct);
+        if (first == UnaryTerminal.Disconnect)
+            await ExpectAsync<RpcDeliveryException>(() => pending.WaitAsync(ct),
+                error => error.Code == SharpLinkErrorCode.Unavailable && error.OutcomeUnknown);
+        else
+            await ExpectAsync<OperationCanceledException>(() => pending.WaitAsync(ct),
+                error => error.CancellationToken.IsCancellationRequested && error.CancellationToken != ct &&
+                    (error.CancellationToken == caller.Token) == (first == UnaryTerminal.Caller));
         Check(Volatile.Read(ref watchdog) == 0, "The reply continuation must be released by the later signal.");
     }
 }
