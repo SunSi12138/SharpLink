@@ -4,6 +4,8 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import shlex
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -244,11 +246,47 @@ class CliPackageTests(unittest.TestCase):
 
 
 class CliStreamEvidenceTests(unittest.TestCase):
-    def test_rejects_wrong_prefix_terminal_or_producer_exits(self):
+    def setUp(self):
         sample = VERIFY.ROOT / "samples/SchemaModes/run.py"
         spec = importlib.util.spec_from_file_location("schema_modes", sample)
         modes = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(modes)
+        self.modes = modes
+
+    def test_action_installs_one_candidate_in_two_clean_sample_environments(self):
+        action = (VERIFY.ROOT / ".github/actions/verify-cli/action.yml").read_text()
+        self.assertEqual(action.count("dotnet pack "), 1)
+        self.assertEqual(action.count("samples/SchemaModes/run.py"), 1)
+        before, loop = action.split("for framework in net10.0 net11.0; do")
+        command, after = loop.split("done")
+        self.assertIn("set -euo pipefail", before)
+        self.assertIn("sha256sum artifacts/cli/SharpLink.Cli.*.nupkg", before)
+        self.assertIn('echo "sha256=$digest" >> "$GITHUB_OUTPUT"', after)
+        args = shlex.split(command.replace("\\\n", " "))
+        self.assertEqual(args[:3], ["python3", "-B", "samples/SchemaModes/run.py"])
+        workspaces = []
+        digest = "e" * 64
+
+        def observe(work, options):
+            self.assertEqual(options.framework, framework)
+            self.assertEqual(options.libraries, Path("artifacts/nuget"))
+            self.assertEqual(options.tools, Path("artifacts/cli"))
+            self.assertEqual(options.sha256, digest)
+            self.assertFalse(any(work.iterdir()))
+            env = self.modes.isolate(work)
+            self.assertEqual(Path(env["NUGET_PACKAGES"]), work / "packages")
+            workspaces.append(work)
+
+        with patch.object(self.modes, "exercise", observe):
+            for framework in ("net10.0", "net11.0"):
+                argv = [{"$framework": framework, "$digest": digest}.get(arg, arg) for arg in args[2:]]
+                with patch.object(sys, "argv", argv):
+                    self.modes.main()
+        self.assertEqual(len(workspaces), 2)
+        self.assertNotEqual(*workspaces)
+        self.assertFalse(any(work.exists() for work in workspaces))
+
+    def test_rejects_wrong_prefix_terminal_or_producer_exits(self):
         prefix = '{"type":"item","seq":0,"data":19}\n{"type":"item","seq":1,"data":17}\n'
         terminal = '{"type":"terminal","count":2,"status":"cancelled"}\n'
         output = prefix + terminal
@@ -256,7 +294,7 @@ class CliStreamEvidenceTests(unittest.TestCase):
                    "Upload slot 0 exited count=1 status=cancelled\n")
 
         def check(stdout, stderr):
-            modes.check_stream(SimpleNamespace(stdout=stdout, stderr=stderr), [19, 17], "cancelled")
+            self.modes.check_stream(SimpleNamespace(stdout=stdout, stderr=stderr), [19, 17], "cancelled")
 
         check(output, uploads)
         for stdout in (prefix, output + terminal, terminal + prefix, output.replace("19", "20"),
