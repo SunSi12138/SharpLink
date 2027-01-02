@@ -94,6 +94,100 @@ public sealed partial class NodeV5Tests
         change.CheckReceipt(second, current);
     }
 
+    [Test, MatrixDataSource]
+    public async Task SynchronousPolicyUpdatesRecheckInsideTheGateAndDeliverTheWinningReceipt(
+        [Matrix("admission", "request", "response")] string policy,
+        [Matrix("stop", "compete", "cancel")] string interference,
+        [Matrix("implicit", "number", "stamp")] string condition,
+        [Matrix(false, true)] bool afterCommit, [Matrix(false, true)] bool useTry)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = guard.Token;
+        await using var node = SharpLinkNode.CreateBuilder().Build();
+        await node.StartAsync(ct);
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var change = new PolicyChange(node, policy);
+        var initial = change.Stamp;
+        var value = change.CurrentValue;
+        var next = initial with { Revision = initial.Revision + 1 };
+        Task? stopping = null;
+        ChangeReceipt? competing = null;
+        var pending = afterCommit ? WriteAsync() : AtNodeChangeGate(node, WriteAsync, Interrupt);
+        if (afterCommit)
+        {
+            // There is no asynchronous delivery window. Inject the event after
+            // the synchronous publication and before reading the ValueTask.
+            Check(pending.IsCompletedSuccessfully, "A synchronous policy publication failed.");
+            Interrupt();
+        }
+        if (stopping != null) await stopping.WaitAsync(ct);
+
+        if (afterCommit)
+        {
+            var result = await pending;
+            Check(result.Succeeded && result.Error == null, "Lost the committed policy response.");
+            change.CheckCurrent(next, 11);
+            change.CheckReceipt(result.Value!, next);
+            return;
+        }
+
+        if (interference == "cancel")
+            await ExpectAsync<OperationCanceledException>(() => pending.AsTask(), e => e.CancellationToken == caller.Token);
+        else
+        {
+            var expected = interference == "stop" ? RpcChangeCode.InvalidState : RpcChangeCode.Conflict;
+            if (useTry)
+            {
+                var refused = await pending;
+                Check(refused.Code == expected && refused.Value == null, "The pending policy was not rejected.");
+            }
+            else await ExpectAsync<RpcChangeException>(() => pending.AsTask(), e => e.Code == expected);
+        }
+        if (competing == null) change.CheckCurrent(initial, value);
+        else
+        {
+            change.CheckCurrent(next, 22);
+            change.CheckReceipt(competing, next);
+        }
+
+        async ValueTask<ChangeResult<ChangeReceipt>> WriteAsync()
+        {
+            var token = caller.Token;
+            if (condition != "stamp")
+            {
+                long? revision = condition == "implicit" ? null : initial.Revision;
+                return useTry ? await change.TryUpdate(revision, 11, token) : new(await change.Update(revision, 11, token), null);
+            }
+            if (policy == "admission")
+            {
+                var admission = new NodeAdmissionPolicy(11, 11, 11, 11);
+                return useTry ? await node.TryUpdateAdmissionAsync(admission, initial, token)
+                    : new(await node.UpdateAdmissionAsync(admission, initial, token), null);
+            }
+            var compression = new SharpLinkCompressionSendPolicy { MinimumPayloadBytes = 11 };
+            return useTry ? await node.TryUpdateCompressionAsync(compression, initial, policy == "response", token)
+                : new(await node.UpdateCompressionAsync(compression, initial, policy == "response", token), null);
+        }
+
+        void Interrupt()
+        {
+            if (interference == "stop") stopping = node.StopAsync(TimeSpan.Zero, ct);
+            else if (interference == "cancel") caller.Cancel();
+            else
+            {
+                var other = change.TryUpdate(initial.Revision, 22, ct);
+                Check(other.IsCompletedSuccessfully, "A policy writer tried to block inside the gate.");
+                var result = other.Result;
+                if (afterCommit) Check(result.Code == RpcChangeCode.Conflict && result.Value == null, "Two commits won.");
+                else
+                {
+                    Check(result.Succeeded, "The competing policy failed to publish.");
+                    competing = result.Value;
+                }
+            }
+        }
+    }
+
     private sealed class PolicyChange(SharpLinkNode node, string policy)
     {
         private readonly int _oppositeThreshold = node.SendPolicy(policy != "response").MinimumPayloadBytes;
@@ -102,12 +196,12 @@ public sealed partial class NodeV5Tests
         internal int CurrentValue => policy == "admission" ? Admission(node).MaxCalls :
             node.SendPolicy(policy == "response").MinimumPayloadBytes;
 
-        internal ValueTask<ChangeReceipt> Update(long revision, int value, CancellationToken ct)
+        internal ValueTask<ChangeReceipt> Update(long? revision, int value, CancellationToken ct)
             => policy == "admission"
                 ? node.UpdateAdmissionAsync(new(value, value, value, value), revision, ct)
                 : node.UpdateCompressionAsync(new() { MinimumPayloadBytes = value }, policy == "response", revision, ct);
 
-        internal ValueTask<ChangeResult<ChangeReceipt>> TryUpdate(long revision, int value, CancellationToken ct)
+        internal ValueTask<ChangeResult<ChangeReceipt>> TryUpdate(long? revision, int value, CancellationToken ct)
             => policy == "admission"
                 ? node.TryUpdateAdmissionAsync(new(value, value, value, value), revision, ct)
                 : node.TryUpdateCompressionAsync(new() { MinimumPayloadBytes = value }, policy == "response", revision, ct);
