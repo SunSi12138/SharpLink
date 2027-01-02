@@ -10,6 +10,7 @@ public sealed partial class NodeV5Tests
         [Matrix("before", "prepared", "published", "immediate")] string phase,
         [Matrix("stop", "writer", "cancel")] string race)
     {
+        using var journal = new ChangeJournal();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = timeout.Token;
         using var caller = new CancellationTokenSource();
@@ -29,9 +30,12 @@ public sealed partial class NodeV5Tests
         ChangeReceipt? receipt = null;
         Task? stop = null;
         Task<CounterService>? second = null;
+        journal.Step("before", new { node.PublisherEpoch, manifest.Contract, manifest.Reads,
+            Owner = manifest.Current(node)?.RegistrationId, Publications = SingleChangeManifest.History(node).Count });
 
         void Interrupt()
         {
+            journal.Step("interrupt", new { phase, race, manifest.Reads });
             if (stopped) stop = node.StopAsync(TimeSpan.Zero, ct);
             else if (race == "writer")
             {
@@ -47,7 +51,12 @@ public sealed partial class NodeV5Tests
             receipt = winner.LastChange;
             manifest.CheckLatest(winner, receipt, 1, removed: false);
             CheckSingleRelease(receipt);
-            if (race == "writer") await competing.RejectAsync(RpcChangeCode.AlreadyExists, ct);
+            journal.Receipt("published", receipt);
+            if (race == "writer")
+            {
+                journal.Step("interrupt", new { phase, race, manifest.Reads });
+                await competing.RejectAsync(RpcChangeCode.AlreadyExists, ct);
+            }
             else Interrupt();
         }
 
@@ -66,6 +75,7 @@ public sealed partial class NodeV5Tests
                 await manifest.AtStubAsync(node, Reject, () =>
                 {
                     Check(manifest.Current(node) == null && assets.Usage.Operations == 1, "Candidate escaped preparation.");
+                    journal.Step("preparing", new { assets.Usage.Operations, manifest.Reads });
                     Interrupt();
                     if (stopped) Check(!node.ProducersDrained.IsCompleted, "Stop lost a preparing creator.");
                 }, ct);
@@ -83,6 +93,10 @@ public sealed partial class NodeV5Tests
         }
 
         if (stop != null) await stop;
+        journal.Step("interruptionObserved", new { node.State, caller.IsCancellationRequested, manifest.Reads,
+            Stopped = stop?.IsCompletedSuccessfully });
+        journal.Receipt("winner", receipt);
+        if (winner != null) journal.Receipt("current", winner.LastChange);
         if (winner == null)
             Check(manifest.Current(node) == null && SingleChangeManifest.History(node).Count == 0,
                 "Failed creation left a publication.");
@@ -99,12 +113,17 @@ public sealed partial class NodeV5Tests
             await winner.DisposeAsync().AsTask().WaitAsync(ct);
             manifest.CheckLatest(winner, winner.LastChange, 2, removed: true);
             CheckSingleRelease(winner.LastChange);
+            journal.Receipt("withdrawal", winner.LastChange);
+            journal.Drain("released", winner.LastChange.Retirement);
             manifest.CheckReceipt(winner, receipt!, 1);
         }
         await node.DisposeAsync().AsTask().WaitAsync(ct);
         Check(assets.Usage == default, "A losing creator kept the module alive.");
         offer.CheckOwnership(published && !stopped);
         rival.CheckOwnership(!published && race == "writer");
+        journal.Step("after", new { node.State, assets.References, Revision = winner?.Revision,
+            Publications = SingleChangeManifest.History(node).Count, offer.Activations, offer.Instance.Released,
+            RivalActivations = rival.Activations, RivalReleased = rival.Instance.Released });
     }
 
     [Test, MatrixDataSource]
@@ -113,6 +132,7 @@ public sealed partial class NodeV5Tests
         [Matrix("stamp", "number", "implicit")] string condition, [Matrix("before", "prepared")] string phase,
         [Matrix("stop", "writer", "cancel")] string race)
     {
+        using var journal = new ChangeJournal();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = timeout.Token;
         using var caller = new CancellationTokenSource();
@@ -139,12 +159,16 @@ public sealed partial class NodeV5Tests
         var join = remove && before && condition == "implicit" && race != "cancel";
         ValueTask<ChangeReceipt>? second = null;
         Task? stop = null;
+        journal.Stamp("before", stamp);
+        journal.Receipt("original", original);
 
         void Interrupt()
         {
+            journal.Step("interrupt", new { phase, race, manifest.Reads });
             if (race == "stop") stop = node.StopAsync(TimeSpan.Zero, ct);
             else if (race == "cancel") caller.Cancel();
             else second = withdraw ? service.RemoveServiceAsync(stamp, ct) : service.ReplaceServiceAsync(other, stamp, ct);
+            journal.Step("interruptReturned", new { caller.IsCancellationRequested, manifest.Reads });
         }
 
         // A full condition is checked even before a stopped node's mutable
@@ -170,12 +194,17 @@ public sealed partial class NodeV5Tests
             {
                 manifest.CheckLatest(service, original, 1, removed: false);
                 Check(assets.Usage.Operations == 1, "Replacement did not retain the current graph.");
+                journal.Step("preparing", new { assets.Usage.Operations });
                 Interrupt();
                 if (stop != null) Check(!node.ProducersDrained.IsCompleted, "Stop lost a preparing replacement.");
             }, ct);
 
         if (stop != null) await stop;
+        journal.Step("interruptionObserved", new { node.State, caller.IsCancellationRequested, manifest.Reads,
+            Stopped = stop?.IsCompletedSuccessfully });
         var winner = second.HasValue ? await second.Value : stop == null ? original : service.LastChange;
+        journal.Receipt(second.HasValue ? "writerB" : "current", winner);
+        journal.Drain("currentRetirement", winner.Retirement);
         var removed = stop != null || race == "writer" && withdraw;
         manifest.CheckLatest(service, winner, race == "cancel" ? 1 : 2, removed);
         manifest.CheckReceipt(service, original, 1);
@@ -187,9 +216,13 @@ public sealed partial class NodeV5Tests
         await held.DisposeAsync();
         await winner.Retirement.WaitAsync(ct);
         CheckSingleRelease(winner);
+        journal.Drain("released", winner.Retirement);
         await node.DisposeAsync().AsTask().WaitAsync(ct);
         offer.CheckOwnership(false);
         Check(old.Released == 1 && other.Released == 0 && assets.Usage == default, "A rejected write leaked a generation.");
+        journal.Receipt("withdrawal", service.LastChange);
+        journal.Step("after", new { node.State, service.Revision, assets.References, OldReleased = old.Released,
+            OtherReleased = other.Released, offer.Activations, offer.Instance.Released });
     }
 
     private static void CheckSingleRelease(ChangeReceipt receipt)

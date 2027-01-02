@@ -17,6 +17,7 @@ public sealed partial class NodeV5Tests
 
     private static async Task RunGroupWithdrawal(string phase, string interruption, string condition, bool viaTry, bool dispose)
     {
+        using var journal = new ChangeJournal();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var caller = new CancellationTokenSource();
         var ct = guard.Token;
@@ -43,6 +44,10 @@ public sealed partial class NodeV5Tests
         Task<ChangeReceipt>? winner = null;
         Task? stop = null, competitor = null, disposing = null;
         ChangeReceipt? observed = null;
+        journal.Stamp("before", stamp);
+        journal.Receipt("original", stagedChange);
+        journal.Step("held", new { Primary = first.Generation, Candidate = candidate.Generation,
+            trial.Assets.Usage.Services });
 
         void Interrupt()
         {
@@ -51,13 +56,18 @@ public sealed partial class NodeV5Tests
             {
                 trial.CheckDirectory(null, 3);
                 observed = group.LastChange;
+                journal.Receipt("published", observed);
+                journal.Drain("pending", observed.Retirement);
             }
+            journal.Step("interrupt", new { phase, interruption, dispose });
             if (interruption == "cancel") caller.Cancel();
             else if (interruption == "stop") stop = trial.Node.StopAsync(TimeSpan.Zero, ct);
             else if (early) winner = group.RemoveServiceAsync(stamp, ct).AsTask();
             else
                 competitor = GroupTrial.Remove(group, condition == "number" ? "number" : "stamp", stamp, viaTry, ct)
                     .RejectAsync(RpcChangeCode.Conflict, ct);
+            journal.Step("interruptReturned", new { caller.IsCancellationRequested,
+                Writer = winner?.IsCompletedSuccessfully });
         }
 
         Task BeforeRead() { Interrupt(); return stop ?? competitor ?? Task.CompletedTask; }
@@ -69,11 +79,14 @@ public sealed partial class NodeV5Tests
         ChangeReceipt? delivered = null;
         if (dispose)
         {
+            journal.Step("disposeRequested");
             var pending = phase == "gate"
                 ? AtNodeChangeGate(trial.Node, group.DisposeAsync, Interrupt)
                 : group.DisposeAsync();
+            journal.Step("disposeReturned");
             if (phase == "committed") Interrupt();
             disposing = pending.AsTask();
+            journal.Step("disposing", new { disposing.IsCompleted });
         }
         else if (phase == "gate")
             await AtNodeChangeGate(trial.Node, Reject, Interrupt).WaitAsync(ct);
@@ -87,12 +100,16 @@ public sealed partial class NodeV5Tests
             // exited, but the staged stream still prevents the shared completion.
             await primaryLease.DisposeAsync();
             await first.Drain.Completion.Task.WaitAsync(ct);
+            journal.Step("primaryReleased", new { OldReleased = old.Released, NextReleased = next.Released });
             Check(old.Released == 1 && next.Released == 0 && disposing?.IsCompleted != true,
                 "Disposal escaped while the staged generation was still active.");
             Interrupt();
         }
         if (stop != null) await stop.WaitAsync(ct);
         if (competitor != null) await competitor.WaitAsync(ct);
+        journal.Step("interruptionObserved", new { trial.Node.State, caller.IsCancellationRequested,
+            Stopped = stop?.IsCompletedSuccessfully, Competitor = competitor?.IsCompletedSuccessfully });
+        journal.Receipt("current", group.LastChange);
         if (early && interruption == "cancel")
         {
             trial.CheckDirectory(group, 2);
@@ -102,6 +119,7 @@ public sealed partial class NodeV5Tests
                 "A canceled withdrawal changed the group or lost a stream.");
             // A fresh token and the original condition must still be usable.
             delivered = await group.RemoveServiceAsync(stamp, ct);
+            journal.Receipt("retry", delivered);
         }
 
         var withdrawal = group.LastChange;
@@ -114,6 +132,10 @@ public sealed partial class NodeV5Tests
             (observed == null || ReferenceEquals(observed, withdrawal)) &&
             (delivered == null || ReferenceEquals(delivered, withdrawal)),
             "The primary and staged group did not share one withdrawal receipt.");
+        if (winner != null)
+            journal.Step("writerB", new { winner.IsCompletedSuccessfully, MatchedReceipt = withdrawal.OperationId });
+        journal.Receipt("withdrawal", withdrawal);
+        journal.Drain("withdrawalHeld", withdrawal.Retirement);
         Check((await group.TryRemoveServiceAsync(stamp, ct)).Code == RpcChangeCode.Conflict &&
             ReferenceEquals(withdrawal, await group.RemoveServiceAsync(withdrawal.RevisionStamp, ct)) &&
             ReferenceEquals(withdrawal, (await group.TryRemoveServiceAsync(cancellationToken: ct)).Value),
@@ -122,17 +144,22 @@ public sealed partial class NodeV5Tests
         var joined = group.DisposeAsync().AsTask();
         var nodeDisposal = stop == null ? null : trial.Node.DisposeAsync().AsTask();
         await CheckGroupObservers(withdrawal.Retirement, phase == "drain" ? 1 : 2, ct);
+        journal.Drain("observersCanceled", withdrawal.Retirement);
         if (phase != "drain")
         {
             Check(old.Released == 0, "The old activation was released with a stream still admitted.");
             await primaryLease.DisposeAsync();
             await first.Drain.Completion.Task.WaitAsync(ct);
+            journal.Step("primaryReleased", new { OldReleased = old.Released, NextReleased = next.Released });
         }
         Check(old.Released == 1 && next.Released == 0 && !joined.IsCompleted &&
             disposing?.IsCompleted != true && nodeDisposal?.IsCompleted != true &&
             !withdrawal.Retirement.WhenReleased.IsCompleted && withdrawal.Retirement.RemainingStreams == 1 &&
             await items.MoveNextAsync() && items.Current == 11 && !await items.MoveNextAsync(),
             "Withdrawal or disposal skipped the last staged lease.");
+        journal.Drain("candidateHeld", withdrawal.Retirement);
+        journal.Step("disposers", new { joined.IsCompleted, Disposing = disposing?.IsCompleted,
+            Shutdown = nodeDisposal?.IsCompleted });
         await candidateLease.DisposeAsync();
         await joined.WaitAsync(ct);
         if (disposing != null) await disposing.WaitAsync(ct);
@@ -144,6 +171,9 @@ public sealed partial class NodeV5Tests
         trial.CheckReceipt(group, withdrawal, 3);
         Check(old.Released == 1 && next.Released == 1 && ReferenceEquals(group.LastChange, withdrawal),
             "Repeated disposal lost or repeated cleanup.");
+        journal.Drain("released", withdrawal.Retirement);
+        journal.Step("after", new { group.Revision, OldReleased = old.Released, NextReleased = next.Released,
+            joined.IsCompletedSuccessfully, Disposed = disposing?.IsCompletedSuccessfully, trial.Assets.References });
     }
 
     private static async Task CheckGroupObservers(Retirement retirement, int leases, CancellationToken ct)

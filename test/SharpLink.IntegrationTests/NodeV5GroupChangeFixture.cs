@@ -66,6 +66,8 @@ public sealed partial class NodeV5Tests
         internal long Id => Manifest.CounterId;
         internal long Sibling => Manifest.SiblingId;
         internal RpcServiceGroup Current => (RpcServiceGroup)DirectoryOwners(Node)[Id];
+        internal int Publications => History(Node).Count;
+        internal int Owners => DirectoryOwners(Node).Count;
 
         internal async Task Start()
         {
@@ -115,8 +117,10 @@ public sealed partial class NodeV5Tests
             Manifest.PreparingCounter = () =>
             {
                 Check(!NodeChangeGate(Node).IsHeldByCurrentThread, "The node invoked the stub factory under its gate.");
+                ChangeJournal.Current?.Step("stub.entered");
                 ready.SetResult();
                 resume.Wait(guard);
+                ChangeJournal.Current?.Step("stub.resumed");
             };
             var writer = Task.Run(write);
             try
@@ -126,6 +130,7 @@ public sealed partial class NodeV5Tests
                     Assets.Usage.Operations == 1, "Preparation did not retain the graph before commit.");
                 // A different thread must be able to enter the gate during the callback.
                 Check(Node.GetChange(Guid.Empty) == null, "Unexpected empty operation ID.");
+                ChangeJournal.Current?.Step("preparing", new { Assets.Usage.Operations, Assets.Usage.Services });
                 interrupt();
                 Check(!writer.IsCompleted, "The writer escaped its preparation barrier.");
             }
@@ -183,6 +188,8 @@ public sealed partial class NodeV5Tests
             await Node.DisposeAsync().AsTask().WaitAsync(guard);
             Check(Assets.Usage == default && Assets.References == 0 && Assets.Items.Count == 0 && Borrowed.Released == 0,
                 $"A prepared graph leaked ({Assets.Usage}) or the borrowed override was disposed.");
+            ChangeJournal.Current?.Step("nodeDisposed", new { Node.State, Assets.References, Items = Assets.Items.Count,
+                BorrowedReleased = Borrowed.Released, Publications, Owners });
         }
 
         public async ValueTask DisposeAsync()

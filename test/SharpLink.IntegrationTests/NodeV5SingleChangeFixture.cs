@@ -54,8 +54,10 @@ public sealed partial class NodeV5Tests
             _onStub = () =>
             {
                 Check(!NodeChangeGate(node).IsHeldByCurrentThread, "Stub factory ran under the node gate.");
+                ChangeJournal.Current?.Step("stub.entered");
                 entered.SetResult();
                 resume.Wait(ct);
+                ChangeJournal.Current?.Step("stub.resumed");
             };
             var pending = Task.Factory.StartNew(writer, CancellationToken.None, TaskCreationOptions.LongRunning,
                 TaskScheduler.Default).Unwrap();
@@ -115,6 +117,7 @@ public sealed partial class NodeV5Tests
     {
         internal readonly Counter Instance = new(value);
         private int _activations;
+        internal int Activations => _activations;
 
         private INodeV5Counter Activate(IServiceProvider services)
         {

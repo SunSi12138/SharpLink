@@ -87,6 +87,7 @@ public sealed partial class NodeV5Tests
             if (_shutdown != null)
             {
                 await owner.Node.StopAsync(TimeSpan.Zero, guard);
+                ChangeJournal.Current?.Step("stop", new { owner.Node.State, _shutdown.IsCompleted });
                 Check(!_shutdown.IsCompleted && owner.Removed == owner.LastChange && owner.Revision == LastRevision + 1 &&
                     owner.Primary.Count == 0 && owner.Staged == null && owner.Rollout == null,
                     "Stop lost a held generation or did not publish a separate withdrawal.");
@@ -101,6 +102,7 @@ public sealed partial class NodeV5Tests
             Func<ValueTask<ChangeResult<T>>> attempt, Func<ValueTask<ChangeResult<T>>> compete) where T : class
         {
             var node = owner.Node;
+            var journal = ChangeJournal.Current;
             ValueTask<ChangeResult<T>> competitor = default;
             var injected = false;
             void Interrupt()
@@ -112,6 +114,14 @@ public sealed partial class NodeV5Tests
                         _primary.Values.First().Assets.Usage.Services == 2 * _primary.Count,
                         "The compatible candidate was not fully retained outside the node gate.");
                 CheckCurrent(!Early, other: false);
+                if (phase != "gate")
+                {
+                    journal?.Receipt("atBarrier", owner.LastChange);
+                    journal?.Drain("atBarrierRetirement", owner.LastChange.Retirement);
+                    journal?.Step("atBarrierPolicy", new { owner.Weight, Window = owner.Rollout?.Policy?.WindowSize,
+                        FailurePercent = owner.Rollout?.Policy?.FailurePercent });
+                }
+                journal?.Step("interrupt", new { phase, interruption, manifest.Reads });
                 switch (interruption)
                 {
                     case "stop":
@@ -127,6 +137,7 @@ public sealed partial class NodeV5Tests
                         caller.Cancel();
                         break;
                 }
+                journal?.Step("interruptReturned", new { caller.IsCancellationRequested, manifest.Reads });
             }
 
             ValueTask<TResult> Start<TResult>(Func<ValueTask<TResult>> invoke)
@@ -149,6 +160,7 @@ public sealed partial class NodeV5Tests
                 if (Early) CheckCurrent(published: true, other: true);
                 Check(ReferenceEquals(result, _originalHandle == null ? _newHandle : _published),
                     "The caller received a different handle or receipt.");
+                journal?.Receipt("writerA", _published);
             }
             else
             {
@@ -173,9 +185,14 @@ public sealed partial class NodeV5Tests
             if (interruption == "writer")
             {
                 var result = await competitor;
+                journal?.Step("writerB", new { result.Succeeded, Code = result.Code?.ToString() });
+                if (result.Value is RpcRollout staged) journal?.Stamp("writerBHandle", staged.RevisionStamp);
                 if (OtherCommitted)
+                {
                     Check(result.Succeeded && ReferenceEquals(result.Value, _originalHandle == null ? _newHandle : _other),
                         "The earlier writer did not receive its publication.");
+                    journal?.Receipt("writerBReceipt", _other);
+                }
                 else
                     Check(result.Code == RpcChangeCode.Conflict && result.Value == null,
                         "An old condition allowed a second publication.");
@@ -237,6 +254,10 @@ public sealed partial class NodeV5Tests
             else await owner.Node.DisposeAsync().AsTask().WaitAsync(token);
             CheckHistory();
             var staged = _originalCandidate ?? _newCandidate;
+            if (staged != null)
+                foreach (var (contract, generation) in staged)
+                    ChangeJournal.Current?.Step("stagedCleanup", new { contract, generation.Generation,
+                        generation.Assets.References, generation.Drain.Completion.Task.IsCompletedSuccessfully });
             Check(staged == null || staged.Values.All(g =>
                 g.Assets.Usage == default && g.Drain.Completion.Task.IsCompletedSuccessfully),
                 "The node completed disposal with a candidate still retained.");
@@ -250,6 +271,7 @@ public sealed partial class NodeV5Tests
                 CheckRolloutReceipt(owner, _published, LastRevision, _primary.Keys, immediate: Retired == null);
             var handle = _originalHandle ?? _newHandle;
             if (handle == null) return;
+            ChangeJournal.Current?.Stamp("rolloutHandle", handle.RevisionStamp);
             Check(handle.RevisionStamp == new RpcChangeRevision(owner.Node.PublisherEpoch,
                 owner.RegistrationId, LastRevision - (Retired == null ? 0 : 1)),
                 "An inactive rollout followed a terminal change or withdrawal.");

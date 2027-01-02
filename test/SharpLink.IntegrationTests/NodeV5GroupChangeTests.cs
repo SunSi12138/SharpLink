@@ -7,6 +7,7 @@ public sealed partial class NodeV5Tests
         [Matrix("before", "prepared", "committed", "immediate")] string phase,
         [Matrix("stop", "writer", "cancel")] string interruption, bool viaTry)
     {
+        using var journal = new ChangeJournal();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var caller = new CancellationTokenSource();
         var ct = guard.Token;
@@ -18,6 +19,8 @@ public sealed partial class NodeV5Tests
         ChangeReceipt? first = null;
         Task<RpcServiceGroup>? winner = null;
         Task? second = null, disposal = null;
+        journal.Step("before", new { trial.Node.PublisherEpoch, trial.Id, trial.Sibling, trial.Manifest.Reads,
+            trial.Assets.Usage.Services, trial.Owners, trial.Publications });
 
         void Interrupt()
         {
@@ -32,7 +35,10 @@ public sealed partial class NodeV5Tests
                 published = trial.Current;
                 first = published.LastChange;
                 trial.CheckDirectory(published, 1);
+                journal.Receipt("published", first);
+                journal.Drain("immediate", first.Retirement);
             }
+            journal.Step("interrupt", new { phase, interruption, trial.Manifest.Reads });
             if (interruption == "cancel") caller.Cancel();
             else if (interruption == "writer")
             {
@@ -83,6 +89,9 @@ public sealed partial class NodeV5Tests
         }
         if (second != null) await second.WaitAsync(ct);
         if (disposal != null) await disposal.WaitAsync(ct);
+        journal.Step("eventObserved", new { trial.Node.State, caller.IsCancellationRequested, trial.Manifest.Reads,
+            Completed = second?.IsCompletedSuccessfully, Disposed = disposal?.IsCompletedSuccessfully });
+        journal.Receipt("winner", first);
         if (published == null) trial.CheckDirectory(null, 0);
         else
         {
@@ -101,8 +110,11 @@ public sealed partial class NodeV5Tests
             }
             await published.DisposeAsync().AsTask().WaitAsync(ct);
             CheckGroupReleased(published.LastChange.Retirement);
+            journal.Receipt("withdrawal", published.LastChange);
+            journal.Drain("released", published.LastChange.Retirement);
         }
         await trial.Finish();
+        journal.Step("after", new { trial.Node.State, Revision = published?.Revision, trial.Assets.References });
     }
 
     [Test, MatrixDataSource, NotInParallel]
@@ -110,6 +122,7 @@ public sealed partial class NodeV5Tests
         [Matrix("before", "prepared")] string phase, [Matrix("stop", "writer", "cancel")] string interruption,
         [Matrix("stamp", "number", "omitted")] string condition, bool single, bool viaTry)
     {
+        using var journal = new ChangeJournal();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var caller = new CancellationTokenSource();
         var ct = guard.Token;
@@ -122,6 +135,8 @@ public sealed partial class NodeV5Tests
         var write = trial.Replace(group, single, condition, stamp, viaTry, caller.Token);
         Task<ChangeReceipt>? competitor = null;
         Task? stop = null, disposal = null;
+        journal.Stamp("before", stamp);
+        journal.Receipt("original", first);
 
         void Interrupt()
         {
@@ -129,6 +144,7 @@ public sealed partial class NodeV5Tests
             Check(group.Primary == original && group.RevisionStamp == stamp, "Preparation changed the original group.");
             if (phase == "prepared")
                 Check(trial.Assets.Usage.Services == (single ? 2 : 3), "Preparation lost a member or displaced a live one.");
+            journal.Step("interrupt", new { phase, interruption, trial.Manifest.Reads });
             if (interruption == "cancel") caller.Cancel();
             else if (interruption == "writer")
                 competitor = trial.Replace(group, !single, "stamp", stamp, viaTry, ct).PublishAsync();
@@ -165,6 +181,7 @@ public sealed partial class NodeV5Tests
                 CheckReplacement(trial, group, prior, single);
                 trial.CheckReceipt(group, next, 3, single);
                 await next.Retirement.WaitAsync(ct);
+                journal.Drain("writerAReleased", next.Retirement);
             }
             else
             {
@@ -178,8 +195,10 @@ public sealed partial class NodeV5Tests
         if (competitor != null)
         {
             var change = await competitor;
+            journal.Receipt("writerB", change);
             trial.CheckReceipt(group, change, 2, !single);
             await change.Retirement.WaitAsync(ct);
+            journal.Drain("writerBReleased", change.Retirement);
             if (group.Revision == 2)
             {
                 Check(ReferenceEquals(group.LastChange, change), "The original writer overwrote its competitor.");
@@ -201,12 +220,20 @@ public sealed partial class NodeV5Tests
             Check(group.Primary == original && ReferenceEquals(group.LastChange, first),
                 "Cancellation invalidated an original route.");
         }
+        journal.Step("eventObserved", new { trial.Node.State, caller.IsCancellationRequested, trial.Manifest.Reads,
+            Stopped = stop?.IsCompletedSuccessfully, Disposed = disposal?.IsCompletedSuccessfully });
+        journal.Receipt("current", group.LastChange);
         await trial.Finish();
+        journal.Drain("released", group.LastChange.Retirement);
+        journal.Receipt("after", group.LastChange);
     }
 
     private static void CheckReplacement(GroupTrial trial, RpcServiceGroup group,
         Dictionary<long, ServiceGeneration> previous, bool single)
     {
+        ChangeJournal.Current?.Step("replacement", new { single, Previous = previous[trial.Id].Generation,
+            Current = group.Primary[trial.Id].Generation, PreviousSibling = previous[trial.Sibling].Generation,
+            CurrentSibling = group.Primary[trial.Sibling].Generation });
         Check(group.Primary[trial.Id] != previous[trial.Id] &&
             (group.Primary[trial.Sibling] == previous[trial.Sibling]) == single,
             "Partial and whole replacement displaced the wrong generations.");
@@ -217,6 +244,7 @@ public sealed partial class NodeV5Tests
         [Matrix("committed", "drain")] string phase, [Matrix("stop", "writer", "cancel")] string interruption,
         [Matrix("stamp", "number", "omitted")] string condition, bool single, bool viaTry)
     {
+        using var journal = new ChangeJournal();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var caller = new CancellationTokenSource();
         var ct = guard.Token;
@@ -232,11 +260,17 @@ public sealed partial class NodeV5Tests
         var write = trial.Replace(group, single, condition, stamp, viaTry, caller.Token);
         ChangeReceipt? published = null;
         Task? second = null;
+        journal.Stamp("before", stamp);
+        journal.Receipt("original", group.LastChange);
+
         void Interrupt()
         {
             published = group.LastChange;
             trial.CheckDirectory(group, 2);
             CheckReplacement(trial, group, original, single);
+            journal.Receipt("published", published);
+            journal.Drain("held", published.Retirement);
+            journal.Step("interrupt", new { phase, interruption, trial.Manifest.Reads });
             if (interruption == "cancel") caller.Cancel();
             else if (interruption == "writer")
             {
@@ -253,6 +287,9 @@ public sealed partial class NodeV5Tests
         var change = await write.PublishAsync(phase == "committed" ? BeforeRead : null);
         if (phase == "drain") Interrupt();
         if (second != null) await second.WaitAsync(ct);
+        journal.Step("eventObserved", new { trial.Node.State, caller.IsCancellationRequested, trial.Manifest.Reads,
+            Completed = second?.IsCompletedSuccessfully });
+        journal.Receipt("current", group.LastChange);
         Check(ReferenceEquals(change, published), "The writer received a different publication.");
         trial.CheckReceipt(group, change, 2, single);
         Task? disposing = null;
@@ -273,12 +310,14 @@ public sealed partial class NodeV5Tests
             Check(current != old && (current == trial.Borrowed) == single, "Admission selected the wrong replacement.");
         }
         await CheckGroupObservers(change.Retirement, 1, ct);
+        journal.Drain("observersCanceled", change.Retirement);
         Check(old.Released == 0 && disposing?.IsCompleted != true && await items.MoveNextAsync() &&
             items.Current == 11 && !await items.MoveNextAsync(),
             "The old stream lost its service before returning its lease.");
         await stream.DisposeAsync();
         await change.Retirement.WaitAsync(ct);
         CheckGroupReleased(change.Retirement);
+        journal.Drain("released", change.Retirement);
         Check(await change.Retirement.DrainAsync(TimeSpan.Zero, ct), "A later drain lost the completed replacement.");
         Check(old.Released == 1 && current?.Released is null or 0, "The wrong service was released.");
         if (disposing != null) await disposing.WaitAsync(ct);
@@ -286,5 +325,8 @@ public sealed partial class NodeV5Tests
         trial.CheckReceipt(group, change, 2, single);
         Check(old.Released == 1 && (current == null || current.Released == (single ? 0 : 1)),
             "The node did not dispose exactly its owned activations.");
+        journal.Receipt("withdrawal", group.LastChange);
+        journal.Step("after", new { group.Revision, OldReleased = old.Released, CurrentReleased = current?.Released,
+            trial.Assets.References });
     }
 }
