@@ -287,7 +287,8 @@ public static partial class StreamingJsonSharpPackTranscoder
                 var present = input.Marker();
                 if (input.Take(shape.MarkerBytes - 1).IndexOfAnyExcept((byte)0) >= 0)
                     throw Violation("Nonzero nullable alignment padding.");
-                if (present) Decode(ref input, types, t.ElementTypeIndex, w);
+                // The outer marker owns null. A default immutable array remains a distinct value.
+                if (present) Decode(ref input, types, t.ElementTypeIndex, w, nullable: false);
                 else
                 {
                     if (input.Take(shape.AbsentPayloadBytes).IndexOfAnyExcept((byte)0) >= 0)
