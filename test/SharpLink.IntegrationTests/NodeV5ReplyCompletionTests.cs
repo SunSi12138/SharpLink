@@ -202,11 +202,11 @@ public sealed partial class NodeV5Tests
         Check(held.Disposals == 1 && held.InvocationToken.IsCancellationRequested &&
             calls == (pauseHandler ? 129 : 65) && await proxy.Hold(65, ct) == 65,
             "Late cleanup affected a new invocation.");
+    }
 
-        static bool SourceDisposed(CancellationToken token)
-        {
-            try { _ = token.WaitHandle; return false; }
-            catch (ObjectDisposedException) { return true; }
-        }
+    private static bool SourceDisposed(CancellationToken token)
+    {
+        try { _ = token.WaitHandle; return false; }
+        catch (ObjectDisposedException) { return true; }
     }
 }

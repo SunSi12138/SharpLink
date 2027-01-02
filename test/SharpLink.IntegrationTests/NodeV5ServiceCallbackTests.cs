@@ -149,7 +149,16 @@ public sealed partial class NodeV5Tests
     }
 
     [Test]
-    public async Task DeferredCallDisposalKeepsAdmissionAfterTheCallbackReturns()
+    public Task DeferredCallDisposalKeepsAdmissionAfterTheCallbackReturns()
+        => CheckCallbackDisposalAsync(detach: false, flushFirst: true);
+
+    [Test]
+    [Arguments(true)]
+    [Arguments(false)]
+    public Task DetachedCallKeepsTheSourceThroughBothFlushAndServiceDisposal(bool flushFirst)
+        => CheckCallbackDisposalAsync(detach: true, flushFirst);
+
+    private static async Task CheckCallbackDisposalAsync(bool detach, bool flushFirst)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
@@ -162,7 +171,8 @@ public sealed partial class NodeV5Tests
         using var resume = new ManualResetEventSlim();
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var source = new DeadlineCancellation(Timeout.InfiniteTimeSpan, TimeProvider.System, default);
-        await using var lease = await AdmitCallbackProbeAsync(service, "first", source.Token, source);
+        var token = source.Token;
+        await using var lease = await AdmitCallbackProbeAsync(service, "first", token, source);
         try
         {
             await lease.ActivateAsync("first");
@@ -174,7 +184,8 @@ public sealed partial class NodeV5Tests
             source.Stop();
             await entered.Task.WaitAsync(ct);
             lease.DeferRelease(source);
-            source.Dispose();
+            if (detach) source.DetachService();
+            if (flushFirst) source.Dispose();
             resume.Set();
 
             // Only the asynchronous disposal remains. Another session
@@ -187,6 +198,8 @@ public sealed partial class NodeV5Tests
                 e.DetailCode == SharpLinkErrorDetails.ResourceExhausted.AdmissionConcurrency);
             Check(node.AdmissionSnapshot == new NodeAdmissionSnapshot(1, 0, 1, 0),
                 "Pending disposal lost the call or identity permit.");
+            Check(token.WaitHandle.WaitOne(0) && held.Disposals == 1,
+                "Deferred disposal lost the invocation token before the service returned.");
         }
         finally
         {
@@ -194,6 +207,13 @@ public sealed partial class NodeV5Tests
             held.Release.TrySetResult();
         }
         while (node.AdmissionSnapshot.Active != 0) await Task.Delay(1, ct);
+        if (!flushFirst)
+        {
+            Check(token.WaitHandle.WaitOne(0), "The physical flush still owns the source.");
+            source.Dispose();
+        }
+        while (!SourceDisposed(token)) await Task.Delay(1, ct);
+        Check(held.Disposals == 1, "Both completion paths released the same instance.");
         await using var next = await AdmitCallbackProbeAsync(service, "second", ct);
         Check(node.AdmissionSnapshot.Active == 1, "Disposal did not return exactly one permit.");
     }
