@@ -22,12 +22,13 @@ internal sealed class NodePipeline
         _counter.TrackBudget(_shared);
     }
 
-    internal DeadlineCancellation EnterPlain(CancellationToken caller)
+    internal DeadlineCancellation EnterPlain(CancellationToken caller, CancellationToken consumer = default)
     {
         if (!caller.CanBeCanceled) return _shared!;
         // The caller and grace expiry race for one cause. Keep the token used
         // by framework waits separate from application cancellation callbacks.
-        var source = new DeadlineCancellation(Timeout.InfiniteTimeSpan, TimeProvider.System, caller, separateWait: true);
+        var source = new DeadlineCancellation(Timeout.InfiniteTimeSpan, TimeProvider.System, caller,
+            separateWait: true, consumer: consumer);
         _counter.TrackBudget(source);
         return source;
     }
@@ -378,10 +379,14 @@ internal sealed partial class PeerChannel
 
     private async IAsyncEnumerable<TResponse> OutputAsync<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
         RpcDeadline deadline, TRequest request, IRpcCodec<TRequest> codec, IRpcCodec<TResponse> response, TStreams streams,
-        SharpLinkMetadata? metadata, IOutputLifetime owner, [EnumeratorCancellation] CancellationToken token)
-        where TStreams : struct, IRpcClientStreamWriter
+        SharpLinkMetadata? metadata, IOutputLifetime owner, CancellationToken token,
+        [EnumeratorCancellation] CancellationToken consumer = default) where TStreams : struct, IRpcClientStreamWriter
     {
+        // Keep the invocation and enumeration tokens separate. A compiler-
+        // linked token can lag either caller behind a blocking registration.
         token.ThrowIfCancellationRequested();
+        consumer.ThrowIfCancellationRequested();
+        if (!token.CanBeCanceled) token = consumer;
         // The probe may have returned between creating the enumerable and
         // its first pull. A deferred stream must not start a new probe then.
         if (_probe != null) deadline = _probe.Limit(deadline);
@@ -403,7 +408,7 @@ internal sealed partial class PeerChannel
                 if (pipeline.Chain?.AppliesTo(method) == true)
                 {
                     trace?.Failure?.Stage(RpcFailureStage.Interceptor);
-                    budget = new(deadline, Node.Clock, token, Node.InterceptorShutdown) { Upload = upload };
+                    budget = new(deadline, Node.Clock, token, Node.InterceptorShutdown, consumer) { Upload = upload };
                     pipeline.TrackBudget(budget.Cancellation);
                     output = InterceptOutputAsync(method, deadline, request, codec, response, streams,
                         metadata, pipeline, trace, owner, budget);
@@ -414,7 +419,7 @@ internal sealed partial class PeerChannel
                     // Without any matching interceptor there is no replacement
                     // stream or late next to guard on every subsequent item.
                     trace?.Failure?.Stage(RpcFailureStage.Encode);
-                    plain = pipeline.EnterPlain(token);
+                    plain = pipeline.EnterPlain(token, consumer);
                     var bytes = Serialize(codec, request) with { Plain = plain };
                     output = await OpenOutputAsync(method, deadline, bytes, response, upload?.Attach(streams),
                         metadata, trace, owner, plain.WaitToken).ConfigureAwait(false);
@@ -450,7 +455,9 @@ internal sealed partial class PeerChannel
             finally
             {
                 failure ??= owner.Failure;
-                trace?.Complete(failure, !completed && failure == null, caller: token, interceptor: budget?.Cancellation ?? plain);
+                var cancellation = budget?.Cancellation ?? plain;
+                trace?.Complete(failure, !completed && failure == null,
+                    caller: cancellation?.CallerCancellation ?? token, interceptor: cancellation);
                 pipeline.LeavePlain(plain);
                 if (budget != null) budget.Release(pipeline, true, module);
                 else if (upload != null) upload.Leave();
@@ -572,12 +579,13 @@ internal sealed class InterceptorBudget : ICallCancellationObserver
 
     internal DeadlineCancellation Cancellation => _stop;
 
-    internal InterceptorBudget(RpcDeadline deadline, TimeProvider clock, CancellationToken caller, CancellationToken shutdown)
+    internal InterceptorBudget(RpcDeadline deadline, TimeProvider clock, CancellationToken caller, CancellationToken shutdown,
+        CancellationToken consumer = default)
     {
         _clock = clock;
         var customClock = !ReferenceEquals(clock, TimeProvider.System);
         var due = customClock ? Timeout.InfiniteTimeSpan : deadline.GetRemaining(clock);
-        _stop = new(due, clock, caller, shutdown, separateWait: true, observer: this);
+        _stop = new(due, clock, caller, shutdown, separateWait: true, observer: this, consumer: consumer);
         if (customClock)
         {
             try { _stop.ArmOutbound(ref deadline, clock); }

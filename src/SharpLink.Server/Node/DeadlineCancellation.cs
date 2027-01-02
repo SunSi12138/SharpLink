@@ -12,12 +12,22 @@ internal interface ICallCancellationObserver
 // off the timer/caller thread. Only a cancellation with callbacks needs a task.
 internal sealed class DeadlineCancellation : IDisposable
 {
-    private const int Deadline = 1, Caller = 2, Stopped = 3, CauseMask = 3;
-    private const int Disposed = 4, CallbacksDone = 8, Finished = 16;
+    private const int Deadline = 1, Caller = 2, Stopped = 3, Consumer = 4, CauseMask = 7;
+    private const int Disposed = 8, CallbacksDone = 16, Finished = 32;
     private int _state;
     private IDisposable? _timer;
     private readonly CancellationTokenRegistration _callerRegistration, _closedRegistration;
     private readonly CancellationToken _caller;
+    private readonly OutputConsumer? _consumer;
+
+    // Only an output with two distinct, cancellable tokens needs a second
+    // registration. Neither caller may depend on callbacks on the other.
+    private sealed class OutputConsumer(CancellationToken token)
+    {
+        internal readonly CancellationToken Token = token;
+        internal CancellationTokenRegistration Registration;
+    }
+
     private readonly ICallCancellationObserver? _observer;
     private readonly CancellationTokenSource? _wait;
     private NodePipeline? _pipeline;
@@ -36,12 +46,17 @@ internal sealed class DeadlineCancellation : IDisposable
     internal bool IsSignalled => (Volatile.Read(ref _state) & CauseMask) != 0;
     internal bool StoppedByOwner => (Volatile.Read(ref _state) & CauseMask) == Stopped;
     internal bool TimedOut => (Volatile.Read(ref _state) & CauseMask) == Deadline;
-    internal CancellationToken CallerCancellation =>
-        (Volatile.Read(ref _state) & CauseMask) == Caller ? _caller : default;
+    internal CancellationToken CallerCancellation => (Volatile.Read(ref _state) & CauseMask) switch
+    {
+        Caller => _caller,
+        Consumer => _consumer!.Token,
+        _ => default
+    };
     internal CancellationToken WaitToken => (_wait ?? _source).Token;
 
     internal DeadlineCancellation(TimeSpan remaining, TimeProvider clock, CancellationToken caller,
-        CancellationToken closed = default, bool separateWait = false, ICallCancellationObserver? observer = null)
+        CancellationToken closed = default, bool separateWait = false, ICallCancellationObserver? observer = null,
+        CancellationToken consumer = default)
     {
         _caller = caller;
         _observer = observer;
@@ -52,6 +67,11 @@ internal sealed class DeadlineCancellation : IDisposable
             _timer = clock.CreateTimer(static state => ((DeadlineCancellation)state!).SignalDeadline(),
                 this, remaining, Timeout.InfiniteTimeSpan);
         _callerRegistration = caller.UnsafeRegister(static state => ((DeadlineCancellation)state!).SignalCaller(), this);
+        if (consumer.CanBeCanceled && consumer != caller)
+        {
+            _consumer = new(consumer);
+            _consumer.Registration = consumer.UnsafeRegister(static state => ((DeadlineCancellation)state!).Signal(Consumer), this);
+        }
         _closedRegistration = closed.UnsafeRegister(static state => ((DeadlineCancellation)state!).Stop(), this);
         if (remaining == TimeSpan.Zero) SignalDeadline();
     }
@@ -136,11 +156,13 @@ internal sealed class DeadlineCancellation : IDisposable
 
     // The original token becomes cancelled before it runs its registrations.
     // A later application registration can keep our callback queued indefinitely.
-    internal bool CancellationPending => _caller.IsCancellationRequested || IsSignalled;
+    internal bool CancellationPending =>
+        _caller.IsCancellationRequested || _consumer is { Token.IsCancellationRequested: true } || IsSignalled;
 
     internal void ObserveCallerCancellation()
     {
         if (_caller.IsCancellationRequested) SignalCaller();
+        else if (_consumer is { Token.IsCancellationRequested: true }) Signal(Consumer);
     }
 
     internal void SignalDeadline() => Signal(Deadline);
@@ -199,6 +221,7 @@ internal sealed class DeadlineCancellation : IDisposable
         // the registrations, the outbound call slot or a disconnect waiter.
         DisposeTimer(_timer);
         _callerRegistration.Unregister();
+        _consumer?.Registration.Unregister();
         _closedRegistration.Unregister();
         if ((prior & CauseMask) == 0 || (prior & CallbacksDone) != 0) Release();
     }
