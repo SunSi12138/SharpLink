@@ -46,9 +46,13 @@ public sealed partial class NodeV5Tests
     }
 
     [Test, MatrixDataSource]
-    public async Task CoordinatedPromotionAtPublicationBarrier([Matrix(false, true)] bool reverse,
+    public Task CoordinatedPromotionAtPublicationBarrier([Matrix(false, true)] bool reverse,
         [Matrix(false, true)] bool group, [Matrix("before", "approval", "published", "draining")] string phase,
         [Matrix("stop", "writer", "cancel")] string interruption)
+        => CheckPromotionBarrier(reverse, group, phase, interruption, null);
+
+    private static async Task CheckPromotionBarrier(bool reverse, bool group, string phase,
+        string interruption, OfferTimerClock? clock)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         using var caller = new CancellationTokenSource();
@@ -67,6 +71,7 @@ public sealed partial class NodeV5Tests
         var factory = new RecoveryDialer(wire);
         var clientBuilder = BuildSide(dialer).Dial("peer", () => factory).Authenticate("peer", verifier);
         (reverse ? clientBuilder : serverBuilder).AllowCoordinatedPromotion("peer", barrier.ApproveAsync);
+        if (clock != null) (reverse ? serverBuilder : clientBuilder).ConfigureRuntime(b => b.UseTimeProvider(clock));
         await using var server = serverBuilder.Build();
         await using var client = clientBuilder.Build();
         await using var service = await CoordinationSide.StageAsync(server, listener, group, ct);
@@ -81,6 +86,15 @@ public sealed partial class NodeV5Tests
         await local.HoldAsync(ct);
         await remote.HoldAsync(ct);
 
+        var lockedReads = 0;
+        void OnHash(SharpLinkNode node)
+        {
+            if (NodeChangeGate(node).IsHeldByCurrentThread) Interlocked.Increment(ref lockedReads);
+        }
+        listener.Comparing = () => OnHash(server);
+        dialer.Comparing = () => OnHash(client);
+
+        var timeout = interruption == "timeout";
         var early = phase is "before" or "approval";
         var stopped = interruption == "stop";
         var writer = interruption == "writer";
@@ -111,6 +125,9 @@ public sealed partial class NodeV5Tests
                     Check(!session.IsActive && local.Node.State == NodeState.Stopped, "Stop left coordination open.");
                     local.CheckDirectory(outcome, removed: true);
                     break;
+                case "timeout":
+                    clock!.Expire();
+                    break;
                 case "cancel":
                     caller.Cancel();
                     break;
@@ -138,7 +155,8 @@ public sealed partial class NodeV5Tests
         try
         {
             if (phase == "before") await InterruptAsync();
-            var promotion = session.PromoteTogetherAsync(local.Rollout, caller.Token).AsTask().WaitAsync(ct);
+            var promotion = (clock?.Start(session, local.Rollout, caller.Token) ??
+                session.PromoteTogetherAsync(local.Rollout, caller.Token).AsTask()).WaitAsync(ct);
             if (phase is "approval" or "published")
             {
                 var proposal = await barrier.Proposal.Task.WaitAsync(ct);
@@ -157,6 +175,8 @@ public sealed partial class NodeV5Tests
             {
                 if (writer)
                     await ExpectAsync<RpcChangeException>(() => promotion, e => e.Code == RpcChangeCode.Conflict);
+                else if (timeout)
+                    await ExpectAsync<SharpLinkException>(() => promotion, e => e.Code == SharpLinkErrorCode.DeadlineExceeded);
                 else if (stopped)
                     await ExpectAsync<SharpLinkException>(() => promotion, e => e.Code == SharpLinkErrorCode.Unavailable);
                 else
@@ -171,9 +191,10 @@ public sealed partial class NodeV5Tests
                 var proposal = await barrier.Proposal.Task.WaitAsync(ct);
                 local.CheckOffer(proposal);
                 remote.CheckOffer(result.Remote);
+                var failure = timeout ? SharpLinkErrorCode.DeadlineExceeded : SharpLinkErrorCode.Unavailable;
                 Check(result.OperationId == proposal.OperationId && result.OperationId == result.Remote.OperationId &&
                     result.OperationId != result.Local.OperationId && result.PeerReady == both &&
-                    (both ? result.RecoveryError == null : result.RecoveryError == SharpLinkErrorCode.Unavailable),
+                    (both ? result.RecoveryError == null : result.RecoveryError == failure),
                     "The coordinator lost its operation, recovery status or remote target.");
                 if (both)
                 {
@@ -197,7 +218,7 @@ public sealed partial class NodeV5Tests
 
         Check(caller.IsCancellationRequested == (interruption == "cancel"), "The wrong token was cancelled.");
         if (!session.IsActive) await Task.WhenAll(outgoing.Completion, incoming.Completion).WaitAsync(ct);
-        if (phase == "published" && interruption == "cancel") CheckRecovery(result!.OperationId);
+        if (phase == "published" && (timeout || interruption == "cancel")) CheckRecovery(result!.OperationId);
         else Check(local.Node.PendingRecovery(session).Length == 0, "A settled or withdrawn operation left pending recovery.");
         await local.FinishAsync(outcome, change, stopped, ct);
         // Zero grace can return before the transport factory is disposed.
@@ -206,5 +227,7 @@ public sealed partial class NodeV5Tests
             local.Node.State == (stopped ? NodeState.Stopped : NodeState.Running),
             "The interruption changed the wrong node's lifecycle.");
         await remote.FinishAsync(both ? promoted : staged, other, stopped: false, ct);
+        clock?.Verify();
+        Check(Volatile.Read(ref lockedReads) == 0, "A promotion read an application manifest under the node gate.");
     }
 }
