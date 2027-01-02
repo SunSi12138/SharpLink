@@ -167,8 +167,12 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
                         }));
                         continue;
                     }
+                    // The listener has already delivered a physical transport.
+                    // Even a refusal before negotiation owns it until cleanup.
+                    ++_discardingConnections;
                 }
-                await connection.DisposeAsync().ConfigureAwait(false);
+                try { await connection.DisposeAsync().ConfigureAwait(false); }
+                finally { lock (_gate) --_discardingConnections; }
             }
             catch (Exception) when (_stopping.IsCancellationRequested) { return; }
             catch (Exception ex) when (ex is AuthenticationException or SocketException or System.IO.IOException or TimeoutException)
