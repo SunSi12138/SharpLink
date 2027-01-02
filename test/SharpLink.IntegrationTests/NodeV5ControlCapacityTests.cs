@@ -43,8 +43,18 @@ public sealed partial class NodeV5Tests
         (await wire.ReadAsync(15, 1, 9)).End([42]);
 
         first.Cancel();
-        await ExpectAsync<OperationCanceledException>(() => pending[0].WaitAsync(ct),
-            e => e.CancellationToken == first.Token && !ct.IsCancellationRequested);
+        // Inspect the exact cancellation token after completing the other
+        // seven exchanges. A wrong token must not strand their observations.
+        CancellationToken canceled;
+        try
+        {
+            await pending[0].WaitAsync(ct);
+            throw new InvalidOperationException("The first preference ignored cancellation.");
+        }
+        catch (OperationCanceledException error) when (!ct.IsCancellationRequested)
+        {
+            canceled = error.CancellationToken;
+        }
         var offer = peer.PromoteTogetherAsync(staged, ct).AsTask();
         var proposal = await wire.ReadAsync(16, 0, 9);
         Check(proposal.Short() == 10 && proposal.Int() == proposal.Remaining, "The freed slot did not carry the proposal.");
@@ -63,6 +73,8 @@ public sealed partial class NodeV5Tests
             await wire.QueryAsync(0, i + 1, 6, [.. new byte[8], .. I64(10)]);
         Check((await Task.WhenAll(pending.Skip(1)).WaitAsync(ct)).All(revision => revision == 10),
             "An earlier control lost its response.");
+        Check(canceled == first.Token && canceled.IsCancellationRequested,
+            "The canceled preference did not preserve the caller token.");
     }
 
     [Test]
