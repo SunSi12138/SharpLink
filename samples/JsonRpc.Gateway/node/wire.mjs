@@ -7,11 +7,11 @@ import { parseJson, stringifyJson } from './json.mjs';
 const host = '127.0.0.1';
 const port = Number(process.env.SHARPLINK_SAMPLE_PORT ?? 5088);
 const token = process.env.SHARPLINK_SAMPLE_TOKEN;
-assert(token, 'Set SHARPLINK_SAMPLE_TOKEN');
 const limit = 1024 * 1024;
 const timeout = 8000;
 
 export async function post(message, status = 200, authenticated = true) {
+  assert(token, 'Set SHARPLINK_SAMPLE_TOKEN');
   const headers = { 'Content-Type': 'application/json' };
   if (authenticated) headers.Authorization = 'Bearer ' + token;
   const response = await fetch('http://' + host + ':' + port + '/rpc', {
@@ -25,6 +25,7 @@ export async function post(message, status = 200, authenticated = true) {
 }
 
 export function websocket(path = '/rpc/ws') {
+  assert(token, 'Set SHARPLINK_SAMPLE_TOKEN');
   const key = randomBytes(16).toString('base64');
   const accept = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
   return new Promise((resolve, reject) => {
@@ -54,7 +55,7 @@ export function websocket(path = '/rpc/ws') {
   });
 }
 
-class Peer {
+export class Peer {
   constructor(socket, head) {
     this.socket = socket;
     this.reader = socket[Symbol.asyncIterator]();

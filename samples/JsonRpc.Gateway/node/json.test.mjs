@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { parseJson, stringifyJson, supportsInt64 } from './json.mjs';
 import { RpcClient } from './rpc.mjs';
+import { Peer } from './wire.mjs';
 
 test('safe integers, fractions, exponentials and numeric strings keep their JSON types', () => {
   const text = '[-9007199254740991,9007199254740991,0.5,1e-7,1e+100,"9007199254740993"]';
@@ -306,4 +307,79 @@ test('a failed callback write wakes callers even while the next transport read i
   assert.equal(writes, 1);
   assert.equal(peer.activeCallbacks, 0);
   assert.equal(peer.pending.size, 0);
+});
+
+// Exercise the sample's real frame reader/writer with an in-memory socket.
+function closingSocket(...messages) {
+  const head = Buffer.concat(messages.map(message => {
+    const data = Buffer.from(stringifyJson(message));
+    assert(data.length < 126);
+    return Buffer.concat([Buffer.from([0x81, data.length]), data]);
+  }));
+  let acknowledge;
+  const ack = new Promise(resolve => { acknowledge = resolve; });
+  const writes = [];
+  let reading = false;
+  const socket = {
+    [Symbol.asyncIterator]() { return this; },
+    async next() {
+      assert(!reading, 'Concurrent WebSocket reads');
+      reading = true;
+      await ack;
+      reading = false;
+      return { value: Buffer.from([0x88, 2, 3, 232]), done: false };
+    },
+    get reading() { return reading; },
+    write(frame) {
+      const opcode = frame[0] & 15;
+      if (opcode === 1 && this.failure) throw this.failure;
+      writes.push(opcode);
+      if (opcode === 8) acknowledge();
+    },
+  };
+  return { ws: new Peer(socket, head), writes };
+}
+
+const ready = { jsonrpc: '2.0', id: 's:1', method: 'Client.Ready' };
+
+test('WebSocket close reuses the transport read left by a failed callback write', async () => {
+  const { ws, writes } = closingSocket(ready);
+  const peer = new RpcClient(ws);
+  const failure = new Error('callback write failed');
+  peer.on('Client.Ready', async () => {
+    await new Promise(resolve => setImmediate(resolve));
+    ws.socket.failure = failure;
+    return true;
+  });
+  await assert.rejects(peer.call('IQuotes.WaitAsync', []), error => error === failure);
+  assert(ws.socket.reading);
+  await ws.close();
+  assert(!ws.socket.reading);
+  assert.deepEqual(writes, [1, 8]);
+});
+
+test('a delayed callback cannot write a text frame after WebSocket close', async () => {
+  const { ws, writes } = closingSocket(ready, response(1, 42));
+  const peer = new RpcClient(ws);
+  let finish;
+  let replied = false;
+  peer.on('Client.Ready', () => new Promise(resolve => { finish = resolve; }), () => { replied = true; });
+  assert.equal(await peer.call('IQuotes.TotalAsync', [6, 7]), 42);
+  assert.equal(peer.activeCallbacks, 1);
+  await ws.close();
+  finish(true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(peer.activeCallbacks, 0);
+  assert.deepEqual(writes, [1, 8]);
+  assert.equal(replied, false);
+});
+
+test('closing a WebSocket interrupts pending RPCs and sends a single close frame', async () => {
+  const { ws, writes } = closingSocket();
+  const peer = new RpcClient(ws);
+  const outcome = assert.rejects(peer.call('IQuotes.WaitAsync', []), /WebSocket closing/);
+  assert(ws.socket.reading);
+  await Promise.all([ws.close(), ws.close(), outcome]);
+  assert.equal(peer.pending.size, 0);
+  assert.deepEqual(writes, [1, 8]);
 });
