@@ -20,6 +20,8 @@ public sealed partial class NodeV5Tests
     [Arguments("unary")]
     [Arguments("upload")]
     [Arguments("cancel")]
+    [Arguments("caller")]
+    [Arguments("upload-caller")]
     public async Task CompressedReplyOwnsInputBeforeItsWaiterResumes(string shape)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
@@ -34,7 +36,8 @@ public sealed partial class NodeV5Tests
 
         var data = Enumerable.Repeat((byte)42, 4096).ToArray();
         var reply = Reply([.. I32(data.Length), .. data]);
-        var upload = shape == "upload";
+        var upload = shape is "upload" or "upload-caller";
+        using var firstCaller = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var first = upload ? Reply(I32(42)) : reply;
         // Twelve bytes of result and headers, then a five-byte envelope.
         var held = new NodeCompressionSnapshot(0, first.Length - 17, 0, 0, 0, 0);
@@ -69,8 +72,8 @@ public sealed partial class NodeV5Tests
         });
         static async IAsyncEnumerable<int> Empty() { await Task.Yield(); yield break; }
         marker.Value = true;
-        var load = upload ? null : proxy.Load(ct).AsTask();
-        var skip = upload ? proxy.Skip(Empty(), ct).AsTask() : null;
+        var load = upload ? null : proxy.Load(firstCaller.Token).AsTask();
+        var skip = upload ? proxy.Skip(Empty(), firstCaller.Token).AsTask() : null;
         marker.Value = false;
         try
         {
@@ -82,6 +85,7 @@ public sealed partial class NodeV5Tests
             await wire.ReadAsync(4, 0, 1);
             await wire.WriteAsync(5, 0, 1, first);
             if (shape == "cancel") await wire.WriteAsync(6, 0, 1, []);
+            if (shape is "caller" or "upload-caller") await firstCaller.CancelAsync();
             await wire.WriteAsync(14, 1, 1, [42]);
             (await wire.ReadAsync(15, 1, 1)).End([42]);
             Check(node.CompressionSnapshot == held && provider.Decoded == 0,
@@ -101,17 +105,31 @@ public sealed partial class NodeV5Tests
         }
         finally { release.TrySetResult(); }
 
-        if (shape == "cancel")
-            await ExpectAsync<OperationCanceledException>(() => load!.WaitAsync(ct), _ => !ct.IsCancellationRequested);
-        else if (upload) Check(await skip!.WaitAsync(ct) == 42, "Lost the early upload response.");
+        // A delayed decoder must use the same first-terminal rule as a raw
+        // reply. The above cancellation followed the successful response.
+        if (upload) Check(await skip!.WaitAsync(ct) == 42, "Lost the early upload response.");
         else Check((await load!.WaitAsync(ct)).SequenceEqual(data), "Corrupt compressed reply.");
-        Check(node.CompressionSnapshot == default && provider.Decoded == (shape == "cancel" ? 0 : 1),
+        Check(node.CompressionSnapshot == default && provider.Decoded == 1,
             "The first reply leaked a reservation or decoded more than once.");
         var next = proxy.Load(ct).AsTask();
         await wire.ReadAsync(4, 0, 3);
         await wire.WriteAsync(5, 0, 3, reply);
         Check((await next.WaitAsync(ct)).SequenceEqual(data) && node.CompressionSnapshot == default && peer.IsActive,
             "A rejected idempotent reply was replayed or exhausted the session.");
+        if (shape == "cancel")
+        {
+            // In the opposite order cancellation must win. The late response
+            // must neither acquire the input budget nor reach the decoder.
+            var cancelled = proxy.Load(ct).AsTask();
+            await wire.ReadAsync(4, 0, 4);
+            await wire.WriteAsync(6, 0, 4, []);
+            await wire.WriteAsync(5, 0, 4, reply);
+            await ExpectAsync<OperationCanceledException>(() => cancelled.WaitAsync(ct), _ => !ct.IsCancellationRequested);
+            await wire.WriteAsync(14, 1, 2, [43]);
+            (await wire.ReadAsync(15, 1, 2)).End([43]);
+            Check(node.CompressionSnapshot == default && provider.Decoded == 2 && peer.IsActive,
+                "The late compressed response survived cancellation.");
+        }
         peer.Abort();
     }
 

@@ -3,6 +3,49 @@ namespace SharpLink.IntegrationTests;
 public sealed partial class NodeV5Tests
 {
     [Test]
+    [Arguments(RpcLifetime.Call)]
+    [Arguments(RpcLifetime.Session)]
+    [Arguments(RpcLifetime.Singleton)]
+    public async Task SuccessfulReplyCannotPublishItsFinalCancellationToADisposedInstance(RpcLifetime lifetime)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = guard.Token;
+        using var resume = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var exited = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var old = new Counter(2);
+        old.Nested = (value, token) =>
+        {
+            token.Register(() =>
+            {
+                entered.TrySetResult(Volatile.Read(ref old.Released));
+                resume.Wait(ct);
+                exited.TrySetResult(Volatile.Read(ref old.Released));
+            });
+            return new(value);
+        };
+        var pipe = "n5-callback-success-" + Guid.NewGuid().ToString("N");
+        await using var server = SharpLinkNode.CreateBuilder().ListenPipe("api", pipe).AllowAnonymous("api").Build();
+        await using var service = await server.CreateServiceAsync<INodeV5Counter>(_ => old, lifetime, Expose.On("api"), ct);
+        await using var client = SharpLinkNode.CreateBuilder().DialPipe("hub", pipe).AllowAnonymous("hub").Build();
+        await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
+        var peer = await client.OpenSessionAsync("hub", ct);
+        Retirement retired;
+        try
+        {
+            Check(await peer.GetProxy<INodeV5Counter>().Add(40, ct) == 42, "Final cleanup changed a successful reply.");
+            Check(await entered.Task.WaitAsync(ct) == 0, "The successful handler's instance was already disposed.");
+            retired = (await service.RemoveServiceAsync(cancellationToken: ct)).Retirement;
+            Check(!await retired.DrainAsync(TimeSpan.Zero, ct) && retired.RemainingCalls == 1 &&
+                !retired.WhenReleased.IsCompleted && old.Released == 0, "Retirement missed the completion callback.");
+        }
+        finally { resume.Set(); }
+        await retired.WaitAsync(ct);
+        Check(await exited.Task.WaitAsync(ct) == 0 && old.Released == 1 && retired.RemainingCalls == 0,
+            "Successful completion did not release exactly once after its callback.");
+    }
+
+    [Test]
     public void CancellationClaimPrecedesPublicationToServiceCallbacks()
     {
         using var source = new DeadlineCancellation(Timeout.InfiniteTimeSpan, TimeProvider.System, default);
