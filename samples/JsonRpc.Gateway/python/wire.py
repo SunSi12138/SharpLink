@@ -9,6 +9,8 @@ import socket
 import struct
 from contextlib import contextmanager
 
+from rpc import decode_message, encode_json
+
 HOST = "127.0.0.1"
 PORT = int(os.getenv("SHARPLINK_SAMPLE_PORT", "5088"))
 LIMIT = 1024 * 1024
@@ -56,7 +58,7 @@ class Peer:
         self.sock.sendall(bytes([0x80 | opcode]) + length + mask + masked)
 
     def send(self, message):
-        self._frame(1, json.dumps(message).encode())
+        self._frame(1, encode_json(message))
 
     def _read(self, count):
         data = self.reader.read(count)
@@ -87,7 +89,7 @@ class Peer:
             payload.extend(self._read(size))
             started = True
             if final:
-                message = json.loads(payload.decode("utf-8"))
+                message = decode_message(payload)
                 frames = message if isinstance(message, list) else [message]
                 require(frames and all(isinstance(frame, dict) and frame.get("jsonrpc") == "2.0"
                                        for frame in frames), message)

@@ -172,6 +172,7 @@ Node.js 复用 WebSocket 的 RPC 客户端，在折扣回调内向同一子进�
 - [Quotes.cs](Quotes.cs) 使用 `[RpcContract]`、`[SharpLinkDiscoverable]` 和生成的服务桩。项目关闭了默认的 JSON 反射序列化。
 - [Python RPC 模块](python/rpc.py) 和 [Node.js RPC 模块](node/rpc.mjs) 接收实现 `send` 和 `receive` 的 JSON 传输对象。它们按原请求 ID 和 `call` 分派消息，在首次调用 `stream` 或 `upload` 时协商 `streams/1`。需要先查询可用的流方法时，显式调用 `negotiate()`。可分别传入同步或异步的 `post` 函数进行 HTTP 调用。
 - 在等待调用结果和迭代流时，模块会读取并处理回调。Node.js 的 `Client.Discount` 在同一连接上再次请求 `TotalAsync`，得到折扣价后才答复网关。外层和内层请求各占一个准入名额。Node.js 的回调也可以等待已有的报价 Promise。请求等待期间，同一读取器会继续分派消息，直接调用 `await peer.read()` 则会等本帧回调处理完。有 ID 的反向请求默认最多并发 64 个，超额请求得到 `-32004`。若写回调响应时连接出错，等待中的调用会收到该错误，后续请求需要新建连接和客户端。Python 客户端使用单线程阻塞读取。两个模块都请求每连接最多 2 个流调用、每项 1024 字节、每槽窗口为 1。每个输出槽最多缓存 1 项，消费后才补充信用。输入示例接受有限数组，异步生产者可参考 [逐帧轨迹](streams.md)。
+- Python 在分派无 ID 通知时会隔离处理器异常，等待中的报价和流继续读取。可通过 `peer.failed_notifications` 查询失败次数。通知不回包。处理器在读取线程运行，请避免在其中长时间阻塞。
 - Node.js 为已订阅的普通通知和 `$/cancelRequest` 分别保留处理额度。它们和有 ID 的反向请求分别受 `maxBuffered` 限制，默认每类 64 个。通知不回包，处理器超额时丢弃，抛错时结束该通知。可分别从 `peer.notifications` 和 `peer.cancellations` 查看正在处理的数量 `active`、丢弃数 `dropped` 和失败数 `failed`。
 - Node.js 主动调用 `ws.close()` 时，在途读取器会接收关闭确认，重复调用共享同一次关闭。两种客户端在空闲时关闭 WebSocket 都允许已在途的通知先于关闭确认到达，仍拒绝多出的结果。关闭不等待业务回调结束，迟到的回调无法再写入文本帧。需要确保回调已答复时，请先等待相应的外层请求或显式的 `peer.read()` 完成。
 - [Python 嵌套回调用例](python/reentry.py) 使用一对本地套接字和现有分帧模块，验证回调等待内层报价期间收到的开流确认和首项。客户端在发出请求前登记队列，收到原 ID 的最终响应后才结束迭代。Node.js 的同类场景见 [客户端测试](node/json.test.mjs)。可单独运行 `python3 -B python/reentry.py`，也可通过 `smoke.py` 一并检查。

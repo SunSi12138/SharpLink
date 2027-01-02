@@ -1,7 +1,6 @@
 """Exercise the blocking client's nested reader with a fixed duplex frame order."""
 import json
 from concurrent.futures import ThreadPoolExecutor
-from io import BytesIO
 from socket import socketpair
 from types import SimpleNamespace
 
@@ -163,6 +162,7 @@ def exercise_final_item():
 
 
 def exercise_idle_close():
+    from io import BytesIO
     from wire import Peer
 
     def frame(body):
@@ -203,6 +203,7 @@ def exercise_failed_notice():
     check(list(peer.stream("IQuotes.WatchAsync", [110, 1])), [110])
     check(peer.call("IQuotes.TotalAsync", [1, 43]), 43)
     check(observed, [375, 375])
+    check(peer.failed_notifications, 2)
     check([m["method"] for m in sent], ["IQuotes.TotalAsync", "sharplink.capabilities",
                                         "IQuotes.WatchAsync", "$/stream/credit", "IQuotes.TotalAsync"])
     check(peer.pending, {})
@@ -211,6 +212,7 @@ def exercise_failed_notice():
 
 
 def exercise_wire_item(mode, raw, accepted):
+    from io import BytesIO
     from wire import Peer
 
     def frame(body):
@@ -224,8 +226,9 @@ def exercise_wire_item(mode, raw, accepted):
         return data + b"\n"
 
     # Keep the original data token. Re-encoding would hide whitespace and escapes.
-    item = ('{"jsonrpc":"2.0","method":"$/stream/item","params":'
-            '{"call":"d:1","slot":"$out","seq":0,"data": ' + raw + ' }}')
+    item = ('{"jsonrpc":"2.0","extra":{"params":{"data":1}},"params":'
+            '{"call":"d:1","slot":"$out","seq":0,"data": ' + raw + ' },'
+            '"method":"$/stream/item"}')
     messages = [
         json.dumps(dict(jsonrpc="2.0", id=1, result=CAPS)),
         json.dumps(control("accepted", inputCredit={})), item,
@@ -257,6 +260,7 @@ def exercise_wire_item(mode, raw, accepted):
 
 
 def exercise_upload_size():
+    from io import BytesIO
     from wire import Peer
 
     # Stdio emits UTF-8 directly. The WebSocket sender uses ASCII escapes.

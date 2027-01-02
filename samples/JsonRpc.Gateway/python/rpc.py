@@ -12,6 +12,43 @@ class RpcError(Exception):
         self.data = error.get("data")
 
 
+class _ItemParams(dict):
+    """Keep the measured size out of the JSON properties."""
+    __slots__ = ("item_bytes",)
+
+
+def encode_json(value):
+    return json.dumps(value, allow_nan=False).encode("utf-8")
+
+
+def decode_message(payload):
+    text = payload.decode("utf-8")
+    message = json.loads(text)
+    if not isinstance(message, dict) or message.get("method") != "$/stream/item":
+        return message
+    params = message.get("params")
+    if not isinstance(params, dict) or "data" not in params:
+        return message
+
+    # The message is already valid JSON. Skip complete sibling values so nested
+    # names, escaped quotes and the order of the envelope cannot change the span.
+    decoder = json.JSONDecoder()
+    start = 0
+    for member in ("params", "data"):
+        while True:
+            key, end = decoder.raw_decode(text, text.index('"', start))
+            start = text.index(":", end) + 1
+            while text[start].isspace():
+                start += 1
+            if key == member:
+                break
+            _, start = decoder.raw_decode(text, start)
+    _, end = decoder.raw_decode(text, start)
+    message["params"] = _ItemParams(params)
+    message["params"].item_bytes = len(text[start:end].encode("utf-8"))
+    return message
+
+
 def _message(method, params):
     return {"jsonrpc": "2.0", "method": method, "params": params}
 
@@ -68,7 +105,7 @@ class Stream(Pending):
         # Reject bad finite inputs before sending the opening request.
         for slot in self.slots:
             for value in self.input(slot, 0):
-                self.check_size(value)
+                self.check_upload(value)
 
     def input(self, slot, sent):
         values = self.inputs.get(slot)
@@ -86,8 +123,12 @@ class Stream(Pending):
     def send(self, event, **params):
         self.client.notify("$/stream/" + event, dict(call=self.call, **params))
 
-    def check_size(self, item):
-        if len(json.dumps(item, allow_nan=False).encode()) > self.client.limits["maxItemBytes"]:
+    def check_upload(self, item):
+        encode = getattr(self.client.transport, "encode_json", encode_json)
+        self.check_size(len(encode(item)))
+
+    def check_size(self, size):
+        if size > self.client.limits["maxItemBytes"]:
             raise BufferError("Stream item exceeds negotiated size")
 
     def produce(self, slot):
@@ -98,7 +139,7 @@ class Stream(Pending):
         values = self.input(slot, seq)
         if seq < len(values):
             item = values[seq]
-            self.check_size(item)  # The caller may have mutated a later item while waiting for credit.
+            self.check_upload(item)  # The caller may have mutated a later item while waiting for credit.
             yield "item", dict(slot=slot, seq=seq, data=item)
             seq += 1
             self.positions[slot] = seq
@@ -141,7 +182,10 @@ class Stream(Pending):
         if method == "$/stream/item":
             if not self.credit or params["seq"] != self.received:
                 raise ValueError("Unexpected stream credit or sequence")
-            self.check_size(params["data"])
+            # Injected transports returning plain dicts have no original token.
+            size = params.item_bytes if isinstance(params, _ItemParams) else len(
+                json.dumps(params["data"], separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8"))
+            self.check_size(size)
             self.queue.append(params["data"])
             self.received += 1
             self.credit = False
@@ -177,6 +221,7 @@ class RpcClient:
         self.pending = {}
         self.streams = {}
         self.handlers = {}
+        self.failed_notifications = 0
 
     def on(self, method, handler, *, after_reply=None):
         self.handlers[method] = handler, after_reply
@@ -258,7 +303,11 @@ class RpcClient:
                 for event, fields in opening.responses(method, params):
                     opening.send(event, **fields)
         elif method in self.handlers:
-            self.handlers[method][0](params)
+            try:
+                self.handlers[method][0](params)
+            except Exception:
+                # A notification has no response and does not own the waiting RPC.
+                self.failed_notifications += 1
 
     def upload(self, method, params, inputs):
         opening = self._open(method, params, inputs, output=False)

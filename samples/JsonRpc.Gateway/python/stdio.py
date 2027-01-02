@@ -6,7 +6,7 @@ import sys
 from contextlib import closing
 
 from receipts import check_receipts, check_review
-from rpc import RpcClient, RpcError
+from rpc import RpcClient, RpcError, decode_message
 
 LIMIT = 1024 * 1024
 
@@ -17,8 +17,12 @@ class Stdio:
         self.writer = process.stdin
         self.framed = framed
 
+    @staticmethod
+    def encode_json(value):
+        return json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+
     def send(self, message):
-        data = json.dumps(message, ensure_ascii=False).encode("utf-8")
+        data = self.encode_json(message)
         if self.framed:
             self.writer.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii"))
         self.writer.write(data if self.framed else data + b"\n")
@@ -39,7 +43,7 @@ class Stdio:
             data = self.reader.readline(LIMIT + 1)
             if not data.endswith(b"\n"):
                 raise EOFError("Expected a complete NDJSON message")
-        return json.loads(data.decode("utf-8"))
+        return decode_message(data)
 
 
 def check_interleaved_duplex(peer):
