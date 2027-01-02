@@ -154,6 +154,7 @@ public sealed partial class NodeV5Tests
         int calls = 0;
         ValueTask<NodeTargetResolution> Resolve(CancellationToken token)
         {
+            Check(!NodeChangeGate(node).IsHeldByCurrentThread, "The target resolver ran under the node gate.");
             Interlocked.Increment(ref calls);
             return new(new NodeTargetResolution(100, new([])));
         }
@@ -165,12 +166,19 @@ public sealed partial class NodeV5Tests
             (await target.TryReplaceAsync(new([]), timeout, foreign, ct)).Code == RpcChangeCode.Conflict &&
             (await target.TryRemoveAsync(foreign, ct)).Code == RpcChangeCode.Conflict && calls == 0,
             "A foreign target condition reached preparation.");
+        var wrongEpoch = initial with { PublisherEpoch = Guid.NewGuid() };
+        await ExpectAsync<RpcChangeException>(() => target.RefreshAsync(Resolve, timeout, wrongEpoch, ct).AsTask(),
+            e => e.Code == RpcChangeCode.Conflict);
+        Check((await target.TryRefreshAsync(Resolve, timeout, wrongEpoch, ct)).Code == RpcChangeCode.Conflict &&
+            calls == 0 && target.RevisionStamp == initial, "A different publisher's stamp reached the resolver.");
         var applied = await target.RefreshAsync(Resolve, timeout, initial, ct);
         var current = target.RevisionStamp;
-        Check(applied?.RevisionStamp == current && current.Revision == 2 &&
-            await target.RefreshAsync(Resolve, timeout, current, ct) == null &&
-            (await target.TryRefreshAsync(Resolve, timeout, current, ct)).Code == RpcChangeCode.Conflict,
-            "A stale resolver revision changed the local target.");
+        Check(applied?.RevisionStamp == current && current.Revision == 2 && calls == 1,
+            "The first refresh did not resolve and publish exactly once.");
+        Check(await target.RefreshAsync(Resolve, timeout, current, ct) == null && calls == 2 &&
+            target.RevisionStamp == current, "Refresh did not ignore the stale resolution.");
+        Check((await target.TryRefreshAsync(Resolve, timeout, current, ct)).Code == RpcChangeCode.Conflict &&
+            calls == 3 && target.RevisionStamp == current, "TryRefresh did not reject the stale resolution.");
         var failure = new RpcChangeException(RpcChangeCode.Conflict, "From resolver");
         await ExpectAsync<RpcChangeException>(() => target.TryRefreshAsync(_ => throw failure, timeout, current, ct).AsTask(),
             e => ReferenceEquals(e, failure));

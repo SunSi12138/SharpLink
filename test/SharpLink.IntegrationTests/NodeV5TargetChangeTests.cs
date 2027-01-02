@@ -280,6 +280,7 @@ public sealed partial class NodeV5Tests
         // the expiry check at publication, after capturing the old revision.
         clock.OnUtcNow = () =>
         {
+            Check(!NodeChangeGate(node).IsHeldByCurrentThread, "Target publication read the clock under the node gate.");
             if (operation == "cancel") caller.Cancel();
             else if (operation == "remove") winner = target.RemoveAsync(cancellationToken: ct).AsTask();
             else winner = target.ReplaceAsync(new([]), Timeout.InfiniteTimeSpan, cancellationToken: ct).AsTask();

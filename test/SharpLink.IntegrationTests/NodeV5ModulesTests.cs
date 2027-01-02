@@ -184,19 +184,32 @@ public sealed partial class NodeV5Tests
             var availability = new DependencyProbe();
             await using var node = SharpLinkNode.CreateBuilder().Gateway("api").AllowAnonymous("api")
                 .UseServiceProvider(availability).Build();
+            var queries = 0;
+            availability.OnQuery = () =>
+            {
+                Check(!NodeChangeGate(node).IsHeldByCurrentThread, "Dependency validation ran under the node gate.");
+                ++queries;
+            };
             await using var group = await node.CreateServiceAsync(assembly, Expose.On("api"));
+            Check(queries > 0, "Group creation skipped dependency validation.");
             await node.StartAsync();
             var original = group.Primary;
             var receipt = group.LastChange;
             availability.Available = false;
+            var before = queries;
             var replace = await group.TryReplaceServiceAsync(assembly, group.Revision);
+            Check(queries > before, "Group replacement skipped dependency validation.");
+            before = queries;
             var stage = await group.TryStageServiceAsync(assembly, group.Revision);
+            Check(queries > before, "Group staging skipped dependency validation.");
             Check(replace.Code == RpcChangeCode.InvalidManifest && stage.Code == RpcChangeCode.InvalidManifest &&
                 group.Primary == original && group.Staged == null && group.LastChange == receipt && group.Revision == 1,
                 "An invalid group changed the current generation or rollout.");
             Check(availability.Resolutions == 0, "Validation materialized a dependency.");
             availability.Available = true;
+            before = queries;
             var rollout = await group.StageServiceAsync(assembly, group.Revision);
+            Check(queries > before, "The successful stage skipped dependency validation.");
             Check(rollout.Revision == 2 && availability.Resolutions == 0, "A failed stage poisoned the next update.");
             await rollout.DiscardAsync();
         }
@@ -207,7 +220,15 @@ public sealed partial class NodeV5Tests
     {
         internal bool Available = true;
         internal int Resolutions;
-        public bool IsService(Type serviceType) => serviceType == typeof(TimeProvider) && Available;
+        internal Action? OnQuery;
+
+        public bool IsService(Type serviceType)
+        {
+            if (serviceType != typeof(TimeProvider)) return false;
+            OnQuery?.Invoke();
+            return Available;
+        }
+
         public object? GetService(Type serviceType)
         {
             if (serviceType == typeof(IServiceProviderIsService)) return this;
