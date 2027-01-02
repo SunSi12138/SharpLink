@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Text.Json;
+using SharpLink.UnitTests.Runtime;
 
 namespace SharpLink.IntegrationTests;
 
@@ -43,10 +44,15 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     {
         // Pause the client's time AND timers until receiver expiry is independently
         // observed. Server deadline selection does not promise a wire DeadlineExceeded.
-        var clientClock = new SharpLink.UnitTests.Runtime.ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        var clientClock = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        // Keep the original Server/Duplex matrix, cancellation and bounded Stop
+        // on the system clock. Replay the ownership variants on it too in CI.
+        var serverClock = (lifetime == "Call" || shape == "Compiler") && !UseRealTimerControl
+            ? new ManualTimeProvider(DateTimeOffset.UnixEpoch) : null;
         await using var harness = await DynamicHarness.CreateAsync(
-            clientTimeProvider: clientClock, requestTimeout: TimeSpan.FromSeconds(2));
-        var weak = await ExercisePhysicalOutputTailAsync(harness, clientClock, shape, tail, lifetime, cleanupFailure, callerCancel, stopWhileHeld, compilerLateFault)
+            clientTimeProvider: clientClock, requestTimeout: TimeSpan.FromSeconds(2),
+            configureServer: serverClock is null ? null : builder => builder.UseTimeProvider(serverClock));
+        var weak = await ExercisePhysicalOutputTailAsync(harness, clientClock, serverClock, shape, tail, lifetime, cleanupFailure, callerCancel, stopWhileHeld, compilerLateFault)
             .ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         for (var attempt = 0; attempt < 10 && weak.IsAlive; attempt++)
         {
@@ -60,7 +66,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static async Task<WeakReference> ExercisePhysicalOutputTailAsync(
-        DynamicHarness harness, SharpLink.UnitTests.Runtime.ManualTimeProvider clientClock,
+        DynamicHarness harness, ManualTimeProvider clientClock, ManualTimeProvider? serverClock,
         string shape, string tail, string lifetime, bool cleanupFailure, bool callerCancel, bool stopWhileHeld, bool compilerLateFault)
     {
         using var plugin = PluginBundle.Load($"physical-tail-{shape}-{tail}");
@@ -130,6 +136,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             clientPending = ((SharpLinkClient)harness.Client).PendingCallCount,
             clientClockTimestamp = clientClock.GetTimestamp(),
             clientClockTimers = clientClock.ActiveTimerCount,
+            manualServerClockTimestamp = serverClock?.GetTimestamp(),
             serverRequestId,
             serverInitialRemainingTicks,
             serverCancellationCause = serverCancellationCause.Task.IsCompletedSuccessfully ? serverCancellationCause.Task.Result : null
@@ -149,6 +156,11 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(harness.Server)!).SnapshotActive();
             Ensure(connections.Length == 1, "deadline sampling must observe the sole real public connection");
             var connection = connections[0];
+            var receiverClock = connection.Session.RuntimeContext.TimeProvider;
+            Ensure(ReferenceEquals(receiverClock, serverClock ?? TimeProvider.System),
+                "deadline observations must use the receiver's configured clock");
+            if (lifetime == "Call" || shape == "Compiler")
+                RecordTimerControl(receiverClock);
             serverRequestId = connection.LastAcceptedRequestId;
             Ensure(connection.CallCancellations.TryGetValue(serverRequestId.Value, out var callState),
                 "real accepted call must retain its tracked cancellation state at user entry");
@@ -156,7 +168,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var deadline = typeof(ServerCallCancellationState).GetProperty("Deadline")!.GetValue(callState)!;
             var hasDeadline = (bool)deadline.GetType().GetProperty("HasValue", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(deadline)!;
             var remaining = (TimeSpan)deadline.GetType().GetMethod("GetRemaining", BindingFlags.Instance | BindingFlags.NonPublic)!
-                .Invoke(deadline, [TimeProvider.System])!;
+                .Invoke(deadline, [receiverClock])!;
             serverInitialRemainingTicks = remaining.Ticks;
             Ensure(hasDeadline && remaining.Ticks > 0 && remaining.Ticks <= 20_000_000,
                 "actual server must have received a live time budget no greater than the declared two seconds");
@@ -168,7 +180,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                     callState.InvocationToken == originalToken,
                     callState.Reason.ToString(),
                     (bool)deadline.GetType().GetMethod("IsExpired", BindingFlags.Instance | BindingFlags.NonPublic,
-                        binder: null, types: [typeof(TimeProvider)], modifiers: null)!.Invoke(deadline, [TimeProvider.System])!)));
+                        binder: null, types: [typeof(TimeProvider)], modifiers: null)!.Invoke(deadline, [receiverClock])!)));
             observations.Add(Snapshot("user-move-entered"));
             // All receiver/caller terminal observations share the original single 5s
             // watchdog. Splitting their causes does not grant another timeout budget.
@@ -180,6 +192,18 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 return remainingBudget;
             }
             if (callerCancel) callerCancellation.Cancel();
+            if (serverClock is not null)
+            {
+                // Neither clock has moved since the original request was issued.
+                // Cross the receiver's own armed deadline with MoveNext still held.
+                Ensure(remaining == TimeSpan.FromSeconds(2) && serverClock.HasActiveTimerAt(remaining.Ticks),
+                    "the full two-second receiver budget must be armed at user entry");
+                serverClock.Advance(remaining - TimeSpan.FromTicks(1));
+                Ensure(callState.Reason == ServerCallCancellationReason.None && !originalToken.IsCancellationRequested &&
+                    !call.IsCompleted && Count("ActiveMove") == 1 && !Signal("DisposeEntered").IsCompleted,
+                    "the original move must remain live one tick before receiver expiry");
+                serverClock.Advance(TimeSpan.FromTicks(1));
+            }
             var receiverCause = await serverCancellationCause.Task.WaitAsync(TerminalBudget());
             // The same public caller token can complete the PendingCall first, or
             // wake the response enumerator first. Its await-foreach cleanup then
@@ -219,8 +243,29 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 connection.LastAcceptedRequestId > sampledRequestId,
                 "healthy second RPC must use the same original physical Session");
             observations.Add(Snapshot("same-session-healthy-rpc"));
-            removal = await harness.Server.UnregisterAssemblyAsync(plugin.ServiceAssembly, TimeSpan.FromSeconds(2))
+            var grace = TimeSpan.FromSeconds(2);
+            var unregister = harness.Server.UnregisterAssemblyAsync(plugin.ServiceAssembly, grace)
                 .AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            if (serverClock is not null)
+            {
+                Ensure(serverClock.HasActiveTimerAt(serverClock.GetTimestamp() + grace.Ticks),
+                    "unregister must arm the original two-second grace");
+                // The client sees warmup EOF before the server necessarily returns
+                // its lease. Let that work finish inside the original grace.
+                using var warmupDrain = new CancellationTokenSource(grace);
+                while (module.RemainingCalls > 1 || module.RemainingStreams > 1)
+                    await Task.Delay(1, warmupDrain.Token);
+                serverClock.Advance(grace - TimeSpan.FromTicks(1));
+                Ensure(!unregister.IsCompleted && module.State == SharpLinkDynamicModuleState.Draining &&
+                    !module.ForcedCancellation.IsCancellationRequested && module.RemainingCalls == 1 &&
+                    module.RemainingStreams == 1 && Count("ServiceDisposed") == 0,
+                    "the original physical owners must survive until the last tick of grace");
+                serverClock.Advance(TimeSpan.FromTicks(1));
+            }
+            removal = await unregister;
+            if (serverClock is not null)
+                Ensure(module.State == SharpLinkDynamicModuleState.DrainTimedOut && module.ForcedCancellation.IsCancellationRequested,
+                    "the receiver must actually expire the unregister grace while the move is held");
             observations.Add(new { phase = "unregister-result", elapsedMs = timer.Elapsed.TotalMilliseconds, result = removal });
             observations.Add(Snapshot("unregister-tail-still-held"));
             premature = removal.Value.ReferencesReleased || Count("ServiceDisposed") != 0 ||
