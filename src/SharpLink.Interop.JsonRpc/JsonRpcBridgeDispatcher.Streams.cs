@@ -398,7 +398,10 @@ public sealed partial class JsonRpcBridgeDispatcher
             private void FinishLocked()
             {
                 if (_terminal) return;
-                _call.Cancellation.TryFinishStream();
+                // A request-ID cancellation can win before its waiter wakes.
+                // Preserve that outcome even when the handler then faults.
+                if (!_call.Cancellation.TryFinishStream() && _error is null)
+                    _error = _call.Map(new OperationCanceledException(_call.Token), detailed: false);
                 _terminal = true;
             }
 

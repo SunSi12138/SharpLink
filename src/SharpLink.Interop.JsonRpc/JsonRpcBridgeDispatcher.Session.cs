@@ -236,8 +236,10 @@ public sealed partial class JsonRpcBridgeDispatcher
                 if (!hasId && trace is null) return null;
                 // Telemetry needs only the error code. A notification has no error payload.
                 var detailed = hasId && Options.EnableDetailedErrors;
-                failure = incoming?.Finish() ?? call?.Map(e, detailed) ?? Failure(e, detailed);
-                if (trace?.Failure is { } progress) call?.TraceInterruption(progress, e, failure.Code);
+                var interruption = incoming?.Finish();
+                failure = interruption ?? call?.Map(e, detailed) ?? Failure(e, detailed);
+                if (trace?.Failure is { } progress)
+                    call?.TraceInterruption(progress, e, failure.Code, interruption is not null);
                 return hasId ? Error(id, failure) : null;
             }
             finally
@@ -417,9 +419,9 @@ public sealed partial class JsonRpcBridgeDispatcher
 
         internal void Cancel() => _deadline.Stop();
 
-        internal void TraceInterruption(RpcFailureTrace progress, Exception error, SharpLinkErrorCode code)
+        internal void TraceInterruption(RpcFailureTrace progress, Exception error, SharpLinkErrorCode code, bool streamInterrupted)
         {
-            if (_deadline.IsSignalled && (error is OperationCanceledException ||
+            if (_deadline.IsSignalled && (streamInterrupted || error is OperationCanceledException ||
                 error is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded } && code == SharpLinkErrorCode.Cancelled))
                 progress.Interrupted(code, _deadline.CallerCancellation.IsCancellationRequested);
         }
