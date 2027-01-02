@@ -8,14 +8,14 @@ internal sealed partial class TargetSet
 
     internal void Publish() => _capacity.Publish();
 
-    internal void Start(bool initial = false)
+    internal void Start(bool initial = false, DeadlineCancellation? change = null)
     {
         if (initial) Publish();
         else _capacity.ReserveCandidate();
-        _workers = RunAsync();
+        _workers = RunAsync(change);
     }
 
-    private async Task RunAsync()
+    private async Task RunAsync(DeadlineCancellation? change)
     {
         // Expiring the snapshot ends its workers but leaves the registration
         // able to accept another resolver result.
@@ -23,7 +23,11 @@ internal sealed partial class TargetSet
         var token = lifetime?.Token ?? _stop.Token;
         var workers = new List<Task>();
         if (lifetime != null) workers.Add(ExpireAsync(lifetime));
-        foreach (var name in options.Endpoints)
+        // ExpireAsync samples the clock and arms a timer synchronously. Keep
+        // that worker in retirement even if its setup cancelled the change.
+        var endpoints = change is { CancellationPending: true } ? Array.Empty<string>() : options.Endpoints;
+        change = null; // Supervision must not retain the writer after publication.
+        foreach (var name in endpoints)
         {
             var circuit = options.DialFailureThreshold == 0 ? null : new TargetDialCircuit(options, node.Clock);
             for (var i = 0; i < options.SessionsPerEndpoint; i++)

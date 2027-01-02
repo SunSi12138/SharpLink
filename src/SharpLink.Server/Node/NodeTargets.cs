@@ -375,8 +375,12 @@ public sealed class RpcTarget : IAsyncDisposable
             token.ThrowIfCancellationRequested();
             if (expired) throw TimedOut();
             if (Revision != change.Revision) throw SharpLinkNode.Conflict();
-            next.Start();
-            await next.WaitForPublicationAsync(token).ConfigureAwait(false);
+            next.Start(change: limit);
+            // Expiry setup can run application clock code before the first
+            // dial. Never wait for readiness if it withdrew this candidate.
+            cancellationToken.ThrowIfCancellationRequested();
+            token.ThrowIfCancellationRequested();
+            await next.WaitForPublicationAsync(limit.WaitToken).ConfigureAwait(false);
             // A clock can synchronously remove or replace this target. Sample
             // before ownership checks and share one instant across all sessions.
             var now = _node.Clock.GetUtcNow();
