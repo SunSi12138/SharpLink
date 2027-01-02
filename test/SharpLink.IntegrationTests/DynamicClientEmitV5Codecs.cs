@@ -137,10 +137,18 @@ public partial class IntegrationBehaviorTests
         Verify(17, catalog, products);
         encoded[1]++;
         Reject(9, encoded);
-        Verify(11, null, "null", [0]);
-        Verify(11, new EmitImmutableArray(null), """{"$default":true}""", [1, 255, 255, 255, 255]);
-        Verify(11, new EmitImmutableArray(Array.Empty<int>()), "[]", [1, 0, 0, 0, 0]);
-        Verify(11, new EmitImmutableArray(new[] { 7 }), "[7]", [1, 1, 0, 0, 0, 7, 0, 0, 0]);
+        VerifyOptionalCollection(17, null, "null", [0]);
+        VerifyOptionalCollection(17, Activator.CreateInstance(emit.GetValueType(9)), "{}", [1, 1]);
+        // A present map cannot also carry the null count. A default immutable array has its own JSON value.
+        byte[] nullMap = [1, 0];
+        Reject(17, nullMap);
+        using (var sink = new Utf8JsonWriter(Stream.Null))
+            Ensure(CaptureException(() => StreamingJsonSharpPackTranscoder.TranscodeBinaryToJson(nullMap, schema, 17, sink))
+                is SharpLinkException { Code: SharpLinkErrorCode.ProtocolViolation }, "Interpreter accepted null in a present map.");
+        VerifyOptionalCollection(11, null, "null", [0]);
+        VerifyOptionalCollection(11, new EmitImmutableArray(null), """{"$default":true}""", [1, 255, 255, 255, 255]);
+        VerifyOptionalCollection(11, new EmitImmutableArray(Array.Empty<int>()), "[]", [1, 0, 0, 0, 0]);
+        VerifyOptionalCollection(11, new EmitImmutableArray(new[] { 7 }), "[7]", [1, 1, 0, 0, 0, 7, 0, 0, 0]);
         var id = new Guid("00112233-4455-6677-8899-aabbccddeeff");
         const string guidJson = "\"00112233-4455-6677-8899-aabbccddeeff\"";
         Verify(13, id, guidJson, Convert.FromHexString("33221100554477668899AABBCCDDEEFF"));
@@ -160,6 +168,15 @@ public partial class IntegrationBehaviorTests
             var output = new ArrayBufferWriter<byte>();
             emit.GetCodec(index).Serialize(value, output);
             return output.WrittenSpan.ToArray();
+        }
+
+        void VerifyOptionalCollection(int index, object? value, string json, byte[] vector)
+        {
+            Verify(index, value, json, vector);
+            var output = new ArrayBufferWriter<byte>();
+            using (var writer = new Utf8JsonWriter(output))
+                StreamingJsonSharpPackTranscoder.TranscodeBinaryToJson(vector, schema, index, writer);
+            Ensure(Encoding.UTF8.GetString(output.WrittenSpan) == json, $"Interpreter changed optional collection {json}.");
         }
 
         byte[] Verify(int index, object? value, string json, byte[]? vector = null)
