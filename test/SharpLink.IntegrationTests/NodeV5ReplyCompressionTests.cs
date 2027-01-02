@@ -183,7 +183,25 @@ public sealed partial class NodeV5Tests
     [Arguments(true, false)]
     [Arguments(false, true)]
     [Arguments(true, true)]
-    public async Task RemoteCancelDuringDecodePreservesSuccessfulCompressedReply(bool upload, bool cancelLocally)
+    public Task RemoteCancelDuringDecodePreservesSuccessfulCompressedReply(bool upload, bool cancelLocally)
+        => CheckActiveReplyDecodeAsync(upload, cancelLocally);
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public Task BlockedCallerCallbackCannotMaskCancellationDuringReplyDecode(bool upload)
+        => CheckActiveReplyDecodeAsync(upload, cancelLocally: true, blockCaller: true);
+
+    [Test]
+    [Arguments(false, false)]
+    [Arguments(true, false)]
+    [Arguments(false, true)]
+    [Arguments(true, true)]
+    public Task DisconnectDuringDecodePreservesSuccessfulCompressedReply(bool upload, bool cancelLocally)
+        => CheckActiveReplyDecodeAsync(upload, cancelLocally, disconnect: true);
+
+    private static async Task CheckActiveReplyDecodeAsync(bool upload, bool cancelLocally,
+        bool blockCaller = false, bool disconnect = false)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
@@ -200,44 +218,90 @@ public sealed partial class NodeV5Tests
         await using var peer = await OpenCompressedWireAsync(node, wire, ct);
         var proxy = peer.GetProxy<IObservedRead>();
         var pending = upload ? proxy.Skip(AsyncEnumerable.Empty<int>(), caller.Token).AsTask() : proxy.Read([], caller.Token).AsTask();
-        await wire.GrantAsync(0, 1, node.ResolveContract(typeof(IObservedRead)).Contract, 0x1000001);
-        await wire.ReadAsync(4, 0, 1);
-        if (upload)
-        {
-            await wire.WriteAsync(9, 0, 1, [1, 0]);
-            (await wire.ReadAsync(8, 0, 1)).End([1, 0]);
-        }
-
-        var encoded = new ArrayBufferWriter<byte>();
-        Check(decoder.TryCompress(new ReadOnlySequence<byte>(I32(42)), encoded, 12, ct), "Expected two runs.");
-        var held = new NodeCompressionSnapshot(1, encoded.WrittenCount, sizeof(int), 0, 0, 0);
+        using var resumeCaller = new ManualResetEventSlim();
+        CancellationTokenRegistration registration = default;
+        var cancellation = Task.CompletedTask;
         try
         {
+            await wire.GrantAsync(0, 1, node.ResolveContract(typeof(IObservedRead)).Contract, 0x1000001);
+            await wire.ReadAsync(4, 0, 1);
+            if (upload)
+            {
+                await wire.WriteAsync(9, 0, 1, [1, 0]);
+                (await wire.ReadAsync(8, 0, 1)).End([1, 0]);
+            }
+
+            var encoded = new ArrayBufferWriter<byte>();
+            Check(decoder.TryCompress(new ReadOnlySequence<byte>(I32(42)), encoded, 12, ct), "Expected two runs.");
+            var held = new NodeCompressionSnapshot(1, encoded.WrittenCount, sizeof(int), 0, 0, 0);
             await wire.WriteAsync(5, 0, 1, [.. new byte[8], 1, .. I32(sizeof(int)), .. encoded.WrittenSpan]);
             var token = await decoder.Started.Task.WaitAsync(ct);
             Check(node.CompressionSnapshot == held, "The running decoder did not hold both byte reservations.");
-            await wire.WriteAsync(6, 0, 1, []);
-            // The Pong confirms that the reader passed Cancel while the provider was still blocked.
-            await wire.WriteAsync(14, 1, 1, [42]);
-            (await wire.ReadAsync(15, 1, 1)).End([42]);
-            Check(!token.IsCancellationRequested && !pending.IsCompleted && node.CompressionSnapshot == held,
-                "A late remote Cancel interrupted the accepted response or released its buffers.");
+            if (disconnect)
+            {
+                peer.Abort();
+                await peer.Completion.WaitAsync(ct);
+                Check(!token.IsCancellationRequested && !pending.IsCompleted && node.CompressionSnapshot == held,
+                    "Disconnect interrupted the accepted response or released its buffers.");
+            }
+            else
+            {
+                await wire.WriteAsync(6, 0, 1, []);
+                // The Pong confirms that the reader passed Cancel while the provider was still blocked.
+                await wire.WriteAsync(14, 1, 1, [42]);
+                (await wire.ReadAsync(15, 1, 1)).End([42]);
+                Check(!token.IsCancellationRequested && !pending.IsCompleted && node.CompressionSnapshot == held,
+                    "A late remote Cancel interrupted the accepted response or released its buffers.");
+            }
             if (cancelLocally)
             {
                 Check(token.CanBeCanceled, "A remote terminal disabled active local decode cancellation.");
-                await caller.CancelAsync();
-                await decoder.Cancelled.Task.WaitAsync(ct);
-                Check(token.IsCancellationRequested && node.CompressionSnapshot == held,
-                    "An active local cancellation must keep both buffers until the provider returns.");
+                if (blockCaller)
+                {
+                    // Register last so this callback blocks propagation to the framework.
+                    // The caller's original token is already cancelled when the decoder returns.
+                    var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    registration = caller.Token.Register(() =>
+                    {
+                        entered.TrySetResult();
+                        resumeCaller.Wait(ct);
+                    });
+                    cancellation = caller.CancelAsync();
+                    await entered.Task.WaitAsync(ct);
+                    Check(caller.IsCancellationRequested && !cancellation.IsCompleted &&
+                        !pending.IsCompleted && node.CompressionSnapshot == held,
+                        "The caller callback did not overlap the active decoder.");
+                }
+                else
+                {
+                    await caller.CancelAsync();
+                    await decoder.Cancelled.Task.WaitAsync(ct);
+                    Check(token.IsCancellationRequested && node.CompressionSnapshot == held,
+                        "An active local cancellation must keep both buffers until the provider returns.");
+                }
             }
-        }
-        finally { release.Set(); }
 
-        if (cancelLocally)
-            await ExpectAsync<OperationCanceledException>(() => pending.WaitAsync(ct), e => e.CancellationToken == caller.Token);
-        else
-            Check(await pending.WaitAsync(ct) == 42, "The accepted response did not survive a late remote Cancel.");
-        Check(peer.IsActive && node.CompressionSnapshot == default, "Decode leaked capacity or closed the session.");
-        peer.Abort();
+            release.Set();
+            if (cancelLocally)
+                await ExpectAsync<OperationCanceledException>(() => pending.WaitAsync(ct), e => e.CancellationToken == caller.Token);
+            else
+                Check(await pending.WaitAsync(ct) == 42, disconnect
+                    ? "The accepted response did not survive disconnect."
+                    : "The accepted response did not survive a late remote Cancel.");
+            if (blockCaller) Check(!cancellation.IsCompleted, "Decode waited for the caller callback.");
+            if (disconnect)
+                Check(!peer.IsActive && node.CompressionSnapshot == default, "Disconnect left decode reservations.");
+            else
+                Check(peer.IsActive && node.CompressionSnapshot == default, "Decode leaked capacity or closed the session.");
+        }
+        finally
+        {
+            release.Set();
+            resumeCaller.Set();
+            peer.Abort();
+            await registration.DisposeAsync();
+            await cancellation;
+            await ((Task)pending).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
     }
 }
