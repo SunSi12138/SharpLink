@@ -112,15 +112,9 @@ public static class NodeTelemetry
             if (!CallsEnabled) return;
             var ended = Stopwatch.GetTimestamp();
             if (started == 0) started = ended;
-            var code = error switch
-            {
-                SharpLinkException sharp => sharp.Code,
-                OperationCanceledException => SharpLinkErrorCode.Cancelled,
-                _ => SharpLinkErrorCode.RemoteError
-            };
-            var deadline = code == SharpLinkErrorCode.DeadlineExceeded;
-            var failure = new RpcFailureTrace.Snapshot(code, (error as SharpLinkException)?.DetailCode ?? 0, stage,
-                deadline ? "deadline" : "framework", 1, true, deadline && stage != RpcFailureStage.Admission);
+            var progress = new RpcFailureTrace(inbound: true);
+            progress.Stage(stage);
+            var failure = progress.Capture(error, attempt: false);
             ThreadPool.UnsafeQueueUserWorkItem(static report =>
             {
                 try
