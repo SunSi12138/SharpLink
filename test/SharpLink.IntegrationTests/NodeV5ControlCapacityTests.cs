@@ -43,7 +43,8 @@ public sealed partial class NodeV5Tests
         (await wire.ReadAsync(15, 1, 9)).End([42]);
 
         first.Cancel();
-        await ExpectAsync<OperationCanceledException>(() => pending[0].WaitAsync(ct), _ => !ct.IsCancellationRequested);
+        await ExpectAsync<OperationCanceledException>(() => pending[0].WaitAsync(ct),
+            e => e.CancellationToken == first.Token && !ct.IsCancellationRequested);
         var offer = peer.PromoteTogetherAsync(staged, ct).AsTask();
         var proposal = await wire.ReadAsync(16, 0, 9);
         Check(proposal.Short() == 10 && proposal.Int() == proposal.Remaining, "The freed slot did not carry the proposal.");
@@ -62,6 +63,38 @@ public sealed partial class NodeV5Tests
             await wire.QueryAsync(0, i + 1, 6, [.. new byte[8], .. I64(10)]);
         Check((await Task.WhenAll(pending.Skip(1)).WaitAsync(ct)).All(revision => revision == 10),
             "An earlier control lost its response.");
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task SchemaCancellationReturnsTheCallerTokenAndIgnoresItsLateReply(bool document)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        await using var listener = new SocketServerTransportListener(new IPEndPoint(IPAddress.Loopback, 0));
+        await using var node = SharpLinkNode.CreateBuilder()
+            .Dial("wire", () => new SocketClientTransportFactory(listener.LocalEndPoint!)).AllowAnonymous("wire").Build();
+        await node.StartAsync(ct);
+        var opening = node.OpenSessionAsync("wire", ct);
+        await using var connection = await listener.AcceptAsync(ct);
+        var wire = new WirePeer(connection, ct);
+        await using var peer = await OpenDrainPeerAsync(opening, wire, 3, ct);
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        byte operation = document ? (byte)9 : (byte)8;
+        Task pending = document
+            ? peer.GetSchemaAsync(17, caller.Token).AsTask()
+            : peer.ListSchemasAsync(caller.Token).AsTask();
+        (await wire.ReadAsync(16, 0, 1)).End(
+            [operation, 0, 16, 0, 0, 0, .. I64(0x01304D4843534C53), .. I64(document ? 17 : 0)]);
+        await caller.CancelAsync();
+        await ExpectAsync<OperationCanceledException>(() => pending.WaitAsync(ct),
+            e => e.CancellationToken == caller.Token && !ct.IsCancellationRequested);
+        var next = peer.SetResponseCompressionAsync(false, ct).AsTask();
+        (await wire.ReadAsync(16, 0, 2)).End([6, 0, 9, 0, 0, 0, .. I64(1), 0]);
+        await wire.QueryAsync(0, 1, operation, [9, 0, 0, 0, 2, 0, 0, 0]);
+        await wire.QueryAsync(0, 2, 6, [.. new byte[8], .. I64(1)]);
+        Check(await next.WaitAsync(ct) == 1 && peer.IsActive, "The late schema reply interrupted a new transaction.");
     }
 
     [Test]
