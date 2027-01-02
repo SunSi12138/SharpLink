@@ -188,8 +188,15 @@ public sealed partial class NodeV5Tests
             await Node.DisposeAsync().AsTask().WaitAsync(guard);
             Check(Assets.Usage == default && Assets.References == 0 && Assets.Items.Count == 0 && Borrowed.Released == 0,
                 $"A prepared graph leaked ({Assets.Usage}) or the borrowed override was disposed.");
-            ChangeJournal.Current?.Step("nodeDisposed", new { Node.State, Assets.References, Items = Assets.Items.Count,
-                BorrowedReleased = Borrowed.Released, Publications, Owners });
+            ChangeJournal.Current?.Step("nodeDisposed", new
+            {
+                Node.State,
+                Assets.References,
+                Items = Assets.Items.Count,
+                BorrowedReleased = Borrowed.Released,
+                Publications,
+                Owners
+            });
         }
 
         public async ValueTask DisposeAsync()

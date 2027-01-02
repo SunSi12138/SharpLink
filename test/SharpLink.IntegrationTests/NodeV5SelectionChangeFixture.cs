@@ -30,8 +30,12 @@ public sealed partial class NodeV5Tests
         {
             await using var call = await Admit<INodeV5Counter>(counter, nameof(INodeV5Counter.Add), session);
             Check(ReferenceEquals(call.Instance, expected), $"Default admission chose the wrong counter on {session}.");
-            ChangeJournal.Current?.Step("selection", new { affected = session == Session,
-                candidate = ReferenceEquals(call.Instance, candidate), fail });
+            ChangeJournal.Current?.Step("selection", new
+            {
+                affected = session == Session,
+                candidate = ReferenceEquals(call.Instance, candidate),
+                fail
+            });
             if (fail)
             {
                 var failure = new InvalidOperationException("Candidate failed.");
@@ -64,8 +68,11 @@ public sealed partial class NodeV5Tests
             Check(selected.Drain is { Calls: 1, Streams: 1 } && other.Drain is { Calls: 0, Streams: 0 } &&
                 await flow.Instance.First(AsyncEnumerable.Empty<int>(), ct) == 0,
                 "The sibling contract followed the counter's suspension or ignored the group weight.");
-            ChangeJournal.Current?.Step("sibling", new { primary = _primary[id].Drain.Calls,
-                candidate = _staged[id].Drain.Calls });
+            ChangeJournal.Current?.Step("sibling", new
+            {
+                primary = _primary[id].Drain.Calls,
+                candidate = _staged[id].Drain.Calls
+            });
             flow.CompleteHealth(null, ct, expired: false);
         }
 
@@ -96,8 +103,13 @@ public sealed partial class NodeV5Tests
             await Call("independent", weighted ? primary : candidate);
             await CheckSibling(!weighted);
             var health = _rollout.GetHealth(Session, counter);
-            ChangeJournal.Current?.Step("health", new { _rollout.Owner.Weight,
-                health.Completed, health.Failed, health.Suspended });
+            ChangeJournal.Current?.Step("health", new
+            {
+                _rollout.Owner.Weight,
+                health.Completed,
+                health.Failed,
+                health.Suspended
+            });
             var independent = reset ? new RpcRolloutHealth(1, 0, false) : default;
             Check(_rollout.GetHealth("independent", counter) == independent &&
                 _primary.Keys.Where(key => key != counter).All(key => _rollout.GetHealth(Session, key) == independent) &&

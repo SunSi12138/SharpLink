@@ -34,8 +34,13 @@ public sealed partial class NodeV5Tests
                 else
                     Check(ReturnedPreference("writerBRevision", await peer.SetResponseCompressionAsync(true, ct)) == (early ? 1 : 2),
                         "The competing public writer did not receive its own revision.");
-                ChangeJournal.Current?.Step("eventResult", new { interruption, test.Wire.Requests,
-                    caller.IsCancellationRequested, stopCompleted = stopping?.IsCompleted });
+                ChangeJournal.Current?.Step("eventResult", new
+                {
+                    interruption,
+                    test.Wire.Requests,
+                    caller.IsCancellationRequested,
+                    stopCompleted = stopping?.IsCompleted
+                });
             }
 
             if (early) await InterruptAsync();
@@ -110,8 +115,13 @@ public sealed partial class NodeV5Tests
                 else
                     Check(ReturnedPreference("writerBRevision", await peer.SetResponseCompressionAsync(true, ct)) == 2,
                         "The later public writer did not receive revision 2.");
-                ChangeJournal.Current?.Step("eventResult", new { interruption, test.Wire.Requests,
-                    caller.IsCancellationRequested, stopCompleted = stopping?.IsCompleted });
+                ChangeJournal.Current?.Step("eventResult", new
+                {
+                    interruption,
+                    test.Wire.Requests,
+                    caller.IsCancellationRequested,
+                    stopCompleted = stopping?.IsCompleted
+                });
             }
 
             Task<long> pending;
@@ -161,8 +171,14 @@ public sealed partial class NodeV5Tests
                 await wire.Held.Task.WaitAsync(ct);
                 Check(!pending.IsCompleted && wire.Requests == 1 && wire.Reply.Task.IsCompleted == holdReply,
                     "The request or acknowledgement crossed the wire barrier.");
-                ChangeJournal.Current?.Step("interrupt", new { interruption, holdReply, wire.Requests,
-                    reply = wire.Reply.Task.IsCompleted, pending.IsCompleted });
+                ChangeJournal.Current?.Step("interrupt", new
+                {
+                    interruption,
+                    holdReply,
+                    wire.Requests,
+                    reply = wire.Reply.Task.IsCompleted,
+                    pending.IsCompleted
+                });
                 if (interruption == "stop")
                 {
                     // The endpoint whose writer is free can put GoAway on
@@ -180,8 +196,13 @@ public sealed partial class NodeV5Tests
             }
             finally
             {
-                ChangeJournal.Current?.Step("resumeWire", new { pending.Status, caller.IsCancellationRequested,
-                    goAway = wire.GoAway.Task.IsCompleted, stopCompleted = stopping?.IsCompleted });
+                ChangeJournal.Current?.Step("resumeWire", new
+                {
+                    pending.Status,
+                    caller.IsCancellationRequested,
+                    goAway = wire.GoAway.Task.IsCompleted,
+                    stopCompleted = stopping?.IsCompleted
+                });
                 wire.Resume.TrySetResult();
             }
 

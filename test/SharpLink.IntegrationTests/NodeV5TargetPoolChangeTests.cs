@@ -77,8 +77,15 @@ public sealed partial class NodeV5Tests
 
             Task? stop = null;
             journal.Drain("held", receipt.Retirement);
-            journal.Step("interrupt", new { race, old.State, stream.IsCompleted, target.Statistics.DrainingSessions,
-                target.Statistics.ActiveDials, node.RegisteredSessionCount });
+            journal.Step("interrupt", new
+            {
+                race,
+                old.State,
+                stream.IsCompleted,
+                target.Statistics.DrainingSessions,
+                target.Statistics.ActiveDials,
+                node.RegisteredSessionCount
+            });
             if (race == "stop")
             {
                 stop = node.StopAsync(TimeSpan.FromMinutes(1), ct);
@@ -114,8 +121,13 @@ public sealed partial class NodeV5Tests
                 !receipt.Retirement.WhenReleased.IsCompleted && stop?.IsCompleted != true,
                 "The interruption abandoned the admitted stream.");
 
-            journal.Step("releaseStream", new { caller.IsCancellationRequested, counter.Disposals,
-                stream.IsCompleted, stopCompleted = stop?.IsCompleted });
+            journal.Step("releaseStream", new
+            {
+                caller.IsCancellationRequested,
+                counter.Disposals,
+                stream.IsCompleted,
+                stopCompleted = stop?.IsCompleted
+            });
             journal.Drain("beforeStreamExit", receipt.Retirement);
             counter.Release.SetResult();
             await stream.WaitAsync(ct);
@@ -149,9 +161,20 @@ public sealed partial class NodeV5Tests
             journal.Drain("released", receipt.Retirement);
             journal.Stamp("current", current.RevisionStamp);
             var stats = target.Statistics;
-            journal.Step("pool", new { stats.ActiveDials, stats.DrainingSessions, stats.DrainedSessions, stats.Selections,
-                currentSelections = current.Statistics.Selections, target.SourceRevision, publication.Resolutions, node.State,
-                node.RegisteredSessionCount, rejected = node.AdmissionRejections.Session, handshake.Disposals });
+            journal.Step("pool", new
+            {
+                stats.ActiveDials,
+                stats.DrainingSessions,
+                stats.DrainedSessions,
+                stats.Selections,
+                currentSelections = current.Statistics.Selections,
+                target.SourceRevision,
+                publication.Resolutions,
+                node.State,
+                node.RegisteredSessionCount,
+                rejected = node.AdmissionRejections.Session,
+                handshake.Disposals
+            });
             var probes = stop == null ? 3 : 1;
             Check(current.Statistics.Selections == probes + (reused == null ? 1 : 0) &&
                 (reused == null || target.Statistics.Selections == 1) &&
@@ -262,8 +285,12 @@ public sealed partial class NodeV5Tests
                 !ct.IsCancellationRequested && await proxy.Add(30, ct) == 42,
                 "The cancellation missed the old pool or escaped into the caller, fixed session or replacement.");
             journal.Drain("cancelObserved", drain);
-            journal.Step("calls", new { submittedCancelled = targetCall.IsCancellationRequested,
-                fixedCancelled = fixedCall.IsCancellationRequested, callerCancelled = ct.IsCancellationRequested });
+            journal.Step("calls", new
+            {
+                submittedCancelled = targetCall.IsCancellationRequested,
+                fixedCancelled = fixedCall.IsCancellationRequested,
+                callerCancelled = ct.IsCancellationRequested
+            });
             finish.SetResult();
             Check(await second.WaitAsync(ct) == 2, "The fixed call could not finish on the draining session.");
 

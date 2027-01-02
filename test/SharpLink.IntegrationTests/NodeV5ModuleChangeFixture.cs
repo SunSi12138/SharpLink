@@ -60,8 +60,14 @@ public sealed partial class NodeV5Tests
     }
 
     private static void RecordModuleUsage(string step, RpcModuleUsage usage)
-        => ChangeJournal.Current?.Step(step, new { usage.Imports, usage.Dependents,
-            usage.Services, usage.Operations, usage.UnloadBlocker });
+        => ChangeJournal.Current?.Step(step, new
+        {
+            usage.Imports,
+            usage.Dependents,
+            usage.Services,
+            usage.Operations,
+            usage.UnloadBlocker
+        });
 
     private static void CheckModuleGraph(ModuleAssets graph, int imports, int dependents = 0, int operations = 0)
     {

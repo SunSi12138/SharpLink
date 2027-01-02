@@ -75,8 +75,14 @@ public sealed partial class NodeV5Tests
         var active = node.TryGetTarget("owner", out var current);
         Check(active == (owner != null && race != "stop") && (!active || current == owner),
             "Target lookup disagrees with the winning creator.");
-        journal.Step("lookup", new { active, sameHandle = active && ReferenceEquals(current, owner),
-            copy.Copies, caller.IsCancellationRequested, node.State });
+        journal.Step("lookup", new
+        {
+            active,
+            sameHandle = active && ReferenceEquals(current, owner),
+            copy.Copies,
+            caller.IsCancellationRequested,
+            node.State
+        });
         if (owner == null)
         {
             journal.Step("after", new { active, node.State });
@@ -213,8 +219,15 @@ public sealed partial class NodeV5Tests
         else if (publication.Removes) await AtNodeChangeGate(node, Reject, Interrupt).WaitAsync(ct);
         else await copy.InterruptAsync(Reject, Interrupt);
         await stop.WaitAsync(ct);
-        journal.Step("preparation", new { copy.Copies, publication.Resolutions, target.SourceRevision,
-            caller.IsCancellationRequested, node.State, sameSnapshot = original == target.Current });
+        journal.Step("preparation", new
+        {
+            copy.Copies,
+            publication.Resolutions,
+            target.SourceRevision,
+            caller.IsCancellationRequested,
+            node.State,
+            sameSnapshot = original == target.Current
+        });
 
         Check(copy.Copies == (!before && !publication.Removes ? 1 : 0) &&
             publication.Resolutions == (!before && publication.Refreshes ? 1 : 0) && target.SourceRevision == -1,

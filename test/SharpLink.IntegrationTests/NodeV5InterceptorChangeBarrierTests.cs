@@ -100,8 +100,12 @@ public sealed partial class NodeV5Tests
             if (stream != null)
             {
                 await Task.WhenAny(stream, counter.Entered.Task).WaitAsync(ct);
-                journal.Step("streamHeld", new { entered = counter.Entered.Task.IsCompletedSuccessfully,
-                    stream.IsCompleted, counter.Disposals });
+                journal.Step("streamHeld", new
+                {
+                    entered = counter.Entered.Task.IsCompletedSuccessfully,
+                    stream.IsCompleted,
+                    counter.Disposals
+                });
                 Check(counter.Entered.Task.IsCompletedSuccessfully && !stream.IsCompleted,
                     "The original stream did not reach its lease barrier.");
             }
@@ -135,8 +139,13 @@ public sealed partial class NodeV5Tests
             }
 
             journal.Stamp("settled", node.InterceptorRevisionStamp);
-            journal.Step("attempts", new { a = candidate.Enumerations, b = rival.Enumerations,
-                caller.IsCancellationRequested, node.State });
+            journal.Step("attempts", new
+            {
+                a = candidate.Enumerations,
+                b = rival.Enumerations,
+                caller.IsCancellationRequested,
+                node.State
+            });
             Check(caller.IsCancellationRequested == (race == "cancel"), "The caller saw the wrong cancellation.");
             CheckInterceptorHistory(node, owner, history);
             if (!stopped)

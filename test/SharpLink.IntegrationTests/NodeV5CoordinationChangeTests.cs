@@ -117,8 +117,13 @@ public sealed partial class NodeV5Tests
         void CheckRecovery(Guid operation)
         {
             var pending = local.Node.PendingRecovery(session).Single();
-            journal.Step("recovery", new { pending.Local.Operation, local = pending.Local.Revision,
-                remote = pending.Remote.Revision, remoteOperation = pending.Remote.Operation });
+            journal.Step("recovery", new
+            {
+                pending.Local.Operation,
+                local = pending.Local.Revision,
+                remote = pending.Remote.Revision,
+                remoteOperation = pending.Remote.Operation
+            });
             local.CheckInventory(pending.Local, operation);
             remote.CheckInventory(pending.Remote, operation);
         }
@@ -205,16 +210,27 @@ public sealed partial class NodeV5Tests
                 else
                     await ExpectAsync<OperationCanceledException>(() => promotion,
                         e => e.CancellationToken == caller.Token && caller.IsCancellationRequested);
-                journal.Step("rejected", new { proposalObserved = barrier.Proposal.Task.IsCompleted,
-                    session.IsActive, caller.IsCancellationRequested });
+                journal.Step("rejected", new
+                {
+                    proposalObserved = barrier.Proposal.Task.IsCompleted,
+                    session.IsActive,
+                    caller.IsCancellationRequested
+                });
                 Check(barrier.Proposal.Task.IsCompleted == (phase == "approval") &&
                     session.IsActive == (phase == "before" && !stopped), "Unexpected approval or session state.");
             }
             else
             {
                 result = await promotion;
-                journal.Step("promotion", new { coordinationId = result.OperationId, localReceiptId = result.Local.OperationId,
-                    remoteOfferId = result.Remote.OperationId, result.Remote.Revision, result.PeerReady, result.RecoveryError });
+                journal.Step("promotion", new
+                {
+                    coordinationId = result.OperationId,
+                    localReceiptId = result.Local.OperationId,
+                    remoteOfferId = result.Remote.OperationId,
+                    result.Remote.Revision,
+                    result.PeerReady,
+                    result.RecoveryError
+                });
                 journal.Receipt("localPublished", result.Local);
                 var proposal = await barrier.Proposal.Task.WaitAsync(ct);
                 local.CheckOffer(proposal);
@@ -253,8 +269,12 @@ public sealed partial class NodeV5Tests
         if (!session.IsActive) await Task.WhenAll(outgoing.Completion, incoming.Completion).WaitAsync(ct);
         if (phase == "published" && (timeout || interruption == "cancel")) CheckRecovery(result!.OperationId);
         else Check(local.Node.PendingRecovery(session).Length == 0, "A settled or withdrawn operation left pending recovery.");
-        journal.Step("settled", new { session.State, caller.IsCancellationRequested,
-            pendingRecovery = local.Node.PendingRecovery(session).Length });
+        journal.Step("settled", new
+        {
+            session.State,
+            caller.IsCancellationRequested,
+            pendingRecovery = local.Node.PendingRecovery(session).Length
+        });
         journal.Receipt("localResult", local.Rollout.Owner.LastChange);
         journal.Receipt("remoteResult", remote.Rollout.Owner.LastChange);
         await local.FinishAsync(outcome, change, stopped, ct);
@@ -265,9 +285,15 @@ public sealed partial class NodeV5Tests
             "The interruption changed the wrong node's lifecycle.");
         await remote.FinishAsync(both ? promoted : staged, other, stopped: false, ct);
         clock?.Verify();
-        journal.Step("after", new { local = local.Node.State, remote = remote.Node.State, session.State,
-            localRevision = local.Rollout.Owner.Revision, remoteRevision = remote.Rollout.Owner.Revision,
-            lockedReads = Volatile.Read(ref lockedReads) });
+        journal.Step("after", new
+        {
+            local = local.Node.State,
+            remote = remote.Node.State,
+            session.State,
+            localRevision = local.Rollout.Owner.Revision,
+            remoteRevision = remote.Rollout.Owner.Revision,
+            lockedReads = Volatile.Read(ref lockedReads)
+        });
         Check(Volatile.Read(ref lockedReads) == 0, "A promotion read an application manifest under the node gate.");
     }
 }

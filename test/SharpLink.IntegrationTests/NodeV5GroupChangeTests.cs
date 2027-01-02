@@ -19,8 +19,16 @@ public sealed partial class NodeV5Tests
         ChangeReceipt? first = null;
         Task<RpcServiceGroup>? winner = null;
         Task? second = null, disposal = null;
-        journal.Step("before", new { trial.Node.PublisherEpoch, trial.Id, trial.Sibling, trial.Manifest.Reads,
-            trial.Assets.Usage.Services, trial.Owners, trial.Publications });
+        journal.Step("before", new
+        {
+            trial.Node.PublisherEpoch,
+            trial.Id,
+            trial.Sibling,
+            trial.Manifest.Reads,
+            trial.Assets.Usage.Services,
+            trial.Owners,
+            trial.Publications
+        });
 
         void Interrupt()
         {
@@ -89,8 +97,14 @@ public sealed partial class NodeV5Tests
         }
         if (second != null) await second.WaitAsync(ct);
         if (disposal != null) await disposal.WaitAsync(ct);
-        journal.Step("eventObserved", new { trial.Node.State, caller.IsCancellationRequested, trial.Manifest.Reads,
-            Completed = second?.IsCompletedSuccessfully, Disposed = disposal?.IsCompletedSuccessfully });
+        journal.Step("eventObserved", new
+        {
+            trial.Node.State,
+            caller.IsCancellationRequested,
+            trial.Manifest.Reads,
+            Completed = second?.IsCompletedSuccessfully,
+            Disposed = disposal?.IsCompletedSuccessfully
+        });
         journal.Receipt("winner", first);
         if (published == null) trial.CheckDirectory(null, 0);
         else
@@ -220,8 +234,14 @@ public sealed partial class NodeV5Tests
             Check(group.Primary == original && ReferenceEquals(group.LastChange, first),
                 "Cancellation invalidated an original route.");
         }
-        journal.Step("eventObserved", new { trial.Node.State, caller.IsCancellationRequested, trial.Manifest.Reads,
-            Stopped = stop?.IsCompletedSuccessfully, Disposed = disposal?.IsCompletedSuccessfully });
+        journal.Step("eventObserved", new
+        {
+            trial.Node.State,
+            caller.IsCancellationRequested,
+            trial.Manifest.Reads,
+            Stopped = stop?.IsCompletedSuccessfully,
+            Disposed = disposal?.IsCompletedSuccessfully
+        });
         journal.Receipt("current", group.LastChange);
         await trial.Finish();
         journal.Drain("released", group.LastChange.Retirement);
@@ -231,9 +251,14 @@ public sealed partial class NodeV5Tests
     private static void CheckReplacement(GroupTrial trial, RpcServiceGroup group,
         Dictionary<long, ServiceGeneration> previous, bool single)
     {
-        ChangeJournal.Current?.Step("replacement", new { single, Previous = previous[trial.Id].Generation,
-            Current = group.Primary[trial.Id].Generation, PreviousSibling = previous[trial.Sibling].Generation,
-            CurrentSibling = group.Primary[trial.Sibling].Generation });
+        ChangeJournal.Current?.Step("replacement", new
+        {
+            single,
+            Previous = previous[trial.Id].Generation,
+            Current = group.Primary[trial.Id].Generation,
+            PreviousSibling = previous[trial.Sibling].Generation,
+            CurrentSibling = group.Primary[trial.Sibling].Generation
+        });
         Check(group.Primary[trial.Id] != previous[trial.Id] &&
             (group.Primary[trial.Sibling] == previous[trial.Sibling]) == single,
             "Partial and whole replacement displaced the wrong generations.");
@@ -287,8 +312,13 @@ public sealed partial class NodeV5Tests
         var change = await write.PublishAsync(phase == "committed" ? BeforeRead : null);
         if (phase == "drain") Interrupt();
         if (second != null) await second.WaitAsync(ct);
-        journal.Step("eventObserved", new { trial.Node.State, caller.IsCancellationRequested, trial.Manifest.Reads,
-            Completed = second?.IsCompletedSuccessfully });
+        journal.Step("eventObserved", new
+        {
+            trial.Node.State,
+            caller.IsCancellationRequested,
+            trial.Manifest.Reads,
+            Completed = second?.IsCompletedSuccessfully
+        });
         journal.Receipt("current", group.LastChange);
         Check(ReferenceEquals(change, published), "The writer received a different publication.");
         trial.CheckReceipt(group, change, 2, single);
@@ -326,7 +356,12 @@ public sealed partial class NodeV5Tests
         Check(old.Released == 1 && (current == null || current.Released == (single ? 0 : 1)),
             "The node did not dispose exactly its owned activations.");
         journal.Receipt("withdrawal", group.LastChange);
-        journal.Step("after", new { group.Revision, OldReleased = old.Released, CurrentReleased = current?.Released,
-            trial.Assets.References });
+        journal.Step("after", new
+        {
+            group.Revision,
+            OldReleased = old.Released,
+            CurrentReleased = current?.Released,
+            trial.Assets.References
+        });
     }
 }

@@ -78,8 +78,13 @@ public sealed partial class NodeV5Tests
         middle.CheckOwnership(true);
         last.CheckOwnership(!remove);
         journal.Receipt("withdrawn", owner.LastChange);
-        journal.Step("ownership", new { first = first.Released, middle = middle.Instance.Released,
-            last = last.Instance.Released, assets.References });
+        journal.Step("ownership", new
+        {
+            first = first.Released,
+            middle = middle.Instance.Released,
+            last = last.Instance.Released,
+            assets.References
+        });
         if (operation == "instance") await last.Instance.DisposeAsync();
         journal.Step("after", new { node.State, last = last.Instance.Released, owner.Revision });
     }

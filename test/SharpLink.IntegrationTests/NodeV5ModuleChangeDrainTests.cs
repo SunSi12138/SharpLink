@@ -74,8 +74,13 @@ public sealed partial class NodeV5Tests
 
             await original.DisposeAsync();
             if (other != null) RecordModuleUsage("writerB", other.Usage);
-            journal.Step("attempt", new { caller.IsCancellationRequested, disposalCompleted = disposing?.IsCompleted,
-                call.IsCompleted, node.State });
+            journal.Step("attempt", new
+            {
+                caller.IsCancellationRequested,
+                disposalCompleted = disposing?.IsCompleted,
+                call.IsCompleted,
+                node.State
+            });
             var live = new[] { imported, other }.OfType<RpcModule>().ToArray();
             Check(ModuleImports(node).Count == live.Length && ModuleImports(node).SetEquals(live) &&
                 ModuleDirectory(node).Count == 0 && ReferenceEquals(ModuleHistory(node).Single(), policy) &&
@@ -83,8 +88,12 @@ public sealed partial class NodeV5Tests
             if (live.Length != 0)
             {
                 current = live[0].Assets!;
-                journal.Step("ownership", new { replaced = current != old,
-                    shared = live.All(m => m.Assets == current), holders = live.Length });
+                journal.Step("ownership", new
+                {
+                    replaced = current != old,
+                    shared = live.All(m => m.Assets == current),
+                    holders = live.Length
+                });
                 Check(current != old && live.All(m => m.Assets == current && m.ReferenceCount == live.Length),
                     "Imports redirected or lost the current owner.");
                 CheckModuleGraph(current, live.Length);

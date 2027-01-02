@@ -30,8 +30,14 @@ public sealed partial class NodeV5Tests
         ChangeReceipt? receipt = null;
         Task? stop = null;
         Task<CounterService>? second = null;
-        journal.Step("before", new { node.PublisherEpoch, manifest.Contract, manifest.Reads,
-            Owner = manifest.Current(node)?.RegistrationId, Publications = SingleChangeManifest.History(node).Count });
+        journal.Step("before", new
+        {
+            node.PublisherEpoch,
+            manifest.Contract,
+            manifest.Reads,
+            Owner = manifest.Current(node)?.RegistrationId,
+            Publications = SingleChangeManifest.History(node).Count
+        });
 
         void Interrupt()
         {
@@ -93,8 +99,13 @@ public sealed partial class NodeV5Tests
         }
 
         if (stop != null) await stop;
-        journal.Step("interruptionObserved", new { node.State, caller.IsCancellationRequested, manifest.Reads,
-            Stopped = stop?.IsCompletedSuccessfully });
+        journal.Step("interruptionObserved", new
+        {
+            node.State,
+            caller.IsCancellationRequested,
+            manifest.Reads,
+            Stopped = stop?.IsCompletedSuccessfully
+        });
         journal.Receipt("winner", receipt);
         if (winner != null) journal.Receipt("current", winner.LastChange);
         if (winner == null)
@@ -121,9 +132,17 @@ public sealed partial class NodeV5Tests
         Check(assets.Usage == default, "A losing creator kept the module alive.");
         offer.CheckOwnership(published && !stopped);
         rival.CheckOwnership(!published && race == "writer");
-        journal.Step("after", new { node.State, assets.References, Revision = winner?.Revision,
-            Publications = SingleChangeManifest.History(node).Count, offer.Activations, offer.Instance.Released,
-            RivalActivations = rival.Activations, RivalReleased = rival.Instance.Released });
+        journal.Step("after", new
+        {
+            node.State,
+            assets.References,
+            Revision = winner?.Revision,
+            Publications = SingleChangeManifest.History(node).Count,
+            offer.Activations,
+            offer.Instance.Released,
+            RivalActivations = rival.Activations,
+            RivalReleased = rival.Instance.Released
+        });
     }
 
     [Test, MatrixDataSource]
@@ -200,8 +219,13 @@ public sealed partial class NodeV5Tests
             }, ct);
 
         if (stop != null) await stop;
-        journal.Step("interruptionObserved", new { node.State, caller.IsCancellationRequested, manifest.Reads,
-            Stopped = stop?.IsCompletedSuccessfully });
+        journal.Step("interruptionObserved", new
+        {
+            node.State,
+            caller.IsCancellationRequested,
+            manifest.Reads,
+            Stopped = stop?.IsCompletedSuccessfully
+        });
         var winner = second.HasValue ? await second.Value : stop == null ? original : service.LastChange;
         journal.Receipt(second.HasValue ? "writerB" : "current", winner);
         journal.Drain("currentRetirement", winner.Retirement);
@@ -221,8 +245,16 @@ public sealed partial class NodeV5Tests
         offer.CheckOwnership(false);
         Check(old.Released == 1 && other.Released == 0 && assets.Usage == default, "A rejected write leaked a generation.");
         journal.Receipt("withdrawal", service.LastChange);
-        journal.Step("after", new { node.State, service.Revision, assets.References, OldReleased = old.Released,
-            OtherReleased = other.Released, offer.Activations, offer.Instance.Released });
+        journal.Step("after", new
+        {
+            node.State,
+            service.Revision,
+            assets.References,
+            OldReleased = old.Released,
+            OtherReleased = other.Released,
+            offer.Activations,
+            offer.Instance.Released
+        });
     }
 
     private static void CheckSingleRelease(ChangeReceipt receipt)

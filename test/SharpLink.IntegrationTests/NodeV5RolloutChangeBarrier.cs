@@ -118,8 +118,12 @@ public sealed partial class NodeV5Tests
                 {
                     journal?.Receipt("atBarrier", owner.LastChange);
                     journal?.Drain("atBarrierRetirement", owner.LastChange.Retirement);
-                    journal?.Step("atBarrierPolicy", new { owner.Weight, Window = owner.Rollout?.Policy?.WindowSize,
-                        FailurePercent = owner.Rollout?.Policy?.FailurePercent });
+                    journal?.Step("atBarrierPolicy", new
+                    {
+                        owner.Weight,
+                        Window = owner.Rollout?.Policy?.WindowSize,
+                        FailurePercent = owner.Rollout?.Policy?.FailurePercent
+                    });
                 }
                 journal?.Step("interrupt", new { phase, interruption, manifest.Reads });
                 switch (interruption)
@@ -256,8 +260,13 @@ public sealed partial class NodeV5Tests
             var staged = _originalCandidate ?? _newCandidate;
             if (staged != null)
                 foreach (var (contract, generation) in staged)
-                    ChangeJournal.Current?.Step("stagedCleanup", new { contract, generation.Generation,
-                        generation.Assets.References, generation.Drain.Completion.Task.IsCompletedSuccessfully });
+                    ChangeJournal.Current?.Step("stagedCleanup", new
+                    {
+                        contract,
+                        generation.Generation,
+                        generation.Assets.References,
+                        generation.Drain.Completion.Task.IsCompletedSuccessfully
+                    });
             Check(staged == null || staged.Values.All(g =>
                 g.Assets.Usage == default && g.Drain.Completion.Task.IsCompletedSuccessfully),
                 "The node completed disposal with a candidate still retained.");

@@ -120,9 +120,18 @@ public sealed partial class NodeV5Tests
         offer.CheckOwnership(!remove && (!stopped || phase == "draining"));
         rival.CheckOwnership(false);
         journal.Receipt("finalWithdrawal", service.LastChange);
-        journal.Step("after", new { node.State, service.Revision, assets.References, OldReleased = old.Released,
-            CandidateReleased = candidate.Released, offer.Activations, offer.Instance.Released,
-            RivalActivations = rival.Activations, RivalReleased = rival.Instance.Released });
+        journal.Step("after", new
+        {
+            node.State,
+            service.Revision,
+            assets.References,
+            OldReleased = old.Released,
+            CandidateReleased = candidate.Released,
+            offer.Activations,
+            offer.Instance.Released,
+            RivalActivations = rival.Activations,
+            RivalReleased = rival.Instance.Released
+        });
     }
 
     [Test, MatrixDataSource]
@@ -200,8 +209,12 @@ public sealed partial class NodeV5Tests
         {
             await old.Cleaning.Task.WaitAsync(ct);
             journal.Drain("cleaning", receipt.Retirement);
-            journal.Step("disposers", new { disposing.IsCompleted, Repeated = repeated.IsCompleted,
-                Shutdown = shutdown?.IsCompleted });
+            journal.Step("disposers", new
+            {
+                disposing.IsCompleted,
+                Repeated = repeated.IsCompleted,
+                Shutdown = shutdown?.IsCompleted
+            });
             Check(node.AdmissionSnapshot.Active == 0 && receipt.Retirement.RemainingCalls == 0 &&
                 !receipt.Retirement.WhenReleased.IsCompleted && !disposing.IsCompleted && !repeated.IsCompleted &&
                 shutdown?.IsCompleted != true, "A disposer treated the last lease as completed cleanup.");
@@ -214,9 +227,16 @@ public sealed partial class NodeV5Tests
         CheckSingleRelease(receipt);
         Check(old.Released == 1 && candidate.Released == 1 && assets.Usage == default, "Disposal did not clean up once.");
         journal.Drain("released", receipt.Retirement);
-        journal.Step("after", new { node.State, service.Revision, assets.References, OldReleased = old.Released,
-            CandidateReleased = candidate.Released, disposing.IsCompletedSuccessfully,
-            Repeated = repeated.IsCompletedSuccessfully });
+        journal.Step("after", new
+        {
+            node.State,
+            service.Revision,
+            assets.References,
+            OldReleased = old.Released,
+            CandidateReleased = candidate.Released,
+            disposing.IsCompletedSuccessfully,
+            Repeated = repeated.IsCompletedSuccessfully
+        });
     }
 
     private sealed class SingleCleanup(SharpLinkNode node, CancellationToken ct) : HeldInbound, IAsyncDisposable

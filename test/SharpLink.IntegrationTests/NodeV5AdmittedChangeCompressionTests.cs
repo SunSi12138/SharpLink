@@ -69,8 +69,13 @@ public sealed partial class NodeV5Tests
         Check(peer.ReservedStreamBytes == 0 && server.AdmissionSnapshot == default,
             "Duplex completion retained stream credit or a business lease.");
         verify();
-        journal.Step("after", new { peer.ReservedStreamBytes, server.AdmissionSnapshot.Active,
-            client = client.State, server = server.State });
+        journal.Step("after", new
+        {
+            peer.ReservedStreamBytes,
+            server.AdmissionSnapshot.Active,
+            client = client.State,
+            server = server.State
+        });
 
         async Task EchoAsync(byte[] payload, bool compressed)
         {
@@ -85,9 +90,15 @@ public sealed partial class NodeV5Tests
         {
             var sent = client.CompressionSnapshot;
             var returned = server.CompressionSnapshot;
-            journal.Step("duplex", new { sent.CompressedRequests, returned.CompressedResponses,
-                clientDecoders = sent.ActiveDecoders, serverDecoders = returned.ActiveDecoders,
-                clientBytes = sent.CompressedBytes, serverBytes = returned.CompressedBytes });
+            journal.Step("duplex", new
+            {
+                sent.CompressedRequests,
+                returned.CompressedResponses,
+                clientDecoders = sent.ActiveDecoders,
+                serverDecoders = returned.ActiveDecoders,
+                clientBytes = sent.CompressedBytes,
+                serverBytes = returned.CompressedBytes
+            });
             Check(sent.CompressedRequests == requests && sent.CompressedResponses == 0 &&
                 returned.CompressedRequests == 0 && returned.CompressedResponses == replies,
                 "The old attempt changed compression or a new attempt took the wrong directional policy.");

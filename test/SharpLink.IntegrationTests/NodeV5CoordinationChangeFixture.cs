@@ -69,9 +69,18 @@ public sealed partial class NodeV5Tests
             long revision = Stamp.Revision + (outcome == CoordinationOutcome.Staged ? 0 : 1) + (removed ? 1 : 0);
             var methods = Node.DiscoverGateway(owner, "api", null, out var catalog);
             var receipt = owner.LastChange;
-            ChangeJournal.Current?.Step("directory", new { owner.RegistrationId, catalog, owner.Revision,
-                rollout = Rollout.Revision, primary = owner.Primary.Count, staged = owner.Staged?.Count,
-                methods = methods.Count, receipt.OperationId, withdrawn = owner.Removed != null });
+            ChangeJournal.Current?.Step("directory", new
+            {
+                owner.RegistrationId,
+                catalog,
+                owner.Revision,
+                rollout = Rollout.Revision,
+                primary = owner.Primary.Count,
+                staged = owner.Staged?.Count,
+                methods = methods.Count,
+                receipt.OperationId,
+                withdrawn = owner.Removed != null
+            });
             Check(catalog == revision && owner.RevisionStamp == receipt.RevisionStamp &&
                 Rollout.Revision == Stamp.Revision + (outcome == CoordinationOutcome.Weighted ? 1 : 0),
                 "The owner, catalog and rollout disagree about the publication.");
@@ -88,8 +97,13 @@ public sealed partial class NodeV5Tests
                     "The registration changed outside the winning transaction.");
                 foreach (var (id, generation) in active)
                 {
-                    ChangeJournal.Current?.Step("generation", new { owner.RegistrationId, contract = id,
-                        primary = owner.Primary[id].Generation, candidate = owner.Staged?[id].Generation });
+                    ChangeJournal.Current?.Step("generation", new
+                    {
+                        owner.RegistrationId,
+                        contract = id,
+                        primary = owner.Primary[id].Generation,
+                        candidate = owner.Staged?[id].Generation
+                    });
                     Check(owner.GetPrimaryGeneration(id) == new RpcGenerationId(Stamp.PublisherEpoch,
                         Stamp.RegistrationId, generation.Generation), "The wrong generation became primary.");
                     if (staged)
@@ -143,8 +157,14 @@ public sealed partial class NodeV5Tests
             await secondCall.DisposeAsync();
             await withdrawal.Retirement.WaitAsync(ct);
             ChangeJournal.Current?.Drain("released", withdrawal.Retirement);
-            ChangeJournal.Current?.Step("resources", new { owner.RegistrationId, primary = first.Released, candidate = second.Released,
-                manifest.Activations, retained = _primary.Values.Concat(_candidate.Values).Count(g => g.Assets.Usage.Services != 0) });
+            ChangeJournal.Current?.Step("resources", new
+            {
+                owner.RegistrationId,
+                primary = first.Released,
+                candidate = second.Released,
+                manifest.Activations,
+                retained = _primary.Values.Concat(_candidate.Values).Count(g => g.Assets.Usage.Services != 0)
+            });
             CheckRolloutReceipt(owner, _stage, 2, _primary.Keys, immediate: true);
             if (change != null) CheckRolloutReceipt(owner, change, 3, _primary.Keys, immediate: true);
             CheckRolloutReceipt(owner, withdrawal, change == null ? 3 : 4, _primary.Keys, immediate: true);

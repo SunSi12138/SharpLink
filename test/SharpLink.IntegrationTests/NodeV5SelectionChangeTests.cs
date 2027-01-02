@@ -126,8 +126,15 @@ public sealed partial class NodeV5Tests
         }
 
         journal.Receipt("retained", observed);
-        journal.Step("policy", new { winner, caller.IsCancellationRequested, rollout.Revision,
-            manifest.Activations, primary = current.Released, candidate = candidate.Released });
+        journal.Step("policy", new
+        {
+            winner,
+            caller.IsCancellationRequested,
+            rollout.Revision,
+            manifest.Activations,
+            primary = current.Released,
+            candidate = candidate.Released
+        });
         var revision = winner == null ? 4 : 5;
         Check(caller.IsCancellationRequested == (interruption == "cancel") &&
             rollout.RevisionStamp == observed.RevisionStamp && manifest.Activations == 2 &&
@@ -149,9 +156,14 @@ public sealed partial class NodeV5Tests
         CheckRolloutReceipt(owner, observed, revision, primary.Keys, immediate: true);
         journal.Receipt("released", removed);
         CheckSingleRelease(removed);
-        journal.Step("after", new { node.State, owner.Revision, primary = current.Released,
+        journal.Step("after", new
+        {
+            node.State,
+            owner.Revision,
+            primary = current.Released,
             candidate = candidate.Released,
-            graphsInUse = primary.Values.Concat(staged.Values).Count(g => g.Assets.References != 0) });
+            graphsInUse = primary.Values.Concat(staged.Values).Count(g => g.Assets.References != 0)
+        });
         Check(current.Released == 1 && candidate.Released == 1 &&
             primary.Values.Concat(staged.Values).All(g => g.Assets.Usage == default &&
                 g.Drain.Completion.Task.IsCompletedSuccessfully), "A rollout activation or dependency leaked.");

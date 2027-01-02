@@ -84,8 +84,16 @@ public sealed partial class NodeV5Tests
         Check(node.AdmissionSnapshot == default && drain.Calls == 0 && drain.Streams == 0,
             "The last physical return retained an admission or stream.");
         verify();
-        journal.Step("after", new { node.State, drain.Calls, drain.Streams, counter.Produced, counter.Released,
-            node.AdmissionSnapshot.Active, rejected = node.AdmissionRejections.Node });
+        journal.Step("after", new
+        {
+            node.State,
+            drain.Calls,
+            drain.Streams,
+            counter.Produced,
+            counter.Released,
+            node.AdmissionSnapshot.Active,
+            rejected = node.AdmissionRejections.Node
+        });
 
         void CheckHeld(int active, int streams)
         {

@@ -190,8 +190,12 @@ public sealed partial class NodeV5Tests
         CheckTargetReceipt(node, receipt, stamp with { Revision = 2 });
         Check(target.Revision == 2 && target.SourceRevision == -1 && !node.TryGetTarget("owner", out _),
             "A late resolver or disposer created a second publication.");
-        journal.Step("disposed", new { first = first.IsCompletedSuccessfully, joined.IsCompletedSuccessfully,
-            target.SourceRevision });
+        journal.Step("disposed", new
+        {
+            first = first.IsCompletedSuccessfully,
+            joined.IsCompletedSuccessfully,
+            target.SourceRevision
+        });
         journal.Stamp("after", target.RevisionStamp);
     }
 }
