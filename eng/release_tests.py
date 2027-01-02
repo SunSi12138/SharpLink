@@ -131,6 +131,7 @@ def summary(observed, count, name):
 
 def check_cases(report, expected):
     suite = report["assemblyName"]
+    require(not report.get("unobservedTaskExceptions"), f"Unobserved task exceptions in {suite}")
     spans = {}
     sessions = set()
     bodies = Counter()

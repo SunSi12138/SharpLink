@@ -363,6 +363,7 @@ class ReleaseTests(unittest.TestCase):
             lambda r, t: t[0].update(status="error"),
             lambda r, t: t[0].update(status="flaky"),
             lambda r, t: r["summary"].update(skipped=1),
+            lambda r, t: r.update(unobservedTaskExceptions=[{"message": "lost task"}]),
             lambda r, t: r["groups"][0]["summary"].update(failed=1),
             lambda r, t: r["spans"].clear(),
             lambda r, t: r["spans"].pop(),
