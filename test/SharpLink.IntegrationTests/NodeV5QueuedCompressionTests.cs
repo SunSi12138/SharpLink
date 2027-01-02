@@ -224,6 +224,7 @@ public sealed partial class NodeV5Tests
         var code = deferred ? SharpLinkErrorCode.RemoteError : SharpLinkErrorCode.ResourceExhausted;
         var lower = TimeSpan.Zero;
         TimeSpan upper;
+        Task? drain = null;
         try
         {
             var start = Stopwatch.GetTimestamp();
@@ -240,7 +241,8 @@ public sealed partial class NodeV5Tests
             upper = Stopwatch.GetElapsedTime(start);
             await blocked.Task.WaitAsync(ct);
             Check(await peer.SetResponseCompressionAsync(false, ct) == 1, "The observer blocked the reader.");
-            await peer.InitiateGoAwayAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            drain = peer.InitiateGoAwayAsync(ct).AsTask();
+            await drain.WaitAsync(TimeSpan.FromSeconds(5), ct);
             // Bound the real call by the caller's elapsed time. Even a slow
             // machine spends longer than that interval inside ActivityStarted.
             if (sampled) await Task.Delay(upper + TimeSpan.FromMilliseconds(5), ct);
@@ -249,6 +251,7 @@ public sealed partial class NodeV5Tests
         {
             fail.Set();
             resume.Set();
+            if (drain != null) await drain;
         }
         var result = await duration.Task.WaitAsync(ct);
         Check(result.Seconds >= lower.TotalSeconds && result.Seconds <= upper.TotalSeconds,

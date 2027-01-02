@@ -91,8 +91,9 @@ public sealed partial class NodeV5Tests
         {
             resume.Set();
             flush.TrySetResult();
+            Check(await pending.WaitAsync(ct) == 11, "The pending response was lost.");
         }
-        Check(await pending.WaitAsync(ct) == 11 && activations == 2, "The pending response was not delivered once.");
+        Check(activations == 2, "The pending call or the rejected attempt ran unexpectedly.");
         while (server.AdmissionSnapshot.Active != 0) await Task.Delay(1, ct);
         Check(first.Disposals == 1 && second.Disposals == 1 && server.AdmissionSnapshot == default,
             "A stale response released the wrong service or returned the permit twice.");
