@@ -147,13 +147,16 @@ class ReleaseTests(unittest.TestCase):
 
         events = json.loads(first["output"].split(" ", 1)[1])
         error = dict(Type="OperationCanceledException", Cancelled=True, Code=None)
-        events[-1:-1] = [dict(Step="observersStarting", Data={}), dict(Step="expectedError", Data=error),
-                         dict(Step="expectedError", Data=error.copy())]
+        events[-1:-1] = [dict(Step="observersStarting", Data=dict(ReferencesReleased=False)),
+                         dict(Step="expectedError", Data=error),
+                         dict(Step="waitCancelled", Data=dict(IsCanceled=True, GraceCompleted=False)),
+                         dict(Step="expectedError", Data=error.copy()),
+                         dict(Step="drainCancelled", Data=dict(IsCanceled=True, ReferencesReleased=False))]
         for i, event in enumerate(events, 1):
             event["Order"] = i
         first["output"] = "RPC_CHANGE_V1 " + json.dumps(events)
         check(report)
-        events[-2]["Data"]["Cancelled"] = False
+        events[-3]["Data"]["Cancelled"] = False
         first["output"] = "RPC_CHANGE_V1 " + json.dumps(events)
         with self.assertRaisesRegex(ValueError, "observer cancellation"):
             check(report)
@@ -179,6 +182,39 @@ class ReleaseTests(unittest.TestCase):
                 events[-1]["Data"] = dict(receipt, **changed)
                 test["output"] = "RPC_CHANGE_V1 " + json.dumps(events)
                 gate["check_change_matrix"](report)
+
+    def test_service_drain_requires_ordered_observers_the_published_receipt_and_final_release(self):
+        test = dict(id="case", methodName="SingleServiceChangeKeepsTheCommittedReceipt", displayName="change")
+        stamp = dict(PublisherEpoch="11111111-1111-1111-1111-111111111111",
+                     RegistrationId="22222222-2222-2222-2222-222222222222", Revision=2)
+        held = dict(RemainingCalls=1, RemainingStreams=1, ReferencesReleased=False, Status="WaitingForActivation")
+        released = dict(RemainingCalls=0, RemainingStreams=0, ReferencesReleased=True, Status="RanToCompletion")
+        receipt = dict(OperationId="33333333-3333-3333-3333-333333333333", RevisionStamp=stamp,
+                       AffectedContracts=[42], Retirement=held)
+        error = dict(Type="OperationCanceledException", Code=None, Cancelled=True)
+        steps = [("case", dict(TestId=test["id"], DisplayName=test["displayName"])),
+                 ("before", stamp), ("published", receipt), ("held", held), ("interrupt", "writer"),
+                 ("tryResult", receipt), ("writerA", receipt), ("observersStarting", held),
+                 ("expectedError", error), ("waitCancelled", dict(IsCanceled=True, GraceCompleted=False)),
+                 ("expectedError", error), ("drainCancelled", dict(IsCanceled=True, ReferencesReleased=False)),
+                 ("observersCanceled", held), ("released", released), ("after", stamp)]
+
+        def check(rows):
+            events = [dict(Order=i, Step=name, Data=data) for i, (name, data) in enumerate(rows, 1)]
+            gate["change_journal"](dict(test, output="RPC_CHANGE_V1 " + json.dumps(events)), "")
+
+        check(steps)
+        for change in (
+            lambda s: s[:7] + s[13:],
+            lambda s: s[:2] + [("published", None)] + s[3:],
+            lambda s: s[:6] + [("writerA", dict(receipt, OperationId=stamp["PublisherEpoch"]))] + s[7:],
+            lambda s: s[:3] + [s[13]] + s[4:13] + [s[3], s[-1]],
+            lambda s: [(n, dict(d, AffectedContracts=[])) if d is receipt else (n, d) for n, d in s],
+            lambda s: s[:9] + [("waitCancelled", dict(IsCanceled=True, GraceCompleted=True))] + s[10:],
+            lambda s: s[:-2] + [("released", held), s[-1]],
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check(change(steps))
 
     def test_full_replay_requires_the_original_attempt_and_real_steps(self):
         self.replay()

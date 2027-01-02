@@ -3,7 +3,7 @@ from pathlib import Path
 import runpy
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 session = runpy.run_path(str(ROOT / "eng/verify_session_reports.py"))
@@ -53,8 +53,12 @@ class SessionReports(unittest.TestCase):
             (self.root / name).mkdir()
             write(self.root / name / "test-net10.0.tunit-report.json", report)
         verify = session["verify"]
-        with patch.dict(verify.__globals__, selections=lambda _: expected.copy()):
+        journal = Mock()
+        with patch.dict(verify.__globals__, selections=lambda _: expected.copy()), \
+                patch.dict(session["rules"], check_change_matrix=journal):
             self.assertEqual(verify(self.root, fixtures["SHA"]), {k: 2 for k in expected})
+            generations = sorted(call.args[0]["publicationGeneration"] for call in journal.call_args_list)
+            self.assertEqual(generations, [f"{n:032x}" for n in (0, 3)])
             with self.assertRaisesRegex(ValueError, "Wrong commit"):
                 verify(self.root, "b" * 40)
             path = self.root / "full/test-net10.0.tunit-report.json"
