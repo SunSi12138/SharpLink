@@ -863,13 +863,16 @@ public sealed class ConnectionAdmissionTests
 
     private static async Task<bool> ReadUntilClosedAsync(TcpClient client, int graceMs = 3000)
     {
-        var read = client.GetStream().ReadAsync(new byte[1]).AsTask();
-        var completed = await Task.WhenAny(read, Task.Delay(graceMs));
-        if (completed != read)
-            return false;
+        // Cancel and await the probe before the caller disposes an admitted client.
+        using var timeout = new CancellationTokenSource(graceMs);
+        var read = client.GetStream().ReadAsync(new byte[1], timeout.Token);
         try
         {
             return (await read) == 0;
+        }
+        catch (OperationCanceledException exception) when (exception.CancellationToken == timeout.Token)
+        {
+            return false;
         }
         catch (Exception exception) when (
             exception is IOException or SocketException or ObjectDisposedException)
