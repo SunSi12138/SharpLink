@@ -205,7 +205,9 @@ public sealed class RpcTarget : IAsyncDisposable
                 if (!Status.IsReady) await changed.WaitAsync(linked.Token).ConfigureAwait(false);
             }
         }
-        catch (OperationCanceledException) when (limit.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        { throw new OperationCanceledException(cancellationToken); }
+        catch (OperationCanceledException) when (limit.IsCancellationRequested)
         { throw new TimeoutException("Target readiness timed out."); }
         finally { Current.Pool.Waited(_node.Clock.GetElapsedTime(started)); }
     }
