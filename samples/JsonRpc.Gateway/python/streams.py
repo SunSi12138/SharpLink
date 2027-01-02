@@ -1,5 +1,7 @@
 """Exercise streams/1 in both directions. Pass the gateway executable and arguments."""
+import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 
@@ -13,6 +15,22 @@ def request(identifier, method, params, **extra):
 
 def check(actual, expected):
     require(actual == expected, f"Expected {expected!r}, got {actual!r}")
+
+
+def replay_double(wire):
+    """Replay the nine client-side steps in RFC-523 on a fresh connection."""
+    caps = dict(extensions=["streams/1"], maxActiveStreams=2, maxItemBytes=1024, window=1)
+    wire.send(request(16, "sharplink.capabilities", caps))
+    check(wire.receive(), dict(jsonrpc="2.0", id=16, result=caps))
+    steps = (Path(__file__).resolve().parents[1] / "double.jsonl").read_text(encoding="utf-8").splitlines()
+    check(len(steps), 9)
+    for number, line in enumerate(steps, 1):
+        expected = json.loads(line)
+        if number in (1, 3, 5, 7):
+            wire.send(expected)
+        else:
+            # A boolean must not compare equal to a sequence number or credit.
+            check(json.dumps(wire.receive(), sort_keys=True), json.dumps(expected, sort_keys=True))
 
 
 def exercise(wire):
@@ -215,4 +233,5 @@ def run(command, framed, scenario=exercise):
 
 if __name__ == "__main__":
     for framed in (False, True):
+        run(sys.argv[1:], framed, replay_double)
         run(sys.argv[1:], framed)

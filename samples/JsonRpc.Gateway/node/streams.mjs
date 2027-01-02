@@ -1,6 +1,21 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { withGateway } from './stdio-wire.mjs';
+
+async function replayDouble(wire) {
+  const limits = { extensions: ['streams/1'], maxActiveStreams: 2, maxItemBytes: 1024, window: 1 };
+  wire.send({ jsonrpc: '2.0', id: 16, method: 'sharplink.capabilities', params: limits });
+  assert.deepEqual(await wire.receive(), { jsonrpc: '2.0', id: 16, result: limits });
+  const text = await readFile(new URL('../double.jsonl', import.meta.url), 'utf8');
+  const steps = text.trimEnd().split(/\r?\n/);
+  assert.equal(steps.length, 9);
+  for (const [index, line] of steps.entries()) {
+    const expected = JSON.parse(line);
+    if ([1, 3, 5, 7].includes(index + 1)) wire.send(expected);
+    else assert.deepEqual(await wire.receive(), expected, `RFC-523 step ${index + 1}`);
+  }
+}
 
 export async function exercise(wire) {
   const jsonrpc = '2.0';
@@ -184,6 +199,8 @@ export async function exercise(wire) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   for (const mode of ['--stdio', '--stdio-content-length']) {
+    await withGateway([mode, ...process.argv.slice(2)], replayDouble);
+    console.log('Node', mode, 'replayDouble streams/1 passed');
     await withGateway([mode, ...process.argv.slice(2)], exercise);
     console.log('Node', mode, 'streams/1 passed');
   }

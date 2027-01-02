@@ -9,7 +9,9 @@ python3 -B python/streams.py dotnet bin/Release/net10.0/JsonRpc.Gateway.dll
 node node/streams.mjs dotnet bin/Release/net10.0/JsonRpc.Gateway.dll
 ```
 
-要用 WebSocket 运行同一套逐帧检查，按[手动调用](README.md#手动调用)启动网关，在客户端终端设置相同凭据并执行 `python3 -B python/client.py` 和 `node node/client.mjs`。两个脚本各自建立单独的双工测试连接。
+每种 stdio 分帧首先在独立连接上重放 [RFC-523](../../doc/rfc/5.0/RFC-523-jsonrpc-streams.md#可重放轨迹) 的[九条消息](double.jsonl)。协商窗口为 1，客户端在第 1、3、5、7 步发送，其他步骤逐条比对收到的 JSON 值。客户端先归还输出信用，再读取输入信用。此顺序描述客户端的操作，不能据此推断双方写入系统管道的先后。随后另开连接，检查先读输入信用、穿插一次 Unary 调用、再归还输出信用的情形。
+
+要用 WebSocket 运行包含并行 Unary 调用的逐帧检查，按[手动调用](README.md#手动调用)启动网关，在客户端终端设置相同凭据并执行 `python3 -B python/client.py` 和 `node node/client.mjs`。两个脚本各自建立单独的双工测试连接。
 
 ## 业务调用
 
