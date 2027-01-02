@@ -18,9 +18,71 @@ public sealed partial class PeerSession
 {
     private long _buffered;
 
-    private readonly record struct ReceivedReply(byte[] Body, PeerPayload? Owner)
+    // Keep the two-reference result slot for ordinary raw calls. Only a
+    // negotiated success can carry a parsed business payload or local failure.
+    private sealed class ParsedReply(PeerSession session, ReadOnlyMemory<byte> payload, SharpLinkMetadata? headers,
+        SharpLinkException? failure = null) : SharpLinkNode.CompressedInput(session._node, session.CompressedSize(payload))
     {
-        internal ReadOnlyMemory<byte> Bytes => Owner == null ? Body : Owner.Bytes;
+        internal readonly ReadOnlyMemory<byte> Payload = payload;
+        internal readonly SharpLinkMetadata? Headers = headers;
+        internal readonly SharpLinkException? Failure = failure;
+    }
+
+    private readonly record struct ReceivedReply(object Body, PeerPayload? Owner) : IDisposable
+    {
+        internal ReadOnlyMemory<byte> Bytes => Owner == null ? (byte[])Body : Owner.Bytes;
+        internal bool IsAdmissionRefusal => Body is byte[] && PeerFrame.IsAdmissionRefusal(Bytes.Span);
+        internal SharpLinkNode.CompressedInput? Input => Body as ParsedReply;
+
+        internal ReadOnlyMemory<byte> Read(SharpLinkInvocationObservation? observation, RpcFailureTrace? progress,
+            bool trailers = false)
+        {
+            if (Body is byte[]) return PeerFrame.ReadResult(Bytes, out _, observation, trailers, progress);
+            if (Body is not ParsedReply reply) throw (SharpLinkException)Body;
+            if (trailers) observation?.RecordTrailers(reply.Headers);
+            else
+            {
+                progress?.Reply(null, admission: false);
+                observation?.RecordHeaders(reply.Headers);
+            }
+            if (reply.Failure != null) throw reply.Failure;
+            return reply.Payload;
+        }
+
+        public void Dispose()
+        {
+            Input?.Dispose();
+            Owner?.Dispose();
+        }
+    }
+
+    private ReceivedReply RetainReply(ReceivedReply result)
+    {
+        if (_compression != null)
+        {
+            var bytes = result.Bytes;
+            // Error results include admission markers, never compression
+            // envelopes. Also leave the common headerless raw path inline.
+            if (BinaryPrimitives.ReadInt32LittleEndian(bytes.Span) == 0 &&
+                (BinaryPrimitives.ReadUInt16LittleEndian(bytes.Span[6..]) != 0 ||
+                    bytes.Length > 8 && bytes.Span[8] != 0))
+            {
+                SharpLinkMetadata? headers;
+                ReadOnlyMemory<byte> payload;
+                try { payload = PeerFrame.ReadResult(bytes, out headers); }
+                catch (SharpLinkException malformed) { return new(malformed, null); }
+                try { result = new(new ParsedReply(this, payload, headers), result.Owner); }
+                catch (SharpLinkException error)
+                {
+                    // The peer already executed this attempt. Publish a reply
+                    // so the caller closes retry before observing local failure.
+                    // Leave the original array or pool lease with the reader.
+                    return new(new ParsedReply(this, default, headers, error), null);
+                }
+            }
+        }
+        result.Owner?.Retain();
+        return result;
     }
 
     private sealed partial class PeerCall : WireCall, IRpcClientStreamSink, IRpcGeneratedServerBridge,
@@ -249,10 +311,11 @@ public sealed partial class PeerSession
                 throw PeerFrame.Protocol();
             }
             if (Token.IsCancellationRequested && !Result.Task.IsCompleted) CancelResult(_stop);
-            result.Owner?.Retain();
+            if (Result.Task.IsCompleted) return;
+            result = _session.RetainReply(result);
             if (!Result.TrySetResult(result))
             {
-                result.Owner?.Dispose();
+                result.Dispose();
                 return;
             }
             _ = StopUpload();

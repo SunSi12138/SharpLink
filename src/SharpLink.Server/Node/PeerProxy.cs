@@ -257,7 +257,7 @@ public sealed partial class PeerSession
         if (call is PeerCall peer)
         {
             if (!peer.Result.Task.IsCompleted) peer.Result.TrySetCanceled(call.Token);
-            if (peer.Result.Task.IsCompletedSuccessfully) peer.Result.Task.Result.Owner?.Dispose();
+            if (peer.Result.Task.IsCompletedSuccessfully) peer.Result.Task.Result.Dispose();
         }
         // A valid response can arrive while the request flush is still
         // pending. Retain the physical slot until its receipt settles even
@@ -333,9 +333,8 @@ public sealed partial class PeerSession
     private DecodedPayload DecodeReply(ReceivedReply reply, SharpLinkMetadata? metadata, CancellationToken token,
         RpcFailureTrace? progress)
     {
-        var bytes = reply.Bytes;
-        var response = PeerFrame.ReadResult(bytes, out _, metadata?.Observation, progress: progress);
-        var decoded = DecodeBusiness(response, token);
+        var response = reply.Read(metadata?.Observation, progress);
+        var decoded = DecodeBusiness(response, token, reply.Input);
         if (reply.Owner == null || decoded.Owner != null) return decoded;
         reply.Owner.Retain();
         return new(decoded.Bytes, reply.Owner);
@@ -438,11 +437,11 @@ public sealed partial class PeerSession
                 {
                     // Only the explicit pre-execution marker permits replay.
                     // Even on the last attempt it matters for a prior lost reply.
-                    refused = (retry || uncertain != null) && PeerFrame.IsAdmissionRefusal(reply.Bytes.Span);
+                    refused = (retry || uncertain != null) && reply.IsAdmissionRefusal;
                     retry = retry && refused;
                     decoded = session.DecodeReply(reply, metadata, call.Token, progress);
                 }
-                finally { if (call is UnaryCall) reply.Owner?.Dispose(); }
+                finally { if (call is UnaryCall) reply.Dispose(); }
             }
             catch (Exception error)
             {
@@ -619,9 +618,9 @@ public sealed partial class PeerSession
                         var result = await call.Result.Task.ConfigureAwait(false);
                         completed = true;
                         progress?.Stage(RpcFailureStage.Decode);
-                        var tail = PeerFrame.ReadResult(result.Bytes, out _, metadata?.Observation, trailers: true, progress: progress);
+                        var tail = result.Read(metadata?.Observation, progress, trailers: true);
                         call.ValidateOutputEnd();
-                        using var decoded = DecodeBusiness(tail, call.Token);
+                        using var decoded = DecodeBusiness(tail, call.Token, result.Input);
                         if (!decoded.Bytes.IsEmpty) throw PeerFrame.Protocol();
                         progress?.Reply(null, admission: false);
                         break;

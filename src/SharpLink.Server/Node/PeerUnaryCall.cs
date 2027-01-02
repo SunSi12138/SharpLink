@@ -147,8 +147,7 @@ public sealed partial class PeerSession
             if (!TryClaim()) return;
             // The reader still owns the original reference. Only the winning
             // reply transfers a second one to the single InvokeAsync waiter.
-            result.Owner?.Retain();
-            _reply.SetResult(result);
+            _reply.SetResult(_session.RetainReply(result));
         }
 
         internal override void Receive(PeerFrame frame) => throw PeerFrame.Protocol();

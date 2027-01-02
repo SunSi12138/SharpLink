@@ -64,24 +64,26 @@ public sealed partial class SharpLinkNode
         }
     }
 
-    // A request can wait for admission and an item can wait for its credit
-    // flush. Transfer the input reservation to the decoder without a gap.
-    internal sealed class CompressedInput(SharpLinkNode owner, int bytes) : IDisposable
+    // A request, reply or item can wait before the decoder takes ownership.
+    // A parsed reply embeds this lease to keep just one allocation.
+    internal class CompressedInput : IDisposable
     {
-        private SharpLinkNode? _owner = owner;
+        private SharpLinkNode? _owner;
+        private readonly int _bytes;
+
+        internal CompressedInput(SharpLinkNode owner, int bytes)
+        {
+            if (bytes == 0) return;
+            lock (owner._decodeGate) owner.ChargeCompressed(bytes);
+            _owner = owner;
+            _bytes = bytes;
+        }
 
         public void Dispose()
         {
             var node = Interlocked.Exchange(ref _owner, null);
-            if (node != null) lock (node._decodeGate) node._compressedBytes -= bytes;
+            if (node != null) lock (node._decodeGate) node._compressedBytes -= _bytes;
         }
-    }
-
-    internal CompressedInput RetainCompressed(int bytes)
-    {
-        var input = new CompressedInput(this, bytes);
-        lock (_decodeGate) ChargeCompressed(bytes);
-        return input;
     }
 
     private void ChargeCompressed(int bytes)
@@ -301,11 +303,17 @@ public sealed partial class PeerSession
         return size > 0 && size <= _maxPayload ? size : throw PeerFrame.Protocol();
     }
 
+    private int CompressedSize(ReadOnlyMemory<byte> bytes)
+    {
+        if (_compression == null || bytes.IsEmpty || bytes.Span[0] == 0) return 0;
+        _ = ExpandedSize(bytes.Span);
+        return bytes.Length - 5;
+    }
+
     private SharpLinkNode.CompressedInput? RetainInput(ReadOnlyMemory<byte> bytes)
     {
-        if (_compression == null || bytes.IsEmpty || bytes.Span[0] == 0) return null;
-        _ = ExpandedSize(bytes.Span);
-        return _node.RetainCompressed(bytes.Length - 5);
+        int size = CompressedSize(bytes);
+        return size == 0 ? null : new(_node, size);
     }
 
     private DecodedPayload DecodeBusiness(ReadOnlyMemory<byte> bytes, CancellationToken token,
