@@ -134,6 +134,9 @@ public sealed partial class PeerSession
                 var first = await Task.WhenAny(send, read).ConfigureAwait(false);
                 if (!first.IsCompletedSuccessfully)
                 {
+                    // The handshake is decided. Cancelling and joining the other
+                    // operation still needs the connection, but no handshake permit.
+                    admission.Reject();
                     if (first == send) peer._transport.Input.CancelPendingRead();
                     else peer._transport.Output.CancelPendingFlush();
                     try { await (first == send ? read : send).ConfigureAwait(false); }
