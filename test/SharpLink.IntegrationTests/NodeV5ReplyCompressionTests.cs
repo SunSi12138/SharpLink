@@ -125,6 +125,7 @@ public sealed partial class NodeV5Tests
             await wire.WriteAsync(6, 0, 4, []);
             await wire.WriteAsync(5, 0, 4, reply);
             await ExpectAsync<OperationCanceledException>(() => cancelled.WaitAsync(ct), _ => !ct.IsCancellationRequested);
+            (await wire.ReadAsync(6, 0, 4)).End([]);
             await wire.WriteAsync(14, 1, 2, [43]);
             (await wire.ReadAsync(15, 1, 2)).End([43]);
             Check(node.CompressionSnapshot == default && provider.Decoded == 2 && peer.IsActive,
