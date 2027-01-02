@@ -383,3 +383,30 @@ test('closing a WebSocket interrupts pending RPCs and sends a single close frame
   assert.equal(peer.pending.size, 0);
   assert.deepEqual(writes, [1, 8]);
 });
+
+test('a successful final item can win against cancellation without restarting an input', async () => {
+  for (const tail of [[complete, terminal], [cancelled], [terminal]]) {
+    const { peer, sent, incoming } = streamPeer(control('accepted', { inputCredit: { x: 1 } }),
+      item, control('credit', { slot: 'x', credit: 1 }), control('stop', { slot: 'x' }),
+      ...tail, response(3, 42));
+    const output = peer.stream('IMath.Double', {}, { x: [55, 56] });
+    assert.deepEqual(await output.next(), { value: 110, done: false });
+    if (tail[0] === terminal) await assert.rejects(output.return(), /matching output/);
+    else assert((await output.return()).done);
+    assert.deepEqual(sent.slice(2), [control('item', { slot: 'x', seq: 0, data: 55 }), control('cancel')]);
+    assert.equal(peer.pending.size, 0);
+    assert.equal(peer.streams.size, 0);
+    assert.equal(await peer.call('IQuotes.TotalAsync', [6, 7]), 42);
+    assert.equal(incoming.length, 0);
+  }
+});
+
+test('closing an idle WebSocket drains in-flight notifications before the close acknowledgement', async () => {
+  const notification = { jsonrpc: '2.0', method: 'Client.Accepted', params: { cents: 375 } };
+  const { ws, writes } = closingSocket(response(1, 42), notification, notification);
+  const peer = new RpcClient(ws);
+  assert.equal(await peer.call('IQuotes.TotalAsync', [6, 7]), 42);
+  await Promise.all([ws.close(), ws.close()]);
+  assert.deepEqual(writes, [1, 8]);
+  assert.equal(ws.buffer.length, 0);
+});

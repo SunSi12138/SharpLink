@@ -129,7 +129,39 @@ def exercise_write_failure(event):
     check(peer.streams, {})
 
 
+def exercise_final_item():
+    done = control("complete", slot="$out", count=1)
+    success = dict(jsonrpc="2.0", id=2, result=dict(call="d:1", count=1))
+    cancelled = dict(jsonrpc="2.0", id=2, error=dict(code=-32001, message="Cancelled"))
+    for tail in ([done, success], [cancelled], [success]):
+        incoming = [
+            dict(jsonrpc="2.0", id=1, result=CAPS),
+            control("accepted", inputCredit={"x": 1}),
+            control("item", slot="$out", seq=0, data=110),
+            control("credit", slot="x", credit=1), control("stop", slot="x"),
+            *tail, dict(jsonrpc="2.0", id=3, result=42),
+        ]
+        sent = []
+        peer = RpcClient(SimpleNamespace(send=sent.append, receive=lambda: incoming.pop(0)))
+        output = peer.stream("IMath.Double", {}, {"x": [55, 56]})
+        check(next(output), 110)
+        try:
+            output.close()
+            if tail == [success]:
+                raise AssertionError("Accepted a success without an output completion")
+        except ValueError as error:
+            if tail != [success]:
+                raise
+            check(str(error), "Expected matching output completion and final response")
+        check(sent[2:], [control("item", slot="x", seq=0, data=55), control("cancel")])
+        check(peer.pending, {})
+        check(peer.streams, {})
+        check(peer.call("IQuotes.TotalAsync", [6, 7]), 42)
+        check(incoming, [])
+
+
 if __name__ == "__main__":
+    exercise_final_item()
     exercise_input_failure()
     exercise_mutation("item", lambda inputs: inputs.update(x=[1, OVERSIZED]), BufferError)
     exercise_mutation("item", lambda inputs: inputs["x"].clear(), ValueError, completed=False)
