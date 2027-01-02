@@ -57,8 +57,14 @@ public sealed partial class NodeV5Tests
         [Matrix("stop", "writer", "cancel")] string interruption)
         => CheckPromotionBarrier(reverse, group, phase, interruption, null);
 
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public Task CoordinatedPromotionObservesCancellationBeforeTheCallerCallbackReturns(bool reverse)
+        => CheckPromotionBarrier(reverse, true, "approval", "cancel", null, blockCaller: true);
+
     private static async Task CheckPromotionBarrier(bool reverse, bool group, string phase,
-        string interruption, OfferTimerClock? clock)
+        string interruption, OfferTimerClock? clock, bool blockCaller = false)
     {
         using var journal = new ChangeJournal();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -177,6 +183,9 @@ public sealed partial class NodeV5Tests
                     "The interruption lost the winning publication.");
         }
 
+        using var releaseCaller = new ManualResetEventSlim();
+        CancellationTokenRegistration registration = default;
+        Task cancellation = Task.CompletedTask;
         try
         {
             if (phase == "before") await InterruptAsync();
@@ -193,8 +202,23 @@ public sealed partial class NodeV5Tests
                     CheckRecovery(proposal.OperationId);
                 }
                 Check(!promotion.IsCompleted, "Promotion finished before the blocked control was released.");
-                await InterruptAsync();
-                if (writer)
+                if (blockCaller)
+                {
+                    // Registration is LIFO. Keep the framework callback behind
+                    // application code until the approved proposal is rejected.
+                    var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    registration = caller.Token.Register(() =>
+                    {
+                        entered.SetResult();
+                        releaseCaller.Wait(ct);
+                    });
+                    cancellation = caller.CancelAsync();
+                    await entered.Task.WaitAsync(ct);
+                    Check(caller.IsCancellationRequested && !cancellation.IsCompleted,
+                        "The application callback must still be blocking cancellation delivery.");
+                }
+                else await InterruptAsync();
+                if (writer || blockCaller)
                 {
                     journal.Step("resume", true);
                     barrier.Resume.SetResult(true);
@@ -265,6 +289,9 @@ public sealed partial class NodeV5Tests
         {
             if (!barrier.Resume.Task.IsCompleted) journal.Step("resume", false);
             barrier.Resume.TrySetResult(false);
+            releaseCaller.Set();
+            await cancellation.WaitAsync(ct);
+            await registration.DisposeAsync();
         }
 
         Check(caller.IsCancellationRequested == (interruption == "cancel"), "The wrong token was cancelled.");
