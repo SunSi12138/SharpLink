@@ -30,9 +30,12 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
     private static async Task VerifyDynamicInputDrainAsync(string lifetime, string method, string terminal)
     {
+        var clock = UseRealTimerControl ? null : new SharpLink.UnitTests.Runtime.ManualTimeProvider();
         await using var harness = await DynamicHarness.CreateAsync(
-            sharedMemory: Environment.GetEnvironmentVariable("SHARPLINK_DRAIN_TRANSPORT") == "sharedmemory");
-        var weak = await ExerciseDynamicInputDrainAsync(harness, lifetime, method, terminal)
+            sharedMemory: Environment.GetEnvironmentVariable("SHARPLINK_DRAIN_TRANSPORT") == "sharedmemory",
+            configureServer: clock is null ? null : builder => builder.UseTimeProvider(clock));
+        RecordTimerControl(clock ?? TimeProvider.System);
+        var weak = await ExerciseDynamicInputDrainAsync(harness, lifetime, method, terminal, clock)
             .ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         for (var attempt = 0; attempt < 10 && weak.IsAlive; attempt++)
         {
@@ -60,7 +63,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static async Task<WeakReference> ExerciseDynamicInputDrainAsync(
-        DynamicHarness harness, string lifetime, string method, string terminal)
+        DynamicHarness harness, string lifetime, string method, string terminal,
+        SharpLink.UnitTests.Runtime.ManualTimeProvider? clock)
     {
         using var plugin = PluginBundle.Load($"dynamic-input-drain-{lifetime}-{method}");
         const string serviceProbe = "SharpLink.DynamicPlugin.OneWayDrainService";
@@ -93,21 +97,40 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 catch (OperationCanceledException) when (terminal == "cancel") { }
             }
             var activeStreams = module.RemainingStreams;
+            var grace = TimeSpan.FromSeconds(2);
+            var heldUntilDeadline = true;
+            async Task<T> AwaitRetirementAsync<T>(ValueTask<T> retirement)
+            {
+                if (clock is null)
+                    return await retirement;
+
+                var pending = retirement.AsTask();
+                var due = clock.GetTimestamp() + grace.Ticks;
+                await WaitUntilAsync(() => pending.IsCompleted || clock.HasActiveTimerAt(due));
+                clock.Advance(grace - TimeSpan.FromTicks(1));
+                // Read an early result before asserting so the physical-exit defect keeps its exact marker.
+                heldUntilDeadline = !pending.IsCompleted && !module.ForcedCancellation.IsCancellationRequested &&
+                    module.State == SharpLinkDynamicModuleState.Draining && module.RemainingCalls == 1;
+                clock.Advance(TimeSpan.FromTicks(1));
+                return await pending.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+
             bool released;
             int calls;
             if (terminal == "replace")
             {
                 replacementContext = new DrainReplacementContext(plugin.ContractAssembly);
                 replacement = replacementContext.LoadFromAssemblyPath(plugin.ServiceAssembly.Location);
-                var result = await harness.Server.ReplaceAssemblyAsync(
-                    plugin.ServiceAssembly, replacement, TimeSpan.FromSeconds(2));
+                var result = await AwaitRetirementAsync(harness.Server.ReplaceAssemblyAsync(
+                    plugin.ServiceAssembly, replacement, grace));
                 Ensure(result.Succeeded, $"compatible service replacement: {result.Error}");
                 released = result.ReferencesReleased;
                 calls = result.RemainingCalls;
             }
             else
             {
-                var result = await harness.Server.UnregisterAssemblyAsync(plugin.ServiceAssembly, TimeSpan.FromSeconds(2));
+                var result = await AwaitRetirementAsync(
+                    harness.Server.UnregisterAssemblyAsync(plugin.ServiceAssembly, grace));
                 released = result.ReferencesReleased;
                 calls = result.RemainingCalls;
             }
@@ -121,6 +144,10 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             Ensure(calls == 1, "one invocation owns the service module");
             Ensure(activeStreams == (method == "NotifyAsync" ? 0 : 1),
                 "only calls with stream ownership occupy the module stream census");
+            Ensure(heldUntilDeadline && module.ForcedCancellation.IsCancellationRequested &&
+                   module.State == SharpLinkDynamicModuleState.DrainTimedOut,
+                "the full grace must precede forced retirement while physical input is held");
+            Ensure(decodes == (method == "NotifyAsync" ? 0 : 1), "the decoder remains held through retirement");
         }
         finally
         {
