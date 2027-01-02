@@ -2,13 +2,42 @@ using System.Runtime.CompilerServices;
 
 namespace SharpLink;
 
-internal sealed class NodePipeline(IEnumerable<SharpLinkInterceptorRegistration> registrations, bool outbound)
+internal sealed class NodePipeline
 {
-    private readonly DrainCounter _counter = new(outbound ? new Lock() : null);
+    private readonly DrainCounter _counter;
+    private readonly DeadlineCancellation? _shared;
     private int _references = 1;
-    internal readonly RpcGeneratedUnaryInterceptors? Chain = new SharpLinkInterceptorRegistry(
-        registrations.Select(item => (item ?? throw new ArgumentException("Null interceptor.")).Stage).ToArray(),
-        detachedResults: outbound).Capture();
+    internal readonly RpcGeneratedUnaryInterceptors? Chain;
+
+    internal NodePipeline(IEnumerable<SharpLinkInterceptorRegistration> registrations, bool outbound)
+    {
+        Chain = new SharpLinkInterceptorRegistry(
+            registrations.Select(item => (item ?? throw new ArgumentException("Null interceptor.")).Stage).ToArray(),
+            detachedResults: outbound).Capture();
+        _counter = new(outbound ? new Lock() : null);
+        if (!outbound) return;
+        // Even a call without a matching stage captures this generation. A
+        // common retirement signal covers calls with no caller cancellation.
+        _shared = new(Timeout.InfiniteTimeSpan, TimeProvider.System, default);
+        _counter.TrackBudget(_shared);
+    }
+
+    internal DeadlineCancellation EnterPlain(CancellationToken caller)
+    {
+        if (!caller.CanBeCanceled) return _shared!;
+        // The caller and grace expiry race for one cause. Keep the token used
+        // by framework waits separate from application cancellation callbacks.
+        var source = new DeadlineCancellation(Timeout.InfiniteTimeSpan, TimeProvider.System, caller, separateWait: true);
+        _counter.TrackBudget(source);
+        return source;
+    }
+
+    internal void LeavePlain(DeadlineCancellation? source)
+    {
+        if (source == null || source == _shared) return;
+        _counter.UntrackBudget(source);
+        source.Dispose();
+    }
 
     internal NodePipeline Enter(bool streaming)
     {
@@ -57,6 +86,7 @@ internal sealed class NodePipeline(IEnumerable<SharpLinkInterceptorRegistration>
     {
         if (Interlocked.Decrement(ref _references) != 0) return;
         _counter.Clear();
+        _shared?.Dispose();
         _counter.Completion.TrySetResult();
     }
 }
@@ -238,11 +268,15 @@ internal sealed partial class PeerChannel
         var trace = NodeTelemetry.Begin(false, method);
         Exception? failure = null;
         InterceptorBudget? budget = null;
+        DeadlineCancellation? plain = null;
         try
         {
             if (pipeline.Chain?.AppliesTo(method) != true)
+            {
+                plain = pipeline.EnterPlain(token);
                 return await SendScalarAsync(method, deadline, request, codec, response, streams, metadata,
-                    token, upload, trace).ConfigureAwait(false);
+                    plain.WaitToken, upload, trace, plain: plain).ConfigureAwait(false);
+            }
 
             trace?.Failure?.Stage(RpcFailureStage.Interceptor);
             budget = new(deadline, Node.Clock, token, Node.InterceptorShutdown) { Upload = upload };
@@ -250,14 +284,26 @@ internal sealed partial class PeerChannel
             return await InterceptScalarAsync(method, deadline, request, codec, response, streams, metadata,
                 pipeline, budget, trace).ConfigureAwait(false);
         }
+        catch (OperationCanceledException error) when (plain != null && error.CancellationToken == plain.WaitToken)
+        {
+            throw failure = PlainFailure(plain, error);
+        }
         catch (Exception error) { failure = error; throw; }
         finally
         {
-            trace?.Complete(failure, caller: token, interceptor: budget?.Cancellation);
+            trace?.Complete(failure, caller: token, interceptor: budget?.Cancellation ?? plain);
+            pipeline.LeavePlain(plain);
             if (budget != null) budget.Release(pipeline, method.HasClientStreams, module);
             else if (upload != null) upload.Leave();
             else pipeline.Leave(false);
         }
+    }
+
+    private static Exception PlainFailure(DeadlineCancellation source, OperationCanceledException error)
+    {
+        if (source.StoppedByOwner) return PeerSession.Unavailable();
+        return source.CallerCancellation is { IsCancellationRequested: true } caller
+            ? new OperationCanceledException(caller) : error;
     }
 
     // Keep all closures and interceptor contexts off the unobserved path.
@@ -310,11 +356,12 @@ internal sealed partial class PeerChannel
     private ValueTask<TResponse> SendScalarAsync<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
         RpcDeadline deadline, TRequest value, IRpcCodec<TRequest> codec, IRpcCodec<TResponse>? response,
         TStreams streams, SharpLinkMetadata? headers, CancellationToken token, TrackedInputs? upload,
-        NodeTelemetry.Scope? trace, InterceptorBudget? interceptor = null) where TStreams : struct, IRpcClientStreamWriter
+        NodeTelemetry.Scope? trace, InterceptorBudget? interceptor = null, DeadlineCancellation? plain = null)
+        where TStreams : struct, IRpcClientStreamWriter
     {
         var inputs = upload?.Attach(streams);
         trace?.Failure?.Stage(RpcFailureStage.Encode);
-        var bytes = Serialize(codec, value, allowRetention: response != null, interceptor: interceptor);
+        var bytes = Serialize(codec, value, allowRetention: response != null, interceptor: interceptor) with { Plain = plain };
         if (response != null)
             return InvokeAsync(method, deadline, bytes, response, inputs, headers, token, trace);
         return FinishNotification(NotifyAsync(method, deadline, bytes,
@@ -344,6 +391,7 @@ internal sealed partial class PeerChannel
         Exception? failure = null;
         var completed = false;
         InterceptorBudget? budget = null;
+        DeadlineCancellation? plain = null;
         IAsyncEnumerator<TResponse>? reader = null;
         try
         {
@@ -364,17 +412,26 @@ internal sealed partial class PeerChannel
                     // Without any matching interceptor there is no replacement
                     // stream or late next to guard on every subsequent item.
                     trace?.Failure?.Stage(RpcFailureStage.Encode);
-                    output = await OpenOutputAsync(method, deadline, Serialize(codec, request), response,
-                        upload?.Attach(streams),
-                        metadata, trace, owner, token).ConfigureAwait(false);
+                    plain = pipeline.EnterPlain(token);
+                    var bytes = Serialize(codec, request) with { Plain = plain };
+                    output = await OpenOutputAsync(method, deadline, bytes, response, upload?.Attach(streams),
+                        metadata, trace, owner, plain.WaitToken).ConfigureAwait(false);
                 }
-                reader = output.GetAsyncEnumerator(token);
+                reader = output.GetAsyncEnumerator(plain?.WaitToken ?? token);
+            }
+            catch (OperationCanceledException error) when (plain != null && error.CancellationToken == plain.WaitToken)
+            {
+                throw failure = PlainFailure(plain, error);
             }
             catch (Exception error) { failure = error; throw; }
 
             while (true)
             {
                 try { if (!await reader.MoveNextAsync().ConfigureAwait(false)) break; }
+                catch (OperationCanceledException error) when (plain != null && error.CancellationToken == plain.WaitToken)
+                {
+                    throw failure = PlainFailure(plain, error);
+                }
                 catch (Exception error) { failure = error; throw; }
                 yield return reader.Current;
             }
@@ -383,11 +440,16 @@ internal sealed partial class PeerChannel
         finally
         {
             try { if (reader != null) await reader.DisposeAsync().ConfigureAwait(false); }
+            catch (OperationCanceledException error) when (plain != null && error.CancellationToken == plain.WaitToken)
+            {
+                throw failure = PlainFailure(plain, error);
+            }
             catch (Exception error) { failure = error; throw; }
             finally
             {
                 failure ??= owner.Failure;
-                trace?.Complete(failure, !completed && failure == null, caller: token, interceptor: budget?.Cancellation);
+                trace?.Complete(failure, !completed && failure == null, caller: token, interceptor: budget?.Cancellation ?? plain);
+                pipeline.LeavePlain(plain);
                 if (budget != null) budget.Release(pipeline, true, module);
                 else if (upload != null) upload.Leave();
                 else pipeline.Leave(true);

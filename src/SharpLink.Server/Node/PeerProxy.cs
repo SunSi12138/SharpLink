@@ -30,6 +30,8 @@ public sealed class RpcDeliveryException : SharpLinkException
 internal readonly record struct PeerRequest(byte[] Buffer, bool OwnsPrefix = true, PeerPayload? Tail = null, bool Probe = false,
     InterceptorBudget? Interceptor = null)
 {
+    internal DeadlineCancellation? Plain { get; init; }
+    internal DeadlineCancellation? Budget => Interceptor?.Cancellation ?? Plain;
     internal const int Prefix = 18;
     // Request-only bit in the little-endian metadata count. Admission
     // still requires the publisher's opt-in and the caller's scope.
@@ -454,7 +456,7 @@ public sealed partial class PeerSession
             {
                 progress?.FinishAttempt(failure);
                 attempt?.Complete(failure, submitted: call?.Submitted == true, caller: token, progress: progress,
-                    interceptor: request.Interceptor?.Cancellation);
+                    interceptor: request.Budget);
                 if (call != null)
                 {
                     request.Interceptor?.ForgetAttempt(call);
@@ -500,7 +502,7 @@ public sealed partial class PeerSession
         {
             owner.ObserveOutput(null);
             progress?.FinishAttempt(error);
-            attempt?.Complete(error, caller: token, progress: progress, interceptor: request.Interceptor?.Cancellation);
+            attempt?.Complete(error, caller: token, progress: progress, interceptor: request.Budget);
             if (request.Interceptor != null) logical?.Failure?.NextFailed(error);
             throw;
         }
@@ -552,7 +554,7 @@ public sealed partial class PeerSession
             failure ??= owner.Failure;
             progress?.FinishAttempt(failure);
             attempt?.Complete(failure, abandoned: failure == null && !completed, submitted: call.Submitted,
-                caller: token, progress: progress, interceptor: request.Interceptor?.Cancellation);
+                caller: token, progress: progress, interceptor: request.Budget);
             if (request.Interceptor != null && logical?.Failure is { } failureTrace)
             {
                 if (failure == null) failureTrace.Stage(RpcFailureStage.Interceptor);
