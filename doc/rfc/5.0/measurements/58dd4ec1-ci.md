@@ -23,10 +23,31 @@ Windows 与本机同一例 `StreamWithoutFirstCreditReleasesTheOnlyPermitAtItsDe
 
 - PR 完整集成 2,227 项。Node、网关、Emit 和独立原生互读的报告依次有 617、135、4、1 项，存在重叠。macOS 和 Ubuntu 的独立编解码消费者分别完成 8 轮互读，每轮 23 组向量。
 - .NET 10、11 各以同批四个包运行 A → B → 恢复 A。每个框架核对 58 条记录、24 次成功调用、4 次断开期间的拒绝、4 次旧固定代理拒绝、16 个本地会话标识和 6 个进程正常退出。StopAsync 后的会话计数在两个框架均为 `2,0,0,0,0,0`，DisposeAsync 后全部归零。
-- 两个框架在 Windows 和 Ubuntu 上各通过 14 项实包 QUIC 验证。Ubuntu 分别重放 TCP/TLS、共享 QUIC、独占 QUIC 的回环和 netem 原始数据。回环内核丢包均为 0。按上述顺序，10 ms 延迟及 0.5% 丢包条件下，.NET 10 的稳态内核丢包为 15、5、29，.NET 11 为 20、9、41。
+- 在 Windows 和 Ubuntu 的 .NET 10、11 四个环境中，每个环境各核对 14 条载体记录及 QUIC 成功标记。[项目引用测试](../../../../test/SharpLink.QuicTests/SharpLink.QuicTests.csproj)覆盖 TCP、TLS、QUIC、Unix 域套接字、命名管道、匿名管道和共享内存，每个载体均有进程内与独立进程两种模式。两平台的实包 QUIC 回显由[独立消费者](../../../../eng/verify-v5-consumers.py)另行执行。Ubuntu 分别重放 TCP/TLS、共享 QUIC、独占 QUIC 的回环和 netem 原始数据。回环内核丢包均为 0。按上述顺序，10 ms 延迟及 0.5% 丢包条件下，.NET 10 的稳态内核丢包为 15、5、29，.NET 11 为 20、9、41。
 - 分支头的本机构建使用 SDK 11.0.101，两个目标框架分别导出完整公开 API，逐文件比对 `eng/public-api/5.0.0` 没有差异。
 
 [桌面编解码运行 53159440033](https://github.com/SunSi12138/SharpLink/actions/runs/53159440033) 在 Linux、Windows、macOS 的 x64 和 ARM64 六个环境各重放 928 格，包含 896 个分段和 32 个逐字节用例。未将字节不同的表示重标为相同。
+
+### 本机库包、工具包与独立端点回退
+
+使用分支头 `58dd4ec1`、Linux x64 和 SDK 11.0.101。与上面的 PR 临时合并作业分开核算。本机记录没有工作流 ID 和尝试号。
+
+- 同一份库包目录内有 12 个库包和 12 个符号包。两个目标框架均通过精确 API 和转发类型核对。验收工具的 51 个自测通过。库包与符号摘要清单的 SHA-256 为 `37ffbf56d178370f8e745ec543fb615ad0fd3a1b1a5f115640e175c4bac6840c`。
+- 实际安装的 `SharpLink.Cli.5.0.0.nupkg` 的 SHA-256 为 `cedc35c74f47b38fa3c26e8323c69314867978c9055a82a8f468c1e38aa136ad`。离线验证通过。空镜像、缺包、摘要不符、提交或版本错误、重复操作、中断恢复和冲突等演练覆盖全部 25 个归档。演练使用本地未签名镜像，记录中 `releaseEvidence=false`。
+- 两个框架各完成 13 组独立消费者检查，含实包 QUIC。SchemaModes 及 CLI 在线调用均通过。两次静态生成的 Schema 摘要都是 `898524685c2d0a1286197cda210037d381d8266ab689d2d42c6ff0b1414e3fac`。逐项检查了 64 位整数与字节、四种流式调用、唯一终态、错误输出隔离、超时和取消。输入错误、不可用、未知方法、调用错误、超时、取消的退出码依次为 2、3、4、5、6、130。
+- 每个框架分别用 4 个同批库包独立构建两组端点，执行 A → B → 恢复 A。逐一复核 12 步构建、58 条事件、24 次成功调用、4 次断开期间拒绝、4 次旧固定代理拒绝、16 个本地会话标识和 6 个进程正常退出。StopAsync 与异步处置完成后的观测点分开记录。
+
+| 框架 | StopAsync 后会话数 | DisposeAsync 后会话数 | 回执 SHA-256 |
+|---|---|---|---|
+| .NET 10 | `2,0,0,0,0,0` | `0,0,0,0,0,0` | `5a4a2722ae1603ab4edab003837a88c28a45968daa67612d65981e767530a4df` |
+| .NET 11 | `2,0,0,0,1,0` | `0,0,0,0,0,0` | `9930a802c80e41e6fbe1bf8ec5f076103869cf5e17c24ef5736281a6eaf0cce1` |
+
+本机留存的 `SharpLink-local-package-58dd4ec15e.tar.gz` 含 122 个文件及清单，归档 SHA-256 为 `5e5262baa5cfda88c4d50475770974316e83d60240f8cb77f7adfd3241a1ec9b`。解压后运行 `sha256sum -c evidence-58dd4ec1/pack-local.sha256` 复核内容。用下列命令重新读取回执、部署归档及本机库包。
+
+```bash
+python3 -B check_rollout209.py rollout-58dd4ec15e-a release-58dd4ec15e/artifacts/nuget \
+  --commit 58dd4ec15e7e2e990ed4c563983a0ac32f68c637
+```
 
 ## 移动端
 
