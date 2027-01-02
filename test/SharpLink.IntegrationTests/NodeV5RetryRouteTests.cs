@@ -224,6 +224,8 @@ public sealed partial class NodeV5Tests
     [Arguments("bind-timeout")]
     [Arguments("call-timeout")]
     [Arguments("cancel")]
+    [Arguments("remote-admission")]
+    [Arguments("remote-ok")]
     [Arguments("short-bind")]
     [Arguments("short-metadata")]
     [Arguments("invalid-key")]
@@ -259,7 +261,8 @@ public sealed partial class NodeV5Tests
         using var samples = new FailureSamples();
         // 240 bytes fit the negotiated body on their own but exceed it
         // together with the request prefix. 1024 fails before queueing.
-        var pending = proxy.Read(new byte[scenario == "queue" ? 240 : 1024], caller.Token).AsTask();
+        var remote = scenario is "remote-admission" or "remote-ok";
+        var pending = proxy.Read(new byte[remote ? 1 : scenario == "queue" ? 240 : 1024], caller.Token).AsTask();
         await first.GrantAsync(0, 1, contract, 0x1000001);
         await first.ReadAsync(4, 0, 1);
         peer.Abort();
@@ -301,6 +304,28 @@ public sealed partial class NodeV5Tests
                 alternateStage: "Write");
             CheckFailureEvent(samples.Calls[1], SharpLinkErrorCode.ProtocolViolation, "Prepare", "framework", false,
                 number: 0, submitted: false);
+            return;
+        }
+        if (remote)
+        {
+            await second.GrantAsync(0, 1, contract, 0x1000001);
+            await second.ReadAsync(4, 0, 1);
+            if (scenario == "remote-ok")
+            {
+                await second.WriteAsync(5, 0, 1, [.. new byte[8], .. I32(42)]);
+                Check(await pending.WaitAsync(ct) == 42 && samples.Attempts.Length == 2 &&
+                    !samples.Calls.Single().Events.Any(e => e.Name == "rpc.failure"),
+                    "The first disconnect replaced the definitive successful retry.");
+                return;
+            }
+            // An explicit admission refusal only proves the second attempt did not execute.
+            await second.WriteAsync(5, 0, 1, [9, 0, 0, 0, 5, 0, 0, 0, 1]);
+            await ExpectAsync<RpcDeliveryException>(() => pending.WaitAsync(ct), e => e.OutcomeUnknown);
+            CheckFailureEvent(samples.Calls.Single(), SharpLinkErrorCode.Unavailable, "AwaitReply", "transport", true,
+                alternateStage: "Write");
+            Check(samples.Attempts.Length == 2, "A rejected replay lost an attempt.");
+            CheckFailureEvent(samples.Attempts[1], SharpLinkErrorCode.ResourceExhausted, "Admission", "remote", false,
+                SharpLinkErrorDetails.ResourceExhausted.AdmissionRate, number: 2);
             return;
         }
         if (scenario is "queue" or "encode")

@@ -9,7 +9,7 @@ public sealed partial class NodeV5Tests
 {
     // Model a timer thread that runs the first retry callback late. Keep
     // request, control and logical deadlines on the same monotonic clock.
-    private class LateBackoffClock(int delayMs) : TimeProvider
+    private class LateBackoffClock(int delayMs, int setupMs = 0) : TimeProvider
     {
         private readonly ManualTimeProvider _clock = new();
         internal readonly TaskCompletionSource BackoffArmed = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -18,10 +18,13 @@ public sealed partial class NodeV5Tests
         public override DateTimeOffset GetUtcNow() => _clock.GetUtcNow();
         internal void Advance(int ms) => _clock.Advance(TimeSpan.FromMilliseconds(ms));
 
+        internal bool HasTimerAt(int ms) => _clock.HasActiveTimerAt(TimeSpan.FromMilliseconds(ms).Ticks);
+
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {
             if (dueTime != TimeSpan.FromMilliseconds(10) || period != Timeout.InfiniteTimeSpan)
                 return _clock.CreateTimer(callback, state, dueTime, period);
+            if (setupMs != 0) Advance(setupMs);
             var timer = _clock.CreateTimer(callback, state, TimeSpan.FromMilliseconds(delayMs), period);
             BackoffArmed.TrySetResult();
             return timer;
@@ -120,11 +123,18 @@ public sealed partial class NodeV5Tests
     [NotInParallel]
     [Arguments(29)]
     [Arguments(30)]
-    public async Task BindingAdmissionAndLateBackoffShareOneHundredMilliseconds(int backoffMs)
+    public Task BindingAdmissionAndLateBackoffShareOneHundredMilliseconds(int backoffMs)
+        => CheckBackoffDeadlineAsync(backoffMs, setupMs: 0);
+
+    [Test, NotInParallel]
+    public Task BackoffTimerRegistrationCannotExtendTheLogicalDeadline()
+        => CheckBackoffDeadlineAsync(30, setupMs: 25);
+
+    private static async Task CheckBackoffDeadlineAsync(int backoffMs, int setupMs)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
-        var clock = new LateBackoffClock(backoffMs);
+        var clock = new LateBackoffClock(setupMs == 0 ? backoffMs : 10, setupMs);
         var requests = new Pipe();
         var replies = new Pipe();
         await using var remote = new DrainPipe(replies, requests);
@@ -168,15 +178,19 @@ public sealed partial class NodeV5Tests
         await clock.BackoffArmed.Task.WaitAsync(ct);
         CheckFailureEvent(samples.Attempts.Single(), SharpLinkErrorCode.ResourceExhausted,
             "Admission", "remote", false, SharpLinkErrorDetails.ResourceExhausted.AdmissionRate);
-        clock.Advance(backoffMs - 1);
+        // The delayed factory registers the retry tick at t=105. Stop at the
+        // original t=100 cutoff and never let that later tick wake the caller.
+        if (setupMs != 0) Check(clock.HasTimerAt(105), "The late retry timer did not register.");
+        clock.Advance(backoffMs - setupMs - 1);
         Check(!pending.IsCompleted && records.SequenceEqual(["rpc.attempts/1/capacity/submitted"]),
             "An attempt escaped the retry wait or completed the logical call early.");
         clock.Advance(1);
 
         if (backoffMs == 30)
         {
-            await ExpectAsync<SharpLinkException>(() => pending.WaitAsync(ct),
+            await ExpectAsync<SharpLinkException>(() => pending.WaitAsync(TimeSpan.FromSeconds(5), ct),
                 error => error.Code == SharpLinkErrorCode.DeadlineExceeded);
+            Check(!clock.HasTimerAt(105), "The retry kept its timer after expiry.");
             Check(records.SequenceEqual(["rpc.attempts/1/capacity/submitted", "rpc.calls/1/deadline/"]),
                 "A retry was started at expiry or logical completion was recorded twice.");
             CheckFailureEvent(samples.Calls.Single(), SharpLinkErrorCode.DeadlineExceeded, "Backoff", "deadline", false);
