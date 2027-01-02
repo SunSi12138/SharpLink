@@ -58,6 +58,7 @@ public sealed partial class NodeV5Tests
                 RecordModuleUsage("writerA", imported.Usage);
                 Check(imported.Assets != old && imported.ReferenceCount == 1, "Reimport revived the old graph.");
             }
+            else journal.Step("writerA", new { original.ReferenceCount });
 
             journal.Step("interrupt", new { interruption, call.IsCompleted });
             if (interruption == "writer") other = await node.ImportModuleAsync(contracts, ct);
@@ -82,6 +83,8 @@ public sealed partial class NodeV5Tests
             if (live.Length != 0)
             {
                 current = live[0].Assets!;
+                journal.Step("ownership", new { replaced = current != old,
+                    shared = live.All(m => m.Assets == current), holders = live.Length });
                 Check(current != old && live.All(m => m.Assets == current && m.ReferenceCount == live.Length),
                     "Imports redirected or lost the current owner.");
                 CheckModuleGraph(current, live.Length);
@@ -90,7 +93,10 @@ public sealed partial class NodeV5Tests
             if (disposing == null)
             {
                 await ExpectAsync<SharpLinkException>(() => Call(proxy, 3), e => e.Code == SharpLinkErrorCode.RouteRetired);
-                Check(await Call(ModuleProxy(peer, contract), 3).WaitAsync(ct) == 6 && !call.IsCompleted,
+                var value = await Call(ModuleProxy(peer, contract), 3).WaitAsync(ct);
+                var oldCompleted = call.IsCompleted;
+                journal.Step("newProxy", new { value, oldCompleted });
+                Check(value == 6 && !oldCompleted,
                     "A new proxy lost its graph or released the old call.");
             }
             RecordModuleUsage("held", old.Usage);
@@ -106,7 +112,9 @@ public sealed partial class NodeV5Tests
 
         if (disposing == null)
         {
-            Check(await call.WaitAsync(ct) == 42, "The original proxy lost its result.");
+            var value = await call.WaitAsync(ct);
+            journal.Step("oldProxy", value);
+            Check(value == 42, "The original proxy lost its result.");
             CheckModuleGraph(old, 0);
             CheckModuleGraph(current!, imported != null && other != null ? 2 : 1);
         }

@@ -62,7 +62,9 @@ public sealed partial class NodeV5Tests
             resume.TrySetResult();
         }
 
-        Check(await result.WaitAsync(ct) == 42, "The old unary call lost its result.");
+        var unaryResult = await result.WaitAsync(ct);
+        journal.Step("unaryResult", unaryResult);
+        Check(unaryResult == 42, "The old unary call lost its result.");
         await unary.DisposeAsync();
         CheckHeld(1, 1);
         if (stop == null) await ProbeLimitAsync(1, 1);
@@ -75,6 +77,7 @@ public sealed partial class NodeV5Tests
         else
         {
             await stop.WaitAsync(ct);
+            journal.Receipt("stopReleased", service.LastChange);
             CheckSingleRelease(service.LastChange);
             Check(counter.Released == 1, "Stop did not release the singleton once.");
         }

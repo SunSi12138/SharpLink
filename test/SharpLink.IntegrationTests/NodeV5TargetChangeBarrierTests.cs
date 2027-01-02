@@ -185,6 +185,7 @@ public sealed partial class NodeV5Tests
             else if (withdraw)
             {
                 winner = target.RemoveAsync(stamp, ct).GetAwaiter().GetResult();
+                journal.Step("writerB", new { winner.OperationId, winner.RevisionStamp });
                 successor = node.CreateTargetAsync("owner", new([]), ct).GetAwaiter().GetResult();
             }
             else
@@ -192,6 +193,7 @@ public sealed partial class NodeV5Tests
                 var other = target.ReplaceAsync(new([]), Timeout.InfiniteTimeSpan, stamp, ct);
                 Check(other.IsCompletedSuccessfully, "An empty replacement needed asynchronous warm-up.");
                 winner = other.GetAwaiter().GetResult();
+                journal.Step("writerB", new { winner.OperationId, winner.RevisionStamp });
             }
         }
 
@@ -203,6 +205,7 @@ public sealed partial class NodeV5Tests
             if (publication.Removes && publication.Implicit && race != "cancel")
             {
                 var joined = await write.PublishAsync();
+                journal.Step("writerA", new { joined.OperationId, reused = ReferenceEquals(joined, target.Removed) });
                 Check(ReferenceEquals(joined, target.Removed), "Implicit removal lost the earlier withdrawal.");
             }
             else await Reject();
@@ -211,7 +214,7 @@ public sealed partial class NodeV5Tests
         else await copy.InterruptAsync(Reject, Interrupt);
         await stop.WaitAsync(ct);
         journal.Step("preparation", new { copy.Copies, publication.Resolutions, target.SourceRevision,
-            caller.IsCancellationRequested, node.State });
+            caller.IsCancellationRequested, node.State, sameSnapshot = original == target.Current });
 
         Check(copy.Copies == (!before && !publication.Removes ? 1 : 0) &&
             publication.Resolutions == (!before && publication.Refreshes ? 1 : 0) && target.SourceRevision == -1,

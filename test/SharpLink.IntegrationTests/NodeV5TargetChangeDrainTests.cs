@@ -139,9 +139,13 @@ public sealed partial class NodeV5Tests
         void Interrupt()
         {
             Check(target.Revision == (follows ? 2 : 1), "Interruption ran at the wrong withdrawal phase.");
-            journal.Step("interrupt", new { phase, race });
+            journal.Step("interrupt", new { phase, race, target.Revision });
             if (race == "stop") stop = node.StopAsync(TimeSpan.Zero, ct);
-            else if (!follows) competing = target.RemoveAsync(stamp, ct).GetAwaiter().GetResult();
+            else if (!follows)
+            {
+                competing = target.RemoveAsync(stamp, ct).GetAwaiter().GetResult();
+                journal.Receipt("writerB", competing);
+            }
             else
             {
                 var stale = target.TryRemoveAsync(stamp, ct).GetAwaiter().GetResult();
@@ -157,11 +161,12 @@ public sealed partial class NodeV5Tests
         try
         {
             if (phase == "before") Interrupt();
+            journal.Step("disposeRequested");
             disposal = phase == "prepared" ? AtNodeChangeGate(node, target.DisposeAsync, Interrupt) : target.DisposeAsync();
+            journal.Step("disposeReturned", new { disposal.IsCompleted });
             if (phase == "published") Interrupt();
             receipt = await target.RemoveAsync(stamp with { Revision = 2 }, ct);
             journal.Receipt("withdrawal", receipt);
-            if (competing != null) journal.Receipt("writerB", competing);
             CheckTargetReceipt(node, receipt, stamp with { Revision = 2 });
             if (phase == "drain")
             {
@@ -179,12 +184,14 @@ public sealed partial class NodeV5Tests
         }
         finally { tail.Release(); }
 
-        await Task.WhenAll(disposal.AsTask(), joined).WaitAsync(ct);
+        var first = disposal.AsTask();
+        await Task.WhenAll(first, joined).WaitAsync(ct);
         await tail.CheckReleasedAsync(receipt);
         CheckTargetReceipt(node, receipt, stamp with { Revision = 2 });
         Check(target.Revision == 2 && target.SourceRevision == -1 && !node.TryGetTarget("owner", out _),
             "A late resolver or disposer created a second publication.");
-        journal.Step("disposed", new { joined.IsCompletedSuccessfully, target.SourceRevision });
+        journal.Step("disposed", new { first = first.IsCompletedSuccessfully, joined.IsCompletedSuccessfully,
+            target.SourceRevision });
         journal.Stamp("after", target.RevisionStamp);
     }
 }

@@ -32,8 +32,9 @@ public sealed partial class NodeV5Tests
             }
             else
             {
-                Check(module.DisposeAsync().AsTask().IsCompletedSuccessfully, "Repeat disposal did not finish.");
-                journal.Step("writerB");
+                var completed = module.DisposeAsync().AsTask().IsCompletedSuccessfully;
+                journal.Step("writerB", new { completed, detached = module.Assets == null });
+                Check(completed, "Repeat disposal did not finish.");
                 CheckModuleOwners(node, sibling);
                 CheckModuleGraph(graph, phase == "committed" ? 2 : 1);
             }
@@ -61,7 +62,9 @@ public sealed partial class NodeV5Tests
                     CheckModuleOwners(node, sibling);
                     CheckModuleGraph(graph, 2);
                     Interrupt();
-                    Check(!pending!.IsCompleted, "Disposal returned before returning its import.");
+                    var completed = pending!.IsCompleted;
+                    journal.Step("returnBlocked", new { completed });
+                    Check(!completed, "Disposal returned before returning its import.");
                 });
             await pending!.WaitAsync(ct);
         }
