@@ -1,0 +1,204 @@
+using System.IO.Pipelines;
+
+namespace SharpLink.IntegrationTests;
+
+public sealed partial class NodeV5Tests
+{
+    private sealed class CoordinationBarrier(string phase, byte initiator, CancellationToken guard)
+    {
+        internal CoordinationSide Responder = null!;
+        internal readonly TaskCompletionSource<RpcPromotionOffer> Proposal = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Publishing = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource<bool> Resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal async ValueTask<RpcRollout?> ApproveAsync(PeerSession peer, RpcPromotionOffer offer, CancellationToken token)
+        {
+            Check(!NodeChangeGate(Responder.Node).IsHeldByCurrentThread, "The approval ran under the node lock.");
+            Proposal.SetResult(offer);
+            if (phase == "approval") await Resume.Task.WaitAsync(guard);
+            return Responder.Rollout;
+        }
+
+        // Operation 11 carries the approved target after the initiator's commit.
+        // Keep it off the wire until the test lets it through. On cancellation or
+        // stop the logical result must be delivered even with this flush outstanding.
+        internal async ValueTask<FlushResult> WriteAsync(byte direction, PipeWriter writer,
+            ReadOnlyMemory<byte> batch, CancellationToken token)
+        {
+            if (phase == "published" && direction == initiator)
+            {
+                for (var bytes = batch.Span; !bytes.IsEmpty;)
+                {
+                    int size = BinaryPrimitives.ReadInt32LittleEndian(bytes[4..]);
+                    if (bytes[1] == (byte)PeerOp.Control && bytes[2] == initiator &&
+                        BinaryPrimitives.ReadUInt16LittleEndian(bytes[16..]) == 11)
+                    {
+                        Publishing.SetResult();
+                        break;
+                    }
+                    bytes = bytes[(16 + size)..];
+                }
+                if (Publishing.Task.IsCompleted && !await Resume.Task.WaitAsync(guard))
+                    return new FlushResult(true, false);
+            }
+            return await writer.WriteAsync(batch, token);
+        }
+    }
+
+    [Test, MatrixDataSource]
+    public async Task CoordinatedPromotionAtPublicationBarrier([Matrix(false, true)] bool reverse,
+        [Matrix(false, true)] bool group, [Matrix("before", "approval", "published", "draining")] string phase,
+        [Matrix("stop", "writer", "cancel")] string interruption)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var caller = new CancellationTokenSource();
+        var ct = guard.Token;
+        var barrier = new CoordinationBarrier(phase, (byte)(reverse ? 1 : 0), ct);
+        var wire = new RecoveryWire { WriteBatch = barrier.WriteAsync };
+        var verifier = SharpLinkAuthenticator.CreateServer((_, _) => ValueTask.FromResult(
+            SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("peer", "shop", ["deploy"]))));
+        SharpLinkNodeBuilder BuildSide(RolloutManifest manifest) => SharpLinkNode.CreateBuilder()
+            .Gateway("api").AllowAnonymous("api").AllowDiscovery("api").UseGeneratedManifests([manifest]);
+        var listener = new RolloutManifest();
+        var dialer = new RolloutManifest();
+        var serverBuilder = BuildSide(listener).Listen("peer", _ => ValueTask.FromResult<IServerTransportListener>(wire))
+            .Authenticate("peer", verifier)
+            .OnPeerConnected(peer => { wire.Accepted.Writer.TryWrite(peer); return default; });
+        var clientBuilder = BuildSide(dialer).Dial("peer", () => wire).Authenticate("peer", verifier);
+        (reverse ? clientBuilder : serverBuilder).AllowCoordinatedPromotion("peer", barrier.ApproveAsync);
+        await using var server = serverBuilder.Build();
+        await using var client = clientBuilder.Build();
+        await using var service = await CoordinationSide.StageAsync(server, listener, group, ct);
+        await using var callback = await CoordinationSide.StageAsync(client, dialer, group, ct);
+        var local = reverse ? service : callback;
+        var remote = reverse ? callback : service;
+        barrier.Responder = remote;
+        await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
+        await using var outgoing = await client.OpenSessionAsync("peer", ct);
+        await using var incoming = await wire.Accepted.Reader.ReadAsync(ct);
+        var session = reverse ? incoming : outgoing;
+        await local.HoldAsync(ct);
+        await remote.HoldAsync(ct);
+
+        var early = phase is "before" or "approval";
+        var stopped = interruption == "stop";
+        var writer = interruption == "writer";
+        var both = phase == "draining" || phase == "published" && writer;
+        const CoordinationOutcome staged = CoordinationOutcome.Staged;
+        const CoordinationOutcome promoted = CoordinationOutcome.Promoted;
+        var outcome = early ? staged : promoted;
+        ChangeReceipt? change = null;
+        ChangeReceipt? other = null;
+        RpcPromotionResult? result = null;
+
+        void CheckRecovery(Guid operation)
+        {
+            var pending = local.Node.PendingRecovery(session).Single();
+            local.CheckInventory(pending.Local, operation);
+            remote.CheckInventory(pending.Remote, operation);
+        }
+
+        async Task InterruptAsync()
+        {
+            var current = local.CheckDirectory(outcome);
+            remote.CheckDirectory(phase == "draining" ? promoted : staged);
+            if (!early) change = current;
+            switch (interruption)
+            {
+                case "stop":
+                    await local.Node.StopAsync(TimeSpan.Zero, ct);
+                    Check(!session.IsActive && local.Node.State == NodeState.Stopped, "Stop left coordination open.");
+                    local.CheckDirectory(outcome, removed: true);
+                    break;
+                case "cancel":
+                    caller.Cancel();
+                    break;
+                case "writer" when phase == "before":
+                    // There is no explicit revision argument. End this very
+                    // rollout first, so A enters with a detached handle.
+                    change = await local.Rollout.DiscardAsync(local.Stamp, ct);
+                    outcome = CoordinationOutcome.Discarded;
+                    break;
+                case "writer" when phase == "approval":
+                    change = await local.Rollout.SetWeightAsync(100, local.Stamp, ct);
+                    outcome = CoordinationOutcome.Weighted;
+                    break;
+                case "writer":
+                    var rejected = await local.Rollout.TryDiscardAsync(local.Stamp, ct);
+                    Check(!rejected.Succeeded && rejected.Value == null && rejected.Code == RpcChangeCode.Conflict,
+                        "A writer on the proposed revision superseded the promotion.");
+                    break;
+            }
+            if (!stopped)
+                Check(ReferenceEquals(local.CheckDirectory(outcome), change ?? current),
+                    "The interruption lost the winning publication.");
+        }
+
+        try
+        {
+            if (phase == "before") await InterruptAsync();
+            var promotion = session.PromoteTogetherAsync(local.Rollout, caller.Token).AsTask().WaitAsync(ct);
+            if (phase is "approval" or "published")
+            {
+                var proposal = await barrier.Proposal.Task.WaitAsync(ct);
+                local.CheckOffer(proposal);
+                if (phase == "published")
+                {
+                    await barrier.Publishing.Task.WaitAsync(ct);
+                    CheckRecovery(proposal.OperationId);
+                }
+                Check(!promotion.IsCompleted, "Promotion finished before the blocked control was released.");
+                await InterruptAsync();
+                if (writer) barrier.Resume.SetResult(true);
+            }
+
+            if (early)
+            {
+                if (writer)
+                    await ExpectAsync<RpcChangeException>(() => promotion, e => e.Code == RpcChangeCode.Conflict);
+                else if (stopped)
+                    await ExpectAsync<SharpLinkException>(() => promotion, e => e.Code == SharpLinkErrorCode.Unavailable);
+                else
+                    await ExpectAsync<OperationCanceledException>(() => promotion,
+                        e => e.CancellationToken == caller.Token && caller.IsCancellationRequested);
+                Check(barrier.Proposal.Task.IsCompleted == (phase == "approval") &&
+                    session.IsActive == (phase == "before" && !stopped), "Unexpected approval or session state.");
+            }
+            else
+            {
+                result = await promotion;
+                var proposal = await barrier.Proposal.Task.WaitAsync(ct);
+                local.CheckOffer(proposal);
+                remote.CheckOffer(result.Remote);
+                Check(result.OperationId == proposal.OperationId && result.OperationId == result.Remote.OperationId &&
+                    result.OperationId != result.Local.OperationId && result.PeerReady == both &&
+                    (both ? result.RecoveryError == null : result.RecoveryError == SharpLinkErrorCode.Unavailable),
+                    "The coordinator lost its operation, recovery status or remote target.");
+                if (both)
+                {
+                    other = remote.CheckDirectory(promoted);
+                    Check(session.IsActive && result.Local.OperationId != other.OperationId &&
+                        await outgoing.GetProxy<INodeV5Counter>().Add(40, ct) == 42 &&
+                        await incoming.GetProxy<INodeV5Counter>().Add(40, ct) == 42,
+                        "The peer confirmed without publishing both candidates.");
+                    // A reply can precede the server's lease return. Only the
+                    // two deliberately held calls may remain at withdrawal.
+                    while (server.AdmissionSnapshot.Active > 2 || client.AdmissionSnapshot.Active > 2)
+                        await Task.Delay(1, ct);
+                }
+                else Check(!session.IsActive, "An unreconciled session remained active.");
+                if (phase == "draining") await InterruptAsync();
+                Check(ReferenceEquals(result.Local, change), "The local commit was replaced before delivery.");
+                CheckRolloutReceipt(local.Rollout.Owner, result.Local, 3, proposal.Contracts, immediate: false);
+            }
+        }
+        finally { barrier.Resume.TrySetResult(false); }
+
+        Check(caller.IsCancellationRequested == (interruption == "cancel"), "The wrong token was cancelled.");
+        if (!session.IsActive) await Task.WhenAll(outgoing.Completion, incoming.Completion).WaitAsync(ct);
+        if (phase == "published" && interruption == "cancel") CheckRecovery(result!.OperationId);
+        else Check(local.Node.PendingRecovery(session).Length == 0, "A settled or withdrawn operation left pending recovery.");
+        await local.FinishAsync(outcome, change, stopped, ct);
+        await remote.FinishAsync(both ? promoted : staged, other, stopped: false, ct);
+    }
+}
