@@ -126,6 +126,12 @@ internal sealed partial class ServiceGeneration
         catch { _instances.TryRemove(new(key, cached)); throw; }
     }
 
+    // A factory can return one disposable from several nodes, scopes or
+    // generations. Claim it by identity only once, even after it is disposed.
+    // A weak key keeps neither a retired object nor its module alive.
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, object> OwnedInstances = new();
+    private static readonly object OwnershipClaim = new();
+
     private async Task<ActivatedService> CreateAsync()
     {
         var scope = _lifetime != RpcLifetime.Singleton ? _services.GetService<IServiceScopeFactory>()?.CreateScope() : null;
@@ -140,7 +146,10 @@ internal sealed partial class ServiceGeneration
             finally { resolved = tracker?.Finish(instance) == true; }
             if (instance == null || !Contract.ContractType.IsInstanceOfType(instance))
                 throw new InvalidOperationException("Factory returned a null or incompatible instance.");
-            return new(instance, _owned && !resolved, scope);
+            var owned = _owned && !resolved;
+            if (owned && instance is IDisposable or IAsyncDisposable && !OwnedInstances.TryAdd(instance, OwnershipClaim))
+                throw new InvalidOperationException("A disposable factory result already has a framework owner.");
+            return new(instance, owned, scope);
         }
         catch
         {
