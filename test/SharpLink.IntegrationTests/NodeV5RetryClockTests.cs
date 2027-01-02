@@ -78,8 +78,14 @@ public sealed partial class NodeV5Tests
         var replies = new Pipe();
         await using var remote = new DrainPipe(replies, requests);
         await using var node = SharpLinkNode.CreateBuilder()
-            .UseLimits(new() { SendBytes = 1024, ControlReserve = 64, ResponseReserve = 64,
-                CallTimeout = cutoff, MaxIdempotentAttempts = 2 })
+            .UseLimits(new()
+            {
+                SendBytes = 1024,
+                ControlReserve = 64,
+                ResponseReserve = 64,
+                CallTimeout = cutoff,
+                MaxIdempotentAttempts = 2
+            })
             .ConfigureRuntime(b => b.UseTimeProvider(clock))
             .Dial("wire", () => new DrainPipeFactory(new DrainPipe(requests, replies))).AllowAnonymous("wire").Build();
         var wire = new WirePeer(remote, ct);

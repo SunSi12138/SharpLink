@@ -74,7 +74,8 @@ public sealed partial class NodeV5Tests
             // DI may re-observe an already failed node disposal. Only the injected errors are expected.
             try { await provider.DisposeAsync().AsTask().WaitAsync(ct); }
             catch (AggregateException error) when (failCleanup && error.Flatten().InnerExceptions is { Count: > 0 } failures &&
-                failures.All(e => e == firstError || e == secondError)) { }
+                failures.All(e => e == firstError || e == secondError))
+            { }
         }
         CheckReleased();
 
