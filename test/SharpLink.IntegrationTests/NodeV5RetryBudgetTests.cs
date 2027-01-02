@@ -12,6 +12,7 @@ public sealed partial class NodeV5Tests
     private class LateBackoffClock(int delayMs, int setupMs = 0) : TimeProvider
     {
         private readonly ManualTimeProvider _clock = new();
+        internal Action? OnBackoff;
         internal readonly TaskCompletionSource BackoffArmed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public override long TimestampFrequency => _clock.TimestampFrequency;
         public override long GetTimestamp() => _clock.GetTimestamp();
@@ -26,6 +27,7 @@ public sealed partial class NodeV5Tests
                 return _clock.CreateTimer(callback, state, dueTime, period);
             if (setupMs != 0) Advance(setupMs);
             var timer = _clock.CreateTimer(callback, state, TimeSpan.FromMilliseconds(delayMs), period);
+            OnBackoff?.Invoke();
             BackoffArmed.TrySetResult();
             return timer;
         }
@@ -130,11 +132,20 @@ public sealed partial class NodeV5Tests
     public Task BackoffTimerRegistrationCannotExtendTheLogicalDeadline()
         => CheckBackoffDeadlineAsync(30, setupMs: 25);
 
-    private static async Task CheckBackoffDeadlineAsync(int backoffMs, int setupMs)
+    [Test, NotInParallel]
+    [Arguments("attempt")]
+    [Arguments("factory")]
+    [Arguments("waiting")]
+    public Task BackoffCancellationExposesOnlyTheOriginalCaller(string phase)
+        => CheckBackoffDeadlineAsync(10, setupMs: 0, cancelAt: phase);
+
+    private static async Task CheckBackoffDeadlineAsync(int backoffMs, int setupMs, string? cancelAt = null)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var clock = new LateBackoffClock(setupMs == 0 ? backoffMs : 10, setupMs);
+        if (cancelAt == "factory") clock.OnBackoff = caller.Cancel;
         var requests = new Pipe();
         var replies = new Pipe();
         await using var remote = new DrainPipe(replies, requests);
@@ -148,7 +159,10 @@ public sealed partial class NodeV5Tests
         var contract = node.ResolveContract(typeof(IObservedRead)).Contract;
         var route = 0x1000001 + contract.Methods.TakeWhile(m => m.Name != nameof(IObservedRead.Read)).Count();
         var proxy = peer.GetProxy<IObservedRead>();
-        using var samples = new FailureSamples();
+        using var samples = new FailureSamples(activity =>
+        {
+            if (cancelAt == "attempt" && activity.OperationName == "rpc.attempt") caller.Cancel();
+        });
         var records = new ConcurrentQueue<string>();
         using var meter = new MeterListener
         {
@@ -165,7 +179,7 @@ public sealed partial class NodeV5Tests
         });
         meter.Start();
 
-        var pending = proxy.Read([42], ct).AsTask();
+        var pending = proxy.Read([42], caller.Token).AsTask();
         clock.Advance(40);
         await wire.GrantAsync(0, 1, contract, 0x1000001);
         var first = await wire.ReadAsync(4, 0, 1);
@@ -175,7 +189,18 @@ public sealed partial class NodeV5Tests
         clock.Advance(30);
         // ResourceExhausted / AdmissionRate, no metadata, explicit admission marker.
         await wire.WriteAsync(5, 0, 1, [9, 0, 0, 0, 5, 0, 0, 0, 1]);
-        await clock.BackoffArmed.Task.WaitAsync(ct);
+        if (cancelAt != "attempt") await clock.BackoffArmed.Task.WaitAsync(ct);
+        if (cancelAt != null)
+        {
+            if (cancelAt == "waiting") caller.Cancel();
+            await ExpectAsync<OperationCanceledException>(() => pending.WaitAsync(ct),
+                error => error.CancellationToken == caller.Token);
+            CheckFailureEvent(samples.Attempts.Single(), SharpLinkErrorCode.ResourceExhausted,
+                "Admission", "remote", false, SharpLinkErrorDetails.ResourceExhausted.AdmissionRate);
+            CheckFailureEvent(samples.Calls.Single(), SharpLinkErrorCode.Cancelled, "Backoff", "caller", false);
+            Check(!clock.HasTimerAt(80) && !clock.HasTimerAt(100), "Cancellation leaked a retry or deadline timer.");
+            return;
+        }
         CheckFailureEvent(samples.Attempts.Single(), SharpLinkErrorCode.ResourceExhausted,
             "Admission", "remote", false, SharpLinkErrorDetails.ResourceExhausted.AdmissionRate);
         // The delayed factory registers the retry tick at t=105. Stop at the
