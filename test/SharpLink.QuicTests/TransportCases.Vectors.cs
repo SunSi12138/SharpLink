@@ -71,7 +71,7 @@ internal static partial class TransportCases
         ];
         CheckFlush(await caller.WriteBatchAsync(body, Payload.Length, token));
         await ReadMarkerAsync(caller, 7, token);
-        if (caller is IHalfCloseTransport half)
+        if (pressure != Pressure.DrainBatch && caller is IHalfCloseTransport half)
             await half.CompleteWritesAsync(token);
         await ReadMarkerAsync(caller, 9, token);
         if (pressure != Pressure.Race)
@@ -101,7 +101,7 @@ internal static partial class TransportCases
         CheckFlush(await remote.Output.WriteAsync(new byte[] { 6 }, token));
         await ReadExactlyAsync(remote, Payload, token);
         CheckFlush(await remote.Output.WriteAsync(new byte[] { 7 }, token));
-        if (remote is IHalfCloseTransport)
+        if (pressure != Pressure.DrainBatch && remote is IHalfCloseTransport)
         {
             var end = await remote.Input.ReadAsync(token);
             var closed = end.IsCompleted && !end.IsCanceled && end.Buffer.IsEmpty;

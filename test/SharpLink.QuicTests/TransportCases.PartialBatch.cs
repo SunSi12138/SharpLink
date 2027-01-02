@@ -7,7 +7,7 @@ namespace SharpLink.Transport.Quic.Tests;
 
 internal static partial class TransportCases
 {
-    private enum Pressure { CancelBatch, DisconnectBatch, Race }
+    private enum Pressure { CancelBatch, DisconnectBatch, DrainBatch, Race }
 
     // Bound both ends of TCP loopback for the partial-write probes. The
     // regular transport race still exercises the operating system defaults.
@@ -37,13 +37,25 @@ internal static partial class TransportCases
         {
             if (prefix.IsCanceled || prefix.IsCompleted || prefix.Buffer.Length < offset)
                 throw new InvalidDataException("Missing partial batch prefix.");
-            VerifyBytes(prefix.Buffer, 0);
+            VerifyBytes(prefix.Buffer, expected, 0);
             consumed = prefix.Buffer.GetPosition(offset);
         }
         finally { caller.Input.AdvanceTo(consumed); }
 
         await resume();
         if (pressure == Pressure.DisconnectBatch) return;
+        if (pressure == Pressure.DrainBatch)
+        {
+            // Acknowledge the exact boundary before the next submission so
+            // ReadExactlyAsync can reject even one extra byte from either batch.
+            await ReadExactlyAsync(caller, expected, token, offset);
+            CheckFlush(await caller.Output.WriteAsync(new byte[] { 10 }, token));
+            await ReadExactlyAsync(caller, Header, token);
+            CheckFlush(await caller.Output.WriteAsync(new byte[] { 11 }, token));
+            // Detect any extra bytes published by normal writer disposal.
+            await ObserveDisconnectAsync(caller, token);
+            return;
+        }
 
         // Cancellation can leave any prefix on the wire. Drain through writer
         // disposal so a retry by ordinary PipeWriter completion is visible too.
@@ -54,25 +66,13 @@ internal static partial class TransportCases
             catch (Exception error) when (IsDisconnect(error)) { break; }
             try
             {
-                offset = VerifyBytes(read.Buffer, offset);
+                offset = VerifyBytes(read.Buffer, expected, offset);
                 if (read.IsCanceled) throw new InvalidDataException("Unexpected reader cancellation.");
                 if (read.IsCompleted) break;
             }
             finally { caller.Input.AdvanceTo(read.Buffer.End); }
         }
         token.ThrowIfCancellationRequested();
-
-        int VerifyBytes(ReadOnlySequence<byte> bytes, int position)
-        {
-            foreach (var segment in bytes)
-            {
-                if (segment.Length > expected.Length - position ||
-                    !segment.Span.SequenceEqual(expected.AsSpan(position, segment.Length)))
-                    throw new InvalidDataException($"Partial batch replay or corruption at byte {position}.");
-                position += segment.Length;
-            }
-            return position;
-        }
     }
 
     private static async Task WritePartialBatchAsync(ITransportConnection remote, Pressure pressure,
@@ -91,6 +91,20 @@ internal static partial class TransportCases
         if (first.Returns != 0 || last.Returns != 0)
             throw new InvalidDataException("A segment was released while the tail was outstanding.");
 
+        if (pressure == Pressure.DrainBatch)
+        {
+            resume();
+            CheckFlush(await write);
+            VerifyReturns();
+            // Local flush alone does not prove receipt. Reuse the same writer
+            // only after the peer has consumed the entire original batch.
+            await ReadExactlyAsync(remote, [10], token);
+            ReadOnlyMemory<byte>[] next = [Header.AsMemory(0, 1), default, Header.AsMemory(1)];
+            CheckFlush(await remote.WriteBatchAsync(next, Header.Length, token));
+            await ReadExactlyAsync(remote, [11], token);
+            return;
+        }
+
         var cancel = pressure == Pressure.CancelBatch;
         if (cancel) await stop.CancelAsync();
         // Anonymous pipes may use blocking native writes. Let the reader drain
@@ -104,9 +118,14 @@ internal static partial class TransportCases
         token.ThrowIfCancellationRequested();
         if (flush is { } result && (cancel ? !result.IsCanceled : !result.IsCompleted))
             throw new InvalidDataException($"Unexpected batch result for {pressure}.");
-        if (first.Returns != 1 || last.Returns != 1)
-            throw new InvalidDataException("The completed batch did not release both leases exactly once.");
+        VerifyReturns();
         if (cancel && !drain) resume();
+
+        void VerifyReturns()
+        {
+            if (first.Returns != 1 || last.Returns != 1)
+                throw new InvalidDataException("The completed batch did not release both leases exactly once.");
+        }
 
         async Task<FlushResult> SubmitAsync()
         {
@@ -130,6 +149,18 @@ internal static partial class TransportCases
                 return await remote.WriteBatchAsync(segments, Batch.Value.Length, stop.Token);
             }
         }
+    }
+
+    private static int VerifyBytes(ReadOnlySequence<byte> bytes, byte[] expected, int position)
+    {
+        foreach (var segment in bytes)
+        {
+            if (segment.Length > expected.Length - position ||
+                !segment.Span.SequenceEqual(expected.AsSpan(position, segment.Length)))
+                throw new InvalidDataException($"Unexpected, reordered or replayed bytes at offset {position}.");
+            position += segment.Length;
+        }
+        return position;
     }
 
     private static bool IsDisconnect(Exception error) => error is IOException or SocketException or

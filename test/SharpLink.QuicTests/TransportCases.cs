@@ -9,7 +9,7 @@ internal static partial class TransportCases
     {
         var sharedMemory = await ProbeSharedMemoryAsync();
         // Each terminal case needs a fresh carrier (and its own anonymous pipe offer).
-        foreach (var pressure in new[] { Pressure.CancelBatch, Pressure.DisconnectBatch, Pressure.Race })
+        foreach (var pressure in new[] { Pressure.CancelBatch, Pressure.DisconnectBatch, Pressure.DrainBatch, Pressure.Race })
         {
             await RunProcessMatrixAsync(certs, pressure, sharedMemory, token);
             await RunLocalMatrixAsync(certs, pressure, sharedMemory, token);
@@ -114,21 +114,15 @@ internal static partial class TransportCases
         }
     }
 
-    private static async Task ReadExactlyAsync(ITransportConnection connection, byte[] expected, CancellationToken token)
+    private static async Task ReadExactlyAsync(ITransportConnection connection, byte[] expected, CancellationToken token,
+        int offset = 0)
     {
-        var offset = 0;
         while (offset < expected.Length)
         {
             var read = await connection.Input.ReadAsync(token);
             try
             {
-                foreach (var segment in read.Buffer)
-                {
-                    if (segment.Length > expected.Length - offset ||
-                        !segment.Span.SequenceEqual(expected.AsSpan(offset, segment.Length)))
-                        throw new InvalidDataException("Unexpected, reordered or replayed bytes.");
-                    offset += segment.Length;
-                }
+                offset = VerifyBytes(read.Buffer, expected, offset);
                 if (read.IsCanceled || read.IsCompleted && offset < expected.Length)
                     throw new EndOfStreamException();
             }
