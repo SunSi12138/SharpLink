@@ -647,21 +647,18 @@ public class ServerConnectionStateTests
     [Test]
     public async Task CloseShouldPreserveCancellationAndSessionCleanupFailures()
     {
-        var state = CreateState(static () => throw new InvalidOperationException("session cleanup failed"));
-        using var registration = state.ConnectionToken.Register(
-            static () => throw new InvalidOperationException("connection cancellation failed"));
+        var cleanup = new InvalidOperationException("session cleanup failed");
+        var cancellation = new InvalidOperationException("connection cancellation failed");
+        var state = CreateState(() => throw cleanup);
+        using var registration = state.ConnectionToken.Register(() => throw cancellation);
 
-        Exception failure;
-        try
-        {
-            await state.CloseAsync();
-            throw new Exception("expected connection close failure");
-        }
-        catch (Exception exception)
-        {
-            failure = exception;
-        }
+        var failure = await CaptureFailureAsync(state.CloseAsync().AsTask());
+        var repeated = await CaptureFailureAsync(state.CloseAsync().AsTask());
 
+        Ensure(failure is AggregateException aggregate && ReferenceEquals(failure, repeated) &&
+               aggregate.Flatten().InnerExceptions is { Count: 2 } causes &&
+               causes.Contains(cancellation) && causes.Contains(cleanup),
+            "both close callers must receive the same aggregate with both original failures");
         Ensure(ContainsMessage(failure, "connection cancellation failed"),
             "connection close must retain cancellation callback failure");
         Ensure(ContainsMessage(failure, "session cleanup failed"),
@@ -710,12 +707,12 @@ public class ServerConnectionStateTests
         try
         {
             await operation;
-            throw new Exception("expected connection service cleanup failure");
         }
         catch (Exception exception)
         {
             return exception;
         }
+        throw new Exception("expected the operation to fail");
     }
 
     private static bool ContainsMessage(Exception exception, string message)
