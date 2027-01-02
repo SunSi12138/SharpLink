@@ -44,6 +44,21 @@ public sealed class SharpLinkCliShapeTests
     }
 
     [Test]
+    public async Task PullRequiresTheSharpPackBytesLayout()
+    {
+        var schema = Generated<ICliRoundTrip>();
+        var sidecar = schema.Types.Single(type => type.Name == typeof(CliSidecar).FullName);
+        var data = sidecar.Fields!.Single(field => field.Name == nameof(CliSidecar.Data)).TypeIndex;
+        if (schema.Types[data].Kind != K.Bytes)
+            throw new InvalidOperationException("Expected the SDK to describe a SharpPack byte[] as Bytes.");
+
+        // Both shapes spell byte[] in the sidecar codec identity, but only Bytes survives a rebuild.
+        SchemaTypeDescriptor[] types = [.. schema.Types, new("byte", K.UInt8)];
+        types[data] = types[data] with { Kind = K.Array, ElementTypeIndex = types.Length - 1 };
+        await RejectAsync(schema with { Types = types }, $"types[{data}].kind");
+    }
+
+    [Test]
     public async Task PullChecksPortabilityOfLeavesAndParameterVectors()
     {
         var schema = Generated<ICliCalculator>();

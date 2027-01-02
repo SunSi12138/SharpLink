@@ -22,6 +22,7 @@ public sealed class CliSidecar
     public int? Optional;
     public Dictionary<string, string?> Labels { get; set; } = [];
     public string[] Items { get; set; } = [];
+    public byte[] Data { get; set; } = [];
 }
 
 [RpcContract, SharpLinkDiscoverable]
@@ -443,11 +444,12 @@ public sealed class SharpLinkCliRoundTripTests
             stage = "Packed";
             var packed = await proxy.PackedAsync(new CliSidecar
             {
-                Code = "备货", State = CliState.Complete, Items = items, set_Optional = 23,
+                Code = "备货", State = CliState.Complete, Items = items, set_Optional = 23, Data = [0, 255],
                 Labels = new() { ["sku"] = "A", ["note"] = null }
             });
             if (packed.Code != "备货" || packed.State != CliState.Complete || packed.Optional != 10 || packed.Labels["note"] != null ||
-                packed.Labels["sku"] != "A" || packed.set_Optional != 23 || !packed.Items.SequenceEqual(items)) throw new Exception("sidecar");
+                packed.Labels["sku"] != "A" || packed.set_Optional != 23 || !packed.Items.SequenceEqual(items) ||
+                packed.Data is not [0, 255]) throw new Exception("sidecar");
             stage = "drain";
             await session.InitiateGoAwayAsync(cancellationToken: guard.Token);
             """);
