@@ -659,7 +659,14 @@ public sealed partial class PeerSession
             request.Compressed?.Dispose();
             request.Input?.Dispose();
             Interlocked.Add(ref _buffered, -request.Bytes);
-            try { if (lease != null) await lease.DisposeAsync().ConfigureAwait(false); }
+            try
+            {
+                if (lease != null)
+                {
+                    if (call.Cancellation.HasRunningCallbacks) lease.DeferRelease(call.Cancellation);
+                    else await lease.DisposeAsync().ConfigureAwait(false);
+                }
+            }
             catch (Exception ex) { System.Diagnostics.Trace.TraceError("Service release failed: {0}", ex); }
             if (trace?.CancellationReport is { } report) await report.ConfigureAwait(false);
             if (flush != null) await flush.ConfigureAwait(false);

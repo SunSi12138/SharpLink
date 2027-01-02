@@ -654,7 +654,7 @@ public sealed partial class SharpLinkNode
     }
 
     internal void Return(ServiceGeneration service, long methodId, string identity, string? tenant, string sessionId,
-        bool stream, object lease, NodePipeline pipeline)
+        bool stream, object lease, NodePipeline pipeline, bool deferred)
     {
         lock (_gate)
         {
@@ -675,7 +675,6 @@ public sealed partial class SharpLinkNode
                 }
             }
             --_calls;
-            if (_physicalCalls.Leave(sessionId)) _sessionClosing.GetValueOrDefault(sessionId)?.TrySetResult();
             _byMethod.Leave((contract, methodId));
             SignalCapacity();
             _byContract.Leave(contract);
@@ -686,8 +685,19 @@ public sealed partial class SharpLinkNode
             }
             pipeline.LeaveInbound(lease, stream);
             service.Drain.Untrack(lease);
-            service.Release(stream);
+            if (!deferred) ReturnPhysical(service, sessionId, stream);
         }
+    }
+
+    internal void ReturnCallback(ServiceGeneration service, string sessionId, bool stream)
+    {
+        lock (_gate) ReturnPhysical(service, sessionId, stream);
+    }
+
+    private void ReturnPhysical(ServiceGeneration service, string sessionId, bool stream)
+    {
+        if (_physicalCalls.Leave(sessionId)) _sessionClosing.GetValueOrDefault(sessionId)?.TrySetResult();
+        service.Release(stream);
     }
 
     internal ValueTask CloseSessionAsync(string sessionId, bool deferBusy = false)

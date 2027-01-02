@@ -2,7 +2,7 @@ using System.Runtime.CompilerServices;
 
 namespace SharpLink;
 
-internal sealed class NodePipeline
+internal sealed class NodePipeline : DeadlineCancellation.ICallbackLease
 {
     private readonly DrainCounter _counter;
     private readonly DeadlineCancellation? _shared;
@@ -83,6 +83,8 @@ internal sealed class NodePipeline
     }
 
     internal void Retain() => Interlocked.Increment(ref _references);
+
+    void DeadlineCancellation.ICallbackLease.Release() => Release();
 
     internal void Release()
     {

@@ -31,14 +31,52 @@ internal sealed class DeadlineCancellation : IDisposable
 
     private readonly ICallCancellationObserver? _observer;
     private readonly CancellationTokenSource? _wait;
-    private NodePipeline? _pipeline;
+    private ICallbackLease? _callbackLease;
+
+    internal interface ICallbackLease
+    {
+        void Release();
+    }
+
+    // The dispatch still owns Dispose here. Even if callbacks finish during
+    // transfer, Release cannot run until Dispose publishes the new owner.
+    internal bool HasRunningCallbacks => _source.IsCancellationRequested &&
+        (Volatile.Read(ref _state) & CallbacksDone) == 0;
+
+    internal void HoldService(SharpLinkNode node, ServiceGeneration service, string session,
+        bool stream, ActivatedService? activation)
+        => _callbackLease = new ServiceCallbackLease(_callbackLease, node, service, session, stream, activation);
+
+    private sealed class ServiceCallbackLease(ICallbackLease? pipeline, SharpLinkNode node,
+        ServiceGeneration service, string session, bool stream, ActivatedService? activation) : ICallbackLease
+    {
+        public void Release()
+        {
+            try { pipeline?.Release(); }
+            finally { _ = ReleaseAsync(); }
+        }
+
+        private async Task ReleaseAsync()
+        {
+            try
+            {
+                if (activation is { NeedsRelease: true }) await activation.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception error) { System.Diagnostics.Trace.TraceError("Service release failed: {0}", error); }
+            finally
+            {
+                node.ReturnCallback(service, session, stream);
+                NodeTelemetry.Lease(-1);
+            }
+        }
+    }
 
     // The call owns this source through setup. A token callback may outlive
     // the interceptor that registered it and even the disposal of the call.
     internal void HoldPipeline(NodePipeline pipeline)
     {
         pipeline.Retain();
-        _pipeline = pipeline;
+        _callbackLease = pipeline;
     }
 
     private readonly CancellationTokenSource _source = new();
@@ -254,7 +292,7 @@ internal sealed class DeadlineCancellation : IDisposable
     {
         _wait?.Dispose();
         _source.Dispose();
-        _pipeline?.Release();
-        _pipeline = null;
+        _callbackLease?.Release();
+        _callbackLease = null;
     }
 }

@@ -330,19 +330,30 @@ internal sealed class RpcServiceCall<T>(SharpLinkNode node) : IAsyncDisposable
         {
             if (_activated is { NeedsRelease: true } owner) await owner.DisposeAsync().ConfigureAwait(false);
         }
-        finally
-        {
-            node.Return(_service, _method.Descriptor.MethodId, _identity, _tenant, _session, _stream, this, _pipeline);
-            // A retired service, pipeline or method may own a collectible module.
-            // Drop all generation references before waiting for the transport.
-            _service = null!;
-            _pipeline = null!;
-            _activated = null;
-            _sample = null;
-            _identity = _session = null!;
-            _tenant = null;
-            _method = null!;
-            NodeTelemetry.Lease(-1);
-        }
+        finally { Return(false); }
+    }
+
+    // Never give a late callback the reusable dispatch slot. Transfer only
+    // ownership of the activation and the physical session/generation lease.
+    internal void DeferRelease(DeadlineCancellation cancellation)
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        cancellation.HoldService(node, _service, _session, _stream, _activated);
+        Return(true);
+    }
+
+    private void Return(bool deferred)
+    {
+        node.Return(_service, _method.Descriptor.MethodId, _identity, _tenant, _session, _stream, this, _pipeline, deferred);
+        // A retired service, pipeline or method may own a collectible module.
+        // Drop all generation references before waiting for the transport.
+        _service = null!;
+        _pipeline = null!;
+        _activated = null;
+        _sample = null;
+        _identity = _session = null!;
+        _tenant = null;
+        _method = null!;
+        if (!deferred) NodeTelemetry.Lease(-1);
     }
 }
