@@ -53,6 +53,9 @@ jobs:
           --maximum-parallel-tests 1
           --timeout 360s
 
+      - name: Replay integration tests with system timers
+        run: python3 -B eng/release_tests.py timers artifacts/test-results/timer-control
+
       - name: Run NativeAOT Transport and Topology Smoke
         env:
           SHARPLINK_AOT_RID: linux-x64

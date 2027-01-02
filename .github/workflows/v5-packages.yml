@@ -66,6 +66,9 @@ jobs:
             --results-directory "$GITHUB_WORKSPACE/session-tests/native" \
             --maximum-parallel-tests 1 --timeout 120s --fail-on-unobserved-task-exceptions \
             --treenode-filter '/*/*/IntegrationBehaviorTests/EmitV5AndInterpreterExchangeWireVectorsWithStaticProcess'
+      - name: Replay integration tests with system timers
+        if: always() && steps.build.outcome == 'success'
+        run: python3 -B eng/release_tests.py timers artifacts/test-results/timer-control
       - name: Verify all five integration reports against discovery
         if: always() && steps.build.outcome == 'success'
         run: python3 -B eng/verify_session_reports.py session-tests "$GITHUB_SHA"
@@ -81,6 +84,7 @@ jobs:
             compression.json
             compression-replay.json
             session-tests/
+            artifacts/test-results/timer-control/
           if-no-files-found: error
 
   quic:

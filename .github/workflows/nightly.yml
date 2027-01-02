@@ -143,6 +143,10 @@ jobs:
           --timeout 360s
           --results-directory "${{ github.workspace }}/artifacts/test-results/integration-${{ runner.os }}"
 
+      - name: Replay integration tests with system timers
+        if: "!cancelled() && steps.discovery.outcome == 'success'"
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -B eng/release_tests.py timers artifacts/test-results/timer-control
+
       - name: Reconcile native TUnit executions and reviewed discovery
         if: "!cancelled() && steps.discovery.outcome == 'success'"
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -B eng/release_tests.py check artifacts/test-results

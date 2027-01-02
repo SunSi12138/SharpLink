@@ -250,13 +250,91 @@ def check_change_matrix(report):
     require(fingerprint(rows) == CHANGE_MATRIX, "Incomplete or mismatched RFC-512 change matrix")
 
 
+# Keep the original wall-clock paths in their own serial control session
+# alongside the controlled deadline boundaries in the full suite.
+TIMER_STEP = "Replay integration tests with system timers"
+TIMER_METHODS = (
+    "PerCallOutputDeadlineShouldRetainPhysicalOwner",
+    "CompilerOutputIteratorShouldRunItsPhysicalFinallyOnce",
+    "DynamicOneWayInputTerminalShouldRetainPhysicalOwner",
+    "DynamicInputDrainShouldHoldServiceUntilPhysicalDecodeExits",
+    "NStudyPublicApprovalFailureDoesNotRetireTheOriginalRoute",
+    "NStudyObserverBacklogAndFaultCannotUndoARealSwitch",
+    "NStudyExpiredAuthenticatedCallDoesNotActivateTheService",
+    "NStudyLateApplicationApprovalCannotUndoTwoPublishedGenerations",
+    "NStudyApprovalDeadlineShouldNotCloseOriginalSession",
+    "NStudyExpiredApprovalOwnsEndpointCapacityAcrossRollingRefresh",
+    "NStudyUnpairedServerOfferDeclinesBeforeCandidateAndKeepsOldRoutes",
+    "NStudyPrimaryOfferRefusalDoesNotAbandonEnrolledFollower",
+)
+TIMER_ROWS = dict(total=42, sha256="015412e59cb6db5fe202586fbcffbb5fb4d611d45e5ca2681b8b78005a783a61")
+TIMER_MARKS = dict(total=38, sha256="669ea61b0473a61392a78432bb2fb19674ff9157e267263271305da2a38ac187")
+
+
+def check_timers(report, mode):
+    selected, marked = {}, {}
+    require(mode in ("System", "Controlled"), "Unexpected timer mode")
+    for group in report["groups"]:
+        for test in group["tests"]:
+            uid, method, name = test["id"], test["methodName"], test["displayName"]
+            lines = [line for line in (test.get("output") or "").splitlines() if "RPC_TIMER_V1 " in line]
+            if method not in TIMER_METHODS:
+                require(not lines, f"Misplaced timer control for {uid}")
+                continue
+            require(uid not in selected and f".{method}(" in uid, f"Unexpected timer test {uid}")
+            selected[uid] = name
+            # The explicit refusal rows have no approval timer to expire.
+            if method == "NStudyPublicApprovalFailureDoesNotRetireTheOriginalRoute" and name.endswith(", False)"):
+                require(not lines, f"Unexpected approval timer for {uid}")
+                continue
+            require(lines == ["RPC_TIMER_V1 " + mode], f"Missing or incorrect {mode} timer for {uid}")
+            marked[uid] = name
+    require(fingerprint(selected) == TIMER_ROWS and fingerprint(marked) == TIMER_MARKS,
+            f"Missing or unexpected {mode} timer cases")
+    if mode == "System":
+        check_cases(report, selected)
+
+
+def system_timer_report(directory, platform, commit, generations):
+    paths = list(directory.rglob("*.tunit-report.json"))
+    require(len(paths) == 1 and paths[0].parent == directory and "-net10.0." in paths[0].name,
+            "Expected one system timer report")
+    path = paths[0]
+    report = read(path)
+    generation = report["publicationGeneration"]
+    require(re.fullmatch("[0-9a-f]{32}", generation) and generation not in generations,
+            "Missing or reused system timer publication")
+    generations.add(generation)
+    require(report["assemblyName"] == "SharpLink.IntegrationTests" and report["commitSha"] == commit
+            and report["schemaVersion"] == 1 and report["operatingSystem"].startswith(PLATFORMS[platform][1])
+            and report["runtimeVersion"].startswith(".NET 10.0.") and not report.get("unobservedTaskExceptions"),
+            "Wrong system timer report or unobserved task exceptions")
+    check_timers(report, "System")
+    starts = [s["startTimeMs"] for s in report["spans"] if s["source"] == "TUnit" and s["spanType"] == "test body"]
+    return dict(publication=generation, summary=report["summary"], firstMs=min(starts), lastMs=max(starts),
+                reportSha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+
+def run_timers(directory):
+    directory.mkdir(parents=True, exist_ok=False)
+    suite = "SharpLink.IntegrationTests"
+    binary = Path("test") / suite / "bin/Release/net10.0" / (suite + ".dll")
+    selection = "/*/*/RuntimeAssemblyIntegrationTests/(" + "|".join(TIMER_METHODS) + ")"
+    subprocess.run(["dotnet", str(binary), "--maximum-parallel-tests", "1", "--timeout", "360s",
+                    "--fail-on-unobserved-task-exceptions", "--treenode-filter", selection,
+                    "--results-directory", str(directory.resolve())], check=True,
+                   env=dict(os.environ, SHARPLINK_TEST_REAL_TIMERS="1"))
+    return system_timer_report(directory, os.environ["RUNNER_OS"], os.environ["GITHUB_SHA"], set())
+
+
 def receipt(directory, platform, commit, run, attempt, generations):
     reviewed = read(INVENTORY)
     require(set(reviewed) == set(SUITES), "Incomplete suite inventory")
     listings = {p.name for p in directory.glob("*.json")
                 if p.name != "receipt.json" and not p.name.endswith(".tunit-report.json")}
     require(listings == {s + ".json" for s in SUITES}, f"Wrong discovery files for {platform}")
-    files = list(directory.rglob("*.tunit-report.json"))
+    control = directory / "timer-control"
+    files = [path for path in directory.rglob("*.tunit-report.json") if path.parent != control]
     require(len(files) == len(SUITES), f"Expected one TUnit report per suite for {platform}")
     results = {}
     for path in files:
@@ -281,12 +359,14 @@ def receipt(directory, platform, commit, run, attempt, generations):
         check_cases(report, cases)
         if suite == "SharpLink.IntegrationTests":
             check_change_matrix(report)
+            check_timers(report, "Controlled")
         starts = [s["startTimeMs"] for s in report["spans"] if s["source"] == "TUnit" and s["spanType"] == "test body"]
         results[suite] = dict(**observed, publication=generation, summary=report["summary"],
                               firstMs=min(starts), lastMs=max(starts), explicitNotRun=explicit,
                               discoverySha256=hashlib.sha256((directory / f"{suite}.json").read_bytes()).hexdigest(),
                               reportSha256=hashlib.sha256(path.read_bytes()).hexdigest())
-    return dict(run=str(run), attempt=str(attempt), commit=commit, platform=platform, framework="net10.0", suites=results)
+    return dict(run=str(run), attempt=str(attempt), commit=commit, platform=platform, framework="net10.0",
+                suites=results, systemTimers=system_timer_report(control, platform, commit, generations))
 
 
 def replay(root, commit, run, attempt, jobs):
@@ -295,7 +375,7 @@ def replay(root, commit, run, attempt, jobs):
         selected = [j for j in jobs if j["name"] == f"matrix-build-test ({axis})"]
         require(len(selected) == 1 and selected[0]["conclusion"] == "success", f"Missing test job on {platform}")
         job = selected[0]
-        for step in SUITES.values():
+        for step in (*SUITES.values(), TIMER_STEP):
             conclusions = [s["conclusion"] for s in job["steps"] if s["name"] == step]
             require(conclusions == ["success"], f"Missing or unsuccessful {step} on {platform}")
         directory = root / platform
@@ -304,18 +384,20 @@ def replay(root, commit, run, attempt, jobs):
         # A copied successful report for an older job on the same commit is stale.
         start, end = [datetime.fromisoformat(job[key].replace("Z", "+00:00")).timestamp() * 1000
                       for key in ("started_at", "completed_at")]
-        for suite, row in observed["suites"].items():
+        for suite, row in (*observed["suites"].items(), (TIMER_STEP, observed["systemTimers"])):
             require(start <= row["firstMs"] <= row["lastMs"] < end + 1000,
                     f"Stale {suite} execution on {platform}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("discover", "check"))
+    parser.add_argument("command", choices=("discover", "check", "timers"))
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
     directory = args.directory
-    if args.command == "discover":
+    if args.command == "timers":
+        data = run_timers(directory)
+    elif args.command == "discover":
         discover(directory)
         data = {s: fingerprint(discovered(directory / f"{s}.json", s)) for s in SUITES}
     else:

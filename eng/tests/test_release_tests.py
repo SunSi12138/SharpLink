@@ -52,7 +52,7 @@ class ReleaseTests(unittest.TestCase):
             directory.mkdir()
             self.jobs.append(dict(name=f"matrix-build-test ({axis})", conclusion="success",
                                   started_at="2027-01-15T07:59:00Z", completed_at="2027-01-15T08:10:00Z",
-                                  steps=[dict(name=s, conclusion="success") for s in gate["SUITES"].values()]))
+                                  steps=[dict(name=s, conclusion="success") for s in (*gate["SUITES"].values(), gate["TIMER_STEP"])]))
             for number, suite in enumerate(gate["SUITES"]):
                 listing, report = fixture(suite, generation * 10 + number + 1, systems[0] + "15")
                 if suite == "SharpLink.IntegrationTests":
@@ -64,6 +64,12 @@ class ReleaseTests(unittest.TestCase):
                                   ("settled", {"Revision": 1}), ("after", {"Revision": 1})]
                         row["output"] = "RPC_CHANGE_V1 " + json.dumps([
                             dict(Order=i, Step=step, Data=data) for i, (step, data) in enumerate(events, 1)])
+                        row["output"] += "\nRPC_TIMER_V1 Controlled"
+                    _, control = fixture(suite, generation * 10 + 9, systems[0] + "15")
+                    for row in control["groups"][0]["tests"]:
+                        row["output"] = "RPC_TIMER_V1 System"
+                    (directory / "timer-control").mkdir()
+                    write(directory / "timer-control" / f"{suite}-net10.0.tunit-report.json", control)
                 for key in gate["EXPLICIT"].get(suite, {}):
                     listing["tests"].append(dict(uid=f"{suite}.{key}", displayName="Probe",
                                                  type=dict(assemblyFullName=suite)))
@@ -74,7 +80,8 @@ class ReleaseTests(unittest.TestCase):
         baseline = self.root / "inventory.json"
         write(baseline, inventory)
         patched = patch.dict(gate["receipt"].__globals__, INVENTORY=baseline,
-                             CHANGE_MATRIX=change_inventory, CHANGE_STEPS={"Read": "settled"})
+                             CHANGE_MATRIX=change_inventory, CHANGE_STEPS={"Read": "settled"},
+                             TIMER_METHODS=("Read",), TIMER_ROWS=change_inventory, TIMER_MARKS=change_inventory)
         patched.start()
         self.addCleanup(patched.stop)
         for os in gate["PLATFORMS"]:
@@ -99,6 +106,41 @@ class ReleaseTests(unittest.TestCase):
             self.assertTrue(all(c.kwargs["check"] for c in run.call_args_list))
             with self.assertRaises(FileExistsError):
                 discover(fresh)
+
+    def test_system_control_needs_its_own_execution_and_real_timer_markers(self):
+        path = self.root / "Linux/timer-control/SharpLink.IntegrationTests-net10.0.tunit-report.json"
+        row = self.receipt()["systemTimers"]
+        self.assertEqual(row["summary"]["passed"], 2)
+        original = path.read_bytes()
+        for change in (
+                lambda r, t: t.pop(),
+                lambda r, t: t[0].update(output="RPC_TIMER_V1 Controlled"),
+                lambda r, t: t[0].update(output="RPC_TIMER_V1 System\nRPC_TIMER_V1 System"),
+                lambda r, t: t[1].update(displayName="Read(3)"),
+                lambda r, t: r.update(publicationGeneration=f"{1:032x}"),
+                lambda r, t: r.update(unobservedTaskExceptions=[{"message": "failure"}]),
+                lambda r, t: r.update(commitSha="f" * 40),
+                lambda r, t: r["spans"].clear()):
+            with self.subTest(line=change.__code__.co_firstlineno), self.assertRaises(ValueError):
+                report = json.loads(original)
+                change(report, report["groups"][0]["tests"])
+                write(path, report)
+                self.receipt()
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "system timer report"):
+            self.replay()
+        path.write_bytes(original)
+        self.jobs[0]["steps"][-1]["conclusion"] = "skipped"
+        with self.assertRaisesRegex(ValueError, "system timers"):
+            self.replay()
+
+    def test_each_serial_job_replays_the_original_timers(self):
+        for name in ("pr-quick", "pr-extended", "v5-packages", "nightly", "release-gate"):
+            workflow = (ROOT / ".github/workflows" / f"{name}.yml").read_text(encoding="utf-8")
+            with self.subTest(name=name):
+                self.assertEqual(workflow.count("eng/release_tests.py timers artifacts/test-results/timer-control"), 1)
+                self.assertLess(workflow.index("--timeout 360s"), workflow.index(gate["TIMER_STEP"]))
+                self.assertNotIn("continue-on-error", workflow.split(gate["TIMER_STEP"])[1].split("      - ")[0])
 
     def test_explicit_probes_are_listed_separately_and_never_accepted_as_skips(self):
         suite = "SharpLink.IntegrationTests"
@@ -145,7 +187,7 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(tests=tests), self.assertRaises(ValueError):
                 check(dict(groups=[dict(tests=tests)]))
 
-        events = json.loads(first["output"].split(" ", 1)[1])
+        events = json.loads(first["output"].splitlines()[0].split(" ", 1)[1])
         error = dict(Type="OperationCanceledException", Cancelled=True, Code=None)
         events[-1:-1] = [dict(Step="observersStarting", Data=dict(ReferencesReleased=False)),
                          dict(Step="expectedError", Data=error),
@@ -212,7 +254,7 @@ class ReleaseTests(unittest.TestCase):
         stamp = dict(PublisherEpoch=epoch, RegistrationId=owner, Revision=1)
         drain = dict(ReferencesReleased=True, Status="RanToCompletion", RemainingCalls=0, RemainingStreams=0)
         receipt = dict(OperationId=operation, RevisionStamp=stamp, AffectedContracts=[42], Retirement=drain)
-        events = json.loads(test["output"].split(" ", 1)[1])
+        events = json.loads(test["output"].splitlines()[0].split(" ", 1)[1])
         events[3]["Data"] = receipt
         events[-1]["Data"] = receipt
         test["output"] = "RPC_CHANGE_V1 " + json.dumps(events)

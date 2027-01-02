@@ -54,9 +54,13 @@ class SessionReports(unittest.TestCase):
             write(self.root / name / "test-net10.0.tunit-report.json", report)
         verify = session["verify"]
         journal = Mock()
+        timers = Mock()
         with patch.dict(verify.__globals__, selections=lambda _: expected.copy()), \
-                patch.dict(session["rules"], check_change_matrix=journal):
+                patch.dict(session["rules"], check_change_matrix=journal, check_timers=timers):
             self.assertEqual(verify(self.root, fixtures["SHA"]), {k: 2 for k in expected})
+            timers.assert_called_once()
+            self.assertEqual(timers.call_args.args[1], "Controlled")
+            self.assertEqual(timers.call_args.args[0]["publicationGeneration"], f"{3:032x}")
             generations = sorted(call.args[0]["publicationGeneration"] for call in journal.call_args_list)
             self.assertEqual(generations, [f"{n:032x}" for n in (0, 3)])
             with self.assertRaisesRegex(ValueError, "Wrong commit"):

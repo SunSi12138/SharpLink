@@ -55,6 +55,8 @@ def verify(directory, commit):
         rules["check_cases"](report, selected)
         if name in ("node", "full"):
             rules["check_change_matrix"](report)
+        if name == "full":
+            rules["check_timers"](report, "Controlled")
         counts[name] = len(selected)
     require(not expected, "Missing integration report")
     return counts
