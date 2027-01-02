@@ -216,21 +216,22 @@ public sealed partial class JsonRpcBridgeDispatcher
                 if (method.MethodTimeout is { } value && value > TimeSpan.Zero && value < budget) budget = value;
                 deadline = RpcDeadline.Create(budget, clock);
             }
-            if (ReferenceEquals(parent.Clock, clock))
-                return parent.Deadline.IsEarlierOrEqual(deadline, clock.GetTimestamp()) ? parent.Deadline : deadline;
+            if (ReferenceEquals(parent.Clock, clock) && parent.Deadline.IsEarlierOrEqual(deadline, clock.GetTimestamp()))
+                deadline = parent.Deadline;
             TightenFromSource(parent, ref deadline);
             return deadline;
         }
 
-        // A foreign clock may advance independently after projection. Charge
-        // time spent sampling it to the existing budget as well.
+        // Even a system-clock interceptor can carry a projection of a foreign
+        // parent. Charge time spent sampling the chain to the existing budget.
         private static bool TightenFromSource(in SharpLinkParentDeadline parent, ref RpcDeadline deadline)
         {
-            if (!parent.Deadline.HasValue || parent.Clock is not { } source ||
-                ReferenceEquals(source, TimeProvider.System)) return false;
+            if (!parent.Deadline.HasValue || parent.Clock is null ||
+                ReferenceEquals(parent.Clock, TimeProvider.System) && parent.Deadline.Source is not ForeignParentDeadline)
+                return false;
             var clock = TimeProvider.System;
             var now = clock.GetTimestamp();
-            var remaining = parent.Deadline.GetRemaining(source);
+            var remaining = ForeignParentDeadline.Remaining(parent);
             if (remaining >= deadline.GetRemainingAt(now, clock.TimestampFrequency)) return false;
             deadline = RpcDeadline.Create(remaining, now, clock.TimestampFrequency);
             return true;
