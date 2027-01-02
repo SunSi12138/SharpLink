@@ -274,7 +274,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             Ensure(!decisionToken.IsCancellationRequested && !negotiating.IsCompleted && !replacing.IsCompleted &&
                    await b.TouchAsync(1, ct) == 101, "B is usable while the ordinary approval is pending");
             trace.Record("UnrelatedBServesWhileApplicationApprovalIsPending", a1, bBinding);
-            await AdvanceNStudyTimerAsync(clock, NStudyApprovalWindow, ct);
+            await AdvanceNStudyTimerAsync(clock, NStudyApprovalWindow, ct, () =>
+                !decisionToken.IsCancellationRequested && !negotiating.IsCompleted && !replacing.IsCompleted &&
+                !callbackExited.Task.IsCompleted && approvals.ActiveCount == 1);
             ClientVersionActivation? activation = null;
             Exception? error = null;
             try

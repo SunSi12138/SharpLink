@@ -1,3 +1,5 @@
+using SharpLink.UnitTests.Runtime;
+
 namespace SharpLink.IntegrationTests;
 
 public sealed partial class RuntimeAssemblyIntegrationTests
@@ -18,5 +20,55 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         if (system != UseRealTimerControl)
             throw new InvalidOperationException("Unexpected RPC timing source.");
         Console.WriteLine(system ? "RPC_TIMER_V1 System" : "RPC_TIMER_V1 Controlled");
+    }
+
+    // Only failed cleanup may move a paused clock. Even if advancing it releases
+    // the operation, the original wall-clock watchdog must still fail the test.
+    private static async Task AwaitTimerCleanupAsync(
+        Task operation, ManualTimeProvider? clock, string phase, int watchdogSeconds = 5)
+    {
+        if (operation.IsCompletedSuccessfully)
+            return;
+
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(watchdogSeconds));
+        try
+        {
+            await operation.WaitAsync(guard.Token);
+        }
+        catch (OperationCanceledException error) when (guard.IsCancellationRequested)
+        {
+            var timeout = new TimeoutException($"{phase} exceeded its {watchdogSeconds}s cleanup watchdog.", error);
+            try
+            {
+                if (!operation.IsCompleted)
+                    clock?.Advance(TimeSpan.FromSeconds(watchdogSeconds));
+                await operation.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception cleanupError)
+            {
+                // A genuine hang is a second failure. Report it now and keep
+                // observing the original operation if it subsequently faults.
+                ObserveLateTimerFailure(operation);
+                throw new AggregateException($"{phase} failed during bounded recovery ({operation.Status}).",
+                    timeout, cleanupError);
+            }
+            throw timeout;
+        }
+    }
+
+    private static void ObserveLateTimerFailure(Task operation)
+        => _ = operation.ContinueWith(static task => Console.Error.WriteLine(task.Exception),
+            CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted |
+            TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+
+    private static async ValueTask<SharpLinkAssemblyUnregisterResult> AwaitTimerUnregisterAsync(
+        ValueTask<SharpLinkAssemblyUnregisterResult> unregister, ManualTimeProvider? clock)
+    {
+        if (clock is null || unregister.IsCompleted)
+            return await unregister;
+
+        var operation = unregister.AsTask();
+        await AwaitTimerCleanupAsync(operation, clock, "Assembly unregister");
+        return await operation;
     }
 }

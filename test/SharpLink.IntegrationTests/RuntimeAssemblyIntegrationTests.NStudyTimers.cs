@@ -26,7 +26,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         return UseRealTimerControl ? null : (ManualTimeProvider)clock;
     }
 
-    private static async Task AdvanceNStudyTimerAsync(ManualTimeProvider? clock, TimeSpan window, CancellationToken ct)
+    private static async Task AdvanceNStudyTimerAsync(
+        ManualTimeProvider? clock, TimeSpan window, CancellationToken ct, Func<bool> stillPending)
     {
         if (clock is null)
             return;
@@ -37,7 +38,12 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         await WaitForNStudyAsync(() => clock.HasActiveTimerAt(due), ct);
         var tick = TimeSpan.FromTicks(1);
         clock.Advance(window - tick);
-        Ensure(clock.HasActiveTimerAt(due), "the endpoint keeps its original timer through the last tick");
+        // A matching timer alone does not prove the operation is still pending.
+        // Cross the deadline even if either sampled invariant failed.
+        var armed = clock.HasActiveTimerAt(due);
+        var pending = stillPending();
         clock.Advance(tick);
+        Ensure(armed, "the endpoint keeps its original timer through the last tick");
+        Ensure(pending, "the blocked operation must remain pending one tick before expiry");
     }
 }

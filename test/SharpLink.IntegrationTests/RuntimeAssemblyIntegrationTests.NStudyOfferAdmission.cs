@@ -59,7 +59,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 await WaitForNStudyAsync(() => session.VersionOfferPendingForDiagnostics, ct);
                 Ensure(!pending.IsCompleted && await b.TouchAsync(2, ct) == 102,
                     "the actual receive loop can dispatch B during a bounded offer rendezvous");
-                await AdvanceNStudyTimerAsync(clock, NStudyEnrollmentWindow, ct);
+                await AdvanceNStudyTimerAsync(clock, NStudyEnrollmentWindow, ct, () =>
+                    session.VersionOfferPendingForDiagnostics && !pending.IsCompleted && decisions == 0);
             }
             var denied = await pending.WaitAsync(TimeSpan.FromSeconds(3), ct);
             Ensure(!denied.Replacement.Succeeded && denied.DeclineReason == reason && denied.Change is not null &&
@@ -127,7 +128,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         {
             await WaitForNStudyAsync(() => lead.Session.VersionOfferPendingForDiagnostics, ct);
             Ensure(!replacing.IsCompleted, "the primary offer is awaiting enrollment");
-            await AdvanceNStudyTimerAsync(clock, NStudyEnrollmentWindow, ct);
+            await AdvanceNStudyTimerAsync(clock, NStudyEnrollmentWindow, ct, () =>
+                lead.Session.VersionOfferPendingForDiagnostics && !replacing.IsCompleted);
         }
         var replaced = await replacing;
         Ensure(await followers.WaitAsync(ct) is null && !replaced.Replacement.Succeeded &&

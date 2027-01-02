@@ -31,9 +31,15 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     private static async Task VerifyDynamicInputDrainAsync(string lifetime, string method, string terminal)
     {
         var clock = UseRealTimerControl ? null : new SharpLink.UnitTests.Runtime.ManualTimeProvider();
-        await using var harness = await DynamicHarness.CreateAsync(
+        var harness = await DynamicHarness.CreateAsync(
             sharedMemory: Environment.GetEnvironmentVariable("SHARPLINK_DRAIN_TRANSPORT") == "sharedmemory",
             configureServer: clock is null ? null : builder => builder.UseTimeProvider(clock));
+        await harness.RunTimerTestAsync(() => CheckInputDrainAndCollectionAsync(harness, lifetime, method, terminal, clock), clock);
+    }
+
+    private static async Task CheckInputDrainAndCollectionAsync(DynamicHarness harness, string lifetime, string method,
+        string terminal, SharpLink.UnitTests.Runtime.ManualTimeProvider? clock)
+    {
         var receiverClock = ((SharpLinkRuntimeContext)SnapshotField(harness.Server, "_runtimeContext")).TimeProvider;
         Ensure(ReferenceEquals(receiverClock, clock ?? TimeProvider.System),
             "input retirement must use the server's configured clock");
@@ -81,6 +87,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         object? proxy = await PrepareGeneratedServiceAsync(harness.Client, contract);
         var module = GetDynamicModule(harness.Server, plugin.ServiceAssembly);
         Task call;
+        Task? pendingRetirement = null;
         DrainReplacementContext? replacementContext = null;
         Assembly? replacement = null;
         if (method == "NotifyAsync")
@@ -108,6 +115,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                     return await retirement;
 
                 var pending = retirement.AsTask();
+                pendingRetirement = pending;
                 var due = clock.GetTimestamp() + grace.Ticks;
                 await WaitUntilAsync(() => pending.IsCompleted || clock.HasActiveTimerAt(due));
                 clock.Advance(grace - TimeSpan.FromTicks(1));
@@ -152,6 +160,11 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 "the full grace must precede forced retirement while physical input is held");
             Ensure(decodes == (method == "NotifyAsync" ? 0 : 1), "the decoder remains held through retirement");
         }
+        catch when (clock is not null)
+        {
+            harness.PendingTimerWork = Task.WhenAll(call, pendingRetirement ?? Task.CompletedTask);
+            throw;
+        }
         finally
         {
             codec.GetMethod("ReleaseDecode")!.Invoke(null, null);
@@ -160,6 +173,11 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         try
         {
             await call.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        catch (TimeoutException) when (clock is not null)
+        {
+            harness.PendingTimerWork = call;
+            throw;
         }
         catch (SharpLinkException exception) when (
             method == "ReceiveStreamAsync" && exception.Code == SharpLinkErrorCode.Unavailable)
@@ -174,18 +192,21 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         Ensure(module.RemainingCalls == 0 && module.RemainingStreams == 0, "module counters balance");
         if (replacement is not null)
         {
-            Ensure((await harness.Server.UnregisterAssemblyAsync(replacement, TimeSpan.FromSeconds(2))).ReferencesReleased,
+            Ensure((await AwaitTimerUnregisterAsync(
+                harness.Server.UnregisterAssemblyAsync(replacement, TimeSpan.FromSeconds(2)), clock)).ReferencesReleased,
                 "replacement service cleanup");
             replacement = null;
             replacementContext!.Unload();
             replacementContext = null;
         }
-        Ensure((await harness.Server.UnregisterAssemblyAsync(plugin.ContractAssembly, TimeSpan.FromSeconds(2))).ReferencesReleased,
+        Ensure((await AwaitTimerUnregisterAsync(
+            harness.Server.UnregisterAssemblyAsync(plugin.ContractAssembly, TimeSpan.FromSeconds(2)), clock)).ReferencesReleased,
             "server contract cleanup");
         Ensure((await harness.Client.UnregisterAssemblyAsync(plugin.ContractAssembly, TimeSpan.FromSeconds(2))).ReferencesReleased,
             "client contract cleanup");
         proxy = null;
         contract = codec = null!;
+        pendingRetirement = null;
         call = null!;
         return plugin.Unload();
     }

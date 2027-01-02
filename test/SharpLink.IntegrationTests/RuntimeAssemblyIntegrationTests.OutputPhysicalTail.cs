@@ -49,9 +49,17 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         // on the system clock. Replay the ownership variants on it too in CI.
         var serverClock = (lifetime == "Call" || shape == "Compiler") && !UseRealTimerControl
             ? new ManualTimeProvider(DateTimeOffset.UnixEpoch) : null;
-        await using var harness = await DynamicHarness.CreateAsync(
+        var harness = await DynamicHarness.CreateAsync(
             clientTimeProvider: clientClock, requestTimeout: TimeSpan.FromSeconds(2),
             configureServer: serverClock is null ? null : builder => builder.UseTimeProvider(serverClock));
+        await harness.RunTimerTestAsync(() => CheckOutputTailAndCollectionAsync(harness, clientClock, serverClock,
+            shape, tail, lifetime, cleanupFailure, callerCancel, stopWhileHeld, compilerLateFault), serverClock, clientClock);
+    }
+
+    private static async Task CheckOutputTailAndCollectionAsync(
+        DynamicHarness harness, ManualTimeProvider clientClock, ManualTimeProvider? serverClock,
+        string shape, string tail, string lifetime, bool cleanupFailure, bool callerCancel, bool stopWhileHeld, bool compilerLateFault)
+    {
         var weak = await ExercisePhysicalOutputTailAsync(harness, clientClock, serverClock, shape, tail, lifetime, cleanupFailure, callerCancel, stopWhileHeld, compilerLateFault)
             .ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         for (var attempt = 0; attempt < 10 && weak.IsAlive; attempt++)
@@ -95,8 +103,12 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var timer = Stopwatch.StartNew();
         SharpLinkDynamicModule? module = null;
         Task? call = null;
+        Task? warmup = null;
         Exception? terminal = null;
         SharpLinkAssemblyUnregisterResult? removal = null;
+        Task<SharpLinkAssemblyUnregisterResult>? retirement = null;
+        Task<SharpLinkAssemblyUnregisterResult>? unregister = null;
+        Exception? primaryFailure = null;
         bool held = false, premature = false, releasedAfter = false;
         long? serverRequestId = null, serverInitialRemainingTicks = null;
         var serverCancellationCause = new TaskCompletionSource<PhysicalTailServerCancellation>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -143,7 +155,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         };
         try
         {
-            await Invoke("WarmupAsync", CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+            warmup = Invoke("WarmupAsync", CancellationToken.None);
+            await warmup.WaitAsync(TimeSpan.FromSeconds(5));
+            warmup = null;
             Ensure(CodecCount("Serialized") == 1 && CodecCount("Deserialized") == 1,
                 "healthy public generated stream must exercise the actual custom codec on both endpoints");
             module = GetDynamicModule(harness.Server, plugin.ServiceAssembly);
@@ -236,7 +250,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             observations.Add(Snapshot("logical-deadline-tail-held"));
             // The same real connection must still dispatch healthy work while this
             // invocation owns a held output tail. A connection-pool replacement is not a control.
-            await Invoke("WarmupAsync", CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+            warmup = Invoke("WarmupAsync", CancellationToken.None);
+            await warmup.WaitAsync(TimeSpan.FromSeconds(5));
+            warmup = null;
             var currentConnections = ((ServerConnectionRegistry)typeof(SharpLinkServer).GetField("_connectionRegistry",
                 BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(harness.Server)!).SnapshotActive();
             Ensure(currentConnections.Length == 1 && ReferenceEquals(currentConnections[0], connection) &&
@@ -244,8 +260,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 "healthy second RPC must use the same original physical Session");
             observations.Add(Snapshot("same-session-healthy-rpc"));
             var grace = TimeSpan.FromSeconds(2);
-            var unregister = harness.Server.UnregisterAssemblyAsync(plugin.ServiceAssembly, grace)
-                .AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            retirement = harness.Server.UnregisterAssemblyAsync(plugin.ServiceAssembly, grace).AsTask();
+            unregister = retirement.WaitAsync(TimeSpan.FromSeconds(5));
             if (serverClock is not null)
             {
                 Ensure(serverClock.HasActiveTimerAt(serverClock.GetTimestamp() + grace.Ticks),
@@ -308,11 +324,20 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                     "bounded Stop must report the old physical call and defer its resources, not wait for or reclaim the held tail");
             }
         }
+        catch (Exception error)
+        {
+            primaryFailure = error;
+            if (serverClock is not null)
+                harness.PendingTimerWork = Task.WhenAll(
+                    terminal is null or TimeoutException ? call ?? Task.CompletedTask : Task.CompletedTask,
+                    warmup ?? Task.CompletedTask, retirement ?? Task.CompletedTask, unregister ?? Task.CompletedTask);
+            throw;
+        }
         finally
         {
-            service.GetMethod("Release")!.Invoke(null, null);
             try
             {
+                service.GetMethod("Release")!.Invoke(null, null);
                 if (call is not null)
                 {
                     await Signal("MoveExited").WaitAsync(TimeSpan.FromSeconds(5));
@@ -326,13 +351,29 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 }
                 observations.Add(Snapshot("released-user-gates"));
                 if (removal is null)
-                    observations.Add(new { phase = "cleanup-service", result = await harness.Server.UnregisterAssemblyAsync(plugin.ServiceAssembly, TimeSpan.FromSeconds(2)) });
+                {
+                    var cleanup = serverClock is null || retirement is null
+                        ? harness.Server.UnregisterAssemblyAsync(plugin.ServiceAssembly, TimeSpan.FromSeconds(2))
+                        : new ValueTask<SharpLinkAssemblyUnregisterResult>(retirement);
+                    observations.Add(new { phase = "cleanup-service", result = await AwaitTimerUnregisterAsync(cleanup, serverClock) });
+                }
                 if (stopWhileHeld)
                     await WaitUntilAsync(() => originalServerContract.State == SharpLinkDynamicModuleState.Released);
                 else
-                    observations.Add(new { phase = "cleanup-server-contract", result = await harness.Server.UnregisterAssemblyAsync(plugin.ContractAssembly, TimeSpan.FromSeconds(2)) });
-                observations.Add(new { phase = "cleanup-client-contract", result = await harness.Client.UnregisterAssemblyAsync(plugin.ContractAssembly, TimeSpan.FromSeconds(2)) });
+                {
+                    var result = await AwaitTimerUnregisterAsync(
+                        harness.Server.UnregisterAssemblyAsync(plugin.ContractAssembly, TimeSpan.FromSeconds(2)), serverClock);
+                    observations.Add(new { phase = "cleanup-server-contract", result });
+                }
+                var clientRemoval = await AwaitTimerUnregisterAsync(
+                    harness.Client.UnregisterAssemblyAsync(plugin.ContractAssembly, TimeSpan.FromSeconds(2)),
+                    serverClock is null ? null : clientClock);
+                observations.Add(new { phase = "cleanup-client-contract", result = clientRemoval });
                 observations.Add(Snapshot("contract-codecs-cleaned"));
+            }
+            catch (Exception cleanupError) when (primaryFailure is not null)
+            {
+                throw new AggregateException(primaryFailure, cleanupError);
             }
             finally
             {
@@ -368,6 +409,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         service = codec = contract = item = null!;
         consume = null!;
         call = null;
+        retirement = unregister = null;
         terminal = null;
         module = null;
         originalServerContract = null!;

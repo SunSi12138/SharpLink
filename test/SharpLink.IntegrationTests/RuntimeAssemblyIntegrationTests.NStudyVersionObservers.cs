@@ -107,7 +107,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             if (clock is not null)
                 Ensure(!callbackToken.IsCancellationRequested && slow.Snapshot().TimedOut == 0,
                     "the blocked observer is still active before the callback deadline");
-            await AdvanceNStudyTimerAsync(clock, TimeSpan.FromSeconds(2), ct);
+            await AdvanceNStudyTimerAsync(clock, TimeSpan.FromSeconds(2), ct, () =>
+                !callbackToken.IsCancellationRequested && slow.Snapshot() is { Active: true, TimedOut: 0 });
             await WaitForNStudyAsync(() => callbackToken.IsCancellationRequested && slow.Snapshot().TimedOut == 1 &&
                 independent.Any(notice => notice.Kind == VersionNoticeKind.Completed &&
                     notice.Change == activation.Change && notice.LocalPublicationOccurred), ct);

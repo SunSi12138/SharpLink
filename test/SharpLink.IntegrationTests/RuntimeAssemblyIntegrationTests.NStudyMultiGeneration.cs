@@ -45,7 +45,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var staleReplace = server.ReplaceAssemblyCoordinatedAsync(oldAssembly, newAssembly, a1.Contract,
                 [participant], TimeSpan.FromSeconds(5), Approve, ct).AsTask();
             var oldApprovalToken = await entered.Task.WaitAsync(ct);
-            await AdvanceNStudyTimerAsync(clock, NStudyApprovalWindow, ct);
+            await AdvanceNStudyTimerAsync(clock, NStudyApprovalWindow, ct, () =>
+                !oldApprovalToken.IsCancellationRequested && !staleJoin.IsCompleted && !staleReplace.IsCompleted &&
+                !callbackExited.Task.IsCompleted && approvals.ActiveCount == 1);
             var abandoned = await staleJoin.WaitAsync(ct);
             var refusal = await staleReplace.WaitAsync(ct);
             await WaitForNStudyAsync(() => oldApprovalToken.IsCancellationRequested, ct);

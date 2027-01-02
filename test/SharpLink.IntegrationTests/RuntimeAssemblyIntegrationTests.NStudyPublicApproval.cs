@@ -89,7 +89,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             if (!waitForTimeout)
                 finishCheck.TrySetResult();
             else
-                await AdvanceNStudyTimerAsync(clock, NStudyApprovalWindow, ct);
+                await AdvanceNStudyTimerAsync(clock, NStudyApprovalWindow, ct, () =>
+                    !token.IsCancellationRequested && !joining.IsCompleted && !replacing.IsCompleted &&
+                    !exited.Task.IsCompleted && approvals.ActiveCount == 1);
 
             await Task.WhenAll(joining, replacing).WaitAsync(ct);
             await exited.Task.WaitAsync(ct);
