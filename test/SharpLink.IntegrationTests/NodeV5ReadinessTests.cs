@@ -52,7 +52,7 @@ public sealed partial class NodeV5Tests
         await target.WaitForReadyAsync(TimeSpan.FromSeconds(5), token);
         var next = target.ReplaceAsync(new(["disabled"]), TimeSpan.FromSeconds(1), cancellationToken: token).AsTask();
         await connected.Task.WaitAsync(token);
-        await ExpectAsync<TimeoutException>(() => next, _ => true);
+        await ExpectAsync<RpcChangeException>(() => next, e => e.Code == RpcChangeCode.DeadlineExceeded);
         Check(target.Revision == 1 && target.Status.IsReady && await target.GetProxy<INodeV5Counter>().Add(40, token) == 42,
             "A receive-only replacement displaced the healthy target.");
     }
@@ -73,10 +73,14 @@ public sealed partial class NodeV5Tests
             started.TrySetResult(ct);
             return new(release.Task);
         }, TimeSpan.FromMinutes(1), token).AsTask();
-        var resolverToken = await started.Task.WaitAsync(token);
-        clock.Advance(TimeSpan.FromMinutes(1));
-        await ExpectAsync<TimeoutException>(() => refresh.WaitAsync(token), _ => resolverToken.IsCancellationRequested);
-        release.SetResult(new(42, new([])));
+        try
+        {
+            var resolverToken = await started.Task.WaitAsync(token);
+            clock.Advance(TimeSpan.FromMinutes(1));
+            await ExpectAsync<RpcChangeException>(() => refresh.WaitAsync(token),
+                e => e.Code == RpcChangeCode.DeadlineExceeded && resolverToken.IsCancellationRequested);
+        }
+        finally { release.TrySetResult(new(42, new([]))); }
         var receipt = await target.RefreshAsync(_ => ValueTask.FromResult(new NodeTargetResolution(1, new([]))),
             TimeSpan.FromSeconds(1), token);
         Check(receipt != null && target.Revision == 2, "Late resolution superseded a valid result.");

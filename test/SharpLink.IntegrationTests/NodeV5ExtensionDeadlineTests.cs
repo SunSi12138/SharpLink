@@ -90,7 +90,8 @@ public sealed partial class NodeV5Tests
             else
             {
                 clock.Advance(limit);
-                await ExpectAsync<TimeoutException>(() => update.WaitAsync(ct), _ => true);
+                await ExpectAsync<RpcChangeException>(() => update.WaitAsync(ct),
+                    e => e.Code == RpcChangeCode.DeadlineExceeded);
             }
             await notified.Task.WaitAsync(ct);
             Check(!returned.Task.IsCompleted && target.Revision == 1, "A failed resolver published a new revision.");
