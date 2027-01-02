@@ -448,3 +448,29 @@ test('an idle WebSocket still rejects an unexpected result while closing', async
   assert.equal(await peer.call('IQuotes.TotalAsync', [6, 7]), 42);
   await assert.rejects(ws.close(), /notification or WebSocket close/);
 });
+
+test('stream limits use the original UTF-8 value including escapes and spaces', async () => {
+  for (const [raw, size] of [
+    [JSON.stringify(Array(180).fill(true)), 901],
+    ['["' + '价'.repeat(340) + '"]', 1024],
+    ['[ "' + '价'.repeat(340) + '"]', 1025],
+    ['"' + '\\u0061'.repeat(171) + '"', 1028],
+    [JSON.stringify({ text: '"data": "not a member", ]}', nested: [1, 2] }), 56],
+  ]) {
+    assert.equal(Buffer.byteLength(raw), size);
+    const message = parseJson('{"jsonrpc":"2.0","meta":{"params":{"data":7}},"method":"$/stream/item",' +
+      '"params":{"slot":"$out","seq":0,"extra":{"data":8},"d\\u0061ta":  ' + raw + '  ,"call":"d:1"}}');
+    const tail = size > 1024 ? [cancelled] : [complete, terminal];
+    const { peer, sent, incoming } = streamPeer(accepted, message, ...tail, response(3, 42));
+    const items = peer.stream('Example.Values', []);
+    if (size > 1024) {
+      await assert.rejects(items.next(), /exceeds negotiated size/);
+      assert.deepEqual(sent.slice(2), [control('cancel')]);
+    } else {
+      assert.deepEqual(await items.next(), { done: false, value: JSON.parse(raw) });
+      assert((await items.next()).done);
+    }
+    assert.equal(await peer.call('IQuotes.TotalAsync', [6, 7]), 42);
+    assert.equal(incoming.length, 0);
+  }
+});
