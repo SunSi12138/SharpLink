@@ -211,7 +211,7 @@ def exercise_failed_notice():
     check(incoming, [])
 
 
-def exercise_wire_item(mode, raw, accepted):
+def exercise_wire_item(mode, raw, failure=None):
     from io import BytesIO
     from wire import Peer
 
@@ -233,7 +233,8 @@ def exercise_wire_item(mode, raw, accepted):
         json.dumps(dict(jsonrpc="2.0", id=1, result=CAPS)),
         json.dumps(control("accepted", inputCredit={})), item,
     ]
-    if accepted:
+    # A success can race the local cancellation for a non-finite item.
+    if failure is not BufferError:
         messages += [json.dumps(control("complete", slot="$out", count=1)),
                      json.dumps(dict(jsonrpc="2.0", id=2, result=dict(call="d:1", count=1)))]
     else:
@@ -243,16 +244,21 @@ def exercise_wire_item(mode, raw, accepted):
     wire = Peer(None, reader) if mode == "ws" else Stdio(SimpleNamespace(stdout=reader, stdin=None), mode == "framed")
     sent = []
     peer = RpcClient(SimpleNamespace(send=sent.append, receive=wire.receive))
-    if accepted:
-        check(list(peer.stream("Batch.Read", {})), [json.loads(raw)])
+    output = peer.stream("Batch.Read", {})
+    if failure is None:
+        check(list(output), [json.loads(raw)])
         check(sent[2:], [control("credit", slot="$out", credit=1)])
     else:
         try:
-            list(peer.stream("Batch.Read", {}))
-            raise AssertionError("Accepted an oversized wire item")
-        except BufferError as error:
-            check(str(error), "Stream item exceeds negotiated size")
+            item = next(output)
+        except failure as error:
+            if failure is BufferError:
+                check(str(error), "Stream item exceeds negotiated size")
+        else:
+            raise AssertionError(f"Delivered invalid wire item {item!r} over {mode}")
         check(sent[2:], [control("cancel")])
+    check(peer.pending, {})
+    check(peer.streams, {})
     check(peer.call("IQuotes.TotalAsync", [6, 7]), 42)
     check(peer.pending, {})
     check(peer.streams, {})
@@ -319,11 +325,15 @@ if __name__ == "__main__":
     exercise_failed_notice()
     exercise_upload_size()
     for mode in ("ws", "framed", "ndjson"):
-        exercise_wire_item(mode, json.dumps([True] * 180, separators=(",", ":")), True)
-        exercise_wire_item(mode, json.dumps([True] * 180), False)
-        exercise_wire_item(mode, '"' + "é" * 511 + '"', True)
-        exercise_wire_item(mode, '"' + "é" * 512 + '"', False)
-        exercise_wire_item(mode, '"' + r"\u0061" * 171 + '"', False)
+        exercise_wire_item(mode, json.dumps([True] * 180, separators=(",", ":")))
+        exercise_wire_item(mode, json.dumps([True] * 180), BufferError)
+        exercise_wire_item(mode, '"' + "é" * 511 + '"')
+        exercise_wire_item(mode, '"' + "é" * 512 + '"', BufferError)
+        exercise_wire_item(mode, '"' + r"\u0061" * 171 + '"', BufferError)
+        exercise_wire_item(mode, "9" * CAPS["maxItemBytes"])
+        exercise_wire_item(mode, r'{"n":1e400,"\u006e":[12.34,1e308,"NaN"]}')
+        for raw in ("1e400", '{"n":-1e500}', "[NaN]", "Infinity", "-Infinity", r'{"n":1,"\u006e":[NaN]}'):
+            exercise_wire_item(mode, raw, ValueError)
     exercise_idle_close()
     exercise_final_item()
     exercise_input_failure()
