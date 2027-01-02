@@ -681,7 +681,7 @@ public sealed class SharpLinkCliTests
                 Check(exit == 2 && stdout.ToString().Length == 0);
                 var diagnostic = stderr.ToString();
                 Check(diagnostic.Contains($"Contract {id} owner {schema.AssemblyHash}", StringComparison.Ordinal));
-                Check(diagnostic.Contains("Check assemblyHash.", StringComparison.Ordinal));
+                Check(diagnostic.TrimEnd().EndsWith("Check assemblyHash.", StringComparison.Ordinal));
                 Check(!diagnostic.Contains("cli-test", StringComparison.Ordinal));
                 Check(await File.ReadAllTextAsync(path, guard.Token) == "original" && folder.GetFiles().Length == 1);
             }

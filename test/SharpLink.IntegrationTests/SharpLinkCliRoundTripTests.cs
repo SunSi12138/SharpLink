@@ -1,6 +1,8 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Xml.Linq;
 using SharpLink.Schema;
 using CliProgram = SharpLink.Cli.Program;
@@ -234,10 +236,17 @@ public sealed class SharpLinkCliRoundTripTests
         var original = SharpLinkGeneratedAssemblyCatalog.CreateSnapshot().OfType<ISharpLinkGeneratedSchemaManifest>()
             .Single(item => item.OwnerAssembly == typeof(ICliSibling).Assembly);
         var hash = original.RpcAssemblyHash;
-        var manifest = new PairManifest(original, hash, new RpcHash128(hash.High ^ 1, hash.Low));
+        var manifest = new PairManifest(original, hash);
+        var current = original.GetSchemaWithEnumMembers(typeof(ICliSibling)).ToArray();
+        var stale = SharpLinkSchemaCodec.Encode(SharpLinkSchemaCodec.Decode(current) with
+        {
+            AssemblyHash = new RpcHash128(hash.High ^ 1, hash.Low)
+        });
         await using var server = SharpLinkNode.CreateBuilder().ListenTcp("cli", IPAddress.Loopback, 0)
             .AllowAnonymous("cli").AllowDiscovery("cli").UseGeneratedManifests([manifest]).Build();
-        await using var service = await server.CreateServiceAsync<ICliSibling>(new Store(), Expose.On("cli"), ct);
+        var store = new Store();
+        await using var service = await server.CreateServiceAsync<ICliSibling>(store, Expose.On("cli"), ct);
+        await using var primary = await server.CreateServiceAsync<ICliRoundTrip>(store, Expose.On("cli"), ct);
         await server.StartAsync(ct);
         var endpoint = (IPEndPoint)server.GetLocalEndPoint("cli")!;
         var contract = manifest.Contracts.Single(item => item.ContractType == typeof(ICliSibling));
@@ -246,20 +255,63 @@ public sealed class SharpLinkCliRoundTripTests
         try
         {
             var destination = Path.Combine(directory.FullName, command == "get" ? "schema.json" : "Contract.cs");
-            await File.WriteAllTextAsync(destination, "keep", ct);
+            byte[] keep = [0xff, 0x00, 0x42];
+            await File.WriteAllBytesAsync(destination, keep, ct);
+            if (!byId) manifest.SiblingReplies.Enqueue(current);
+            manifest.SiblingReplies.Enqueue(stale);
             using var output = new StringWriter();
             using var error = new StringWriter();
             var exit = await CliProgram.RunAsync([command, endpoint.ToString(), selection, "--force", "--output", destination],
                 output, error, ct);
             if (exit != 2 || output.ToString().Length != 0 || !error.ToString().Contains("assemblyHash", StringComparison.Ordinal)
-                || await File.ReadAllTextAsync(destination, ct) != "keep" || directory.GetFiles().Length != 1)
+                || !await PreservedAsync())
                 throw new InvalidOperationException($"Stale {command} export did not preserve the destination. Exit {exit}, {error}");
+            if (command != "pull") return;
+
+            var selected = manifest.Contracts.Single(item => item.ContractType == typeof(ICliRoundTrip));
+            var target = byId ? selected.ContractId.ToString(CultureInfo.InvariantCulture) : selected.ContractName;
+            var siblingId = contract.ContractId.ToString(CultureInfo.InvariantCulture);
+            await RejectAssemblyAsync(stale, 2, "Check assemblyHash.");
+            await RejectAssemblyAsync(Change(doc => doc["contractId"] = selected.ContractId), 2, "Check contractId.");
+            await RejectAssemblyAsync(Change(doc => doc["contractName"] = "private-value"), 2, "Check contractName.");
+            await RejectAssemblyAsync(Change(doc =>
+            {
+                doc["types"]![0]!["name"] = "private-value";
+                doc["types"]![0]!["elementTypeIndex"] = int.MaxValue;
+            }), 4, "(ProtocolViolation) Check types[0].");
+            await RejectAssemblyAsync("private-value"u8.ToArray(), 4, "(ProtocolViolation) Check $.");
+            await RejectAssemblyAsync([], 4, "(NotFound)");
+
+            byte[] Change(Action<JsonNode> edit)
+            {
+                var doc = JsonNode.Parse(current)!;
+                edit(doc);
+                return Encoding.UTF8.GetBytes(doc.ToJsonString());
+            }
+
+            async Task<bool> PreservedAsync()
+                => (await File.ReadAllBytesAsync(destination, ct)).SequenceEqual(keep) && directory.GetFiles().Length == 1;
+
+            async Task RejectAssemblyAsync(byte[] reply, int expected, string detail)
+            {
+                // List sees both contracts. Only the sibling's subsequent Get changes or disappears.
+                manifest.SiblingReplies.Enqueue(current);
+                manifest.SiblingReplies.Enqueue(reply);
+                using var stdout = new StringWriter();
+                using var stderr = new StringWriter();
+                var code = await CliProgram.RunAsync(["pull", endpoint.ToString(), target, "--assembly", "--verbose",
+                    "--force", "--output", destination], stdout, stderr, ct);
+                var diagnostic = stderr.ToString();
+                if (code != expected || stdout.ToString().Length != 0 || !manifest.SiblingReplies.IsEmpty ||
+                    !diagnostic.TrimEnd().EndsWith($"{detail} Contract {siblingId}.", StringComparison.Ordinal) ||
+                    diagnostic.Contains("private-value", StringComparison.Ordinal) || !await PreservedAsync())
+                    throw new InvalidOperationException($"Expected sibling failure {detail} with intact output. Exit {code}, {stderr}");
+            }
         }
         finally { directory.Delete(recursive: true); }
     }
 
-    private sealed class PairManifest(ISharpLinkGeneratedSchemaManifest original, RpcHash128 hash,
-        RpcHash128? documentHash = null)
+    private sealed class PairManifest(ISharpLinkGeneratedSchemaManifest original, RpcHash128 hash)
         : ISharpLinkGeneratedSchemaManifest
     {
         public int ApiVersion => original.ApiVersion;
@@ -276,12 +328,15 @@ public sealed class SharpLinkCliRoundTripTests
         public IReadOnlyList<string> Dependencies => original.Dependencies;
         public IReadOnlyList<string> ContractDependencies => original.ContractDependencies;
         public ReadOnlySpan<byte> GetSchema(Type type) => WithOwner(original.GetSchema(type));
-        public ReadOnlySpan<byte> GetSchemaWithEnumMembers(Type type) => WithOwner(original.GetSchemaWithEnumMembers(type));
+        internal ConcurrentQueue<byte[]> SiblingReplies { get; } = new();
+        public ReadOnlySpan<byte> GetSchemaWithEnumMembers(Type type)
+            => type == typeof(ICliSibling) && SiblingReplies.TryDequeue(out var reply)
+                ? reply : WithOwner(original.GetSchemaWithEnumMembers(type));
 
         // The published pair has a different fingerprint from the complete test assembly.
         private ReadOnlySpan<byte> WithOwner(ReadOnlySpan<byte> bytes)
             => bytes.IsEmpty ? default : SharpLinkSchemaCodec.Encode(
-                SharpLinkSchemaCodec.Decode(bytes) with { AssemblyHash = documentHash ?? hash });
+                SharpLinkSchemaCodec.Decode(bytes) with { AssemblyHash = hash });
     }
 
     private static void PrepareConsumer(string directory)
