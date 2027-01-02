@@ -64,7 +64,8 @@ public sealed partial class NodeV5Tests
         var serverBuilder = BuildSide(listener).Listen("peer", _ => ValueTask.FromResult<IServerTransportListener>(wire))
             .Authenticate("peer", verifier)
             .OnPeerConnected(peer => { wire.Accepted.Writer.TryWrite(peer); return default; });
-        var clientBuilder = BuildSide(dialer).Dial("peer", () => wire).Authenticate("peer", verifier);
+        var factory = new RecoveryDialer(wire);
+        var clientBuilder = BuildSide(dialer).Dial("peer", () => factory).Authenticate("peer", verifier);
         (reverse ? clientBuilder : serverBuilder).AllowCoordinatedPromotion("peer", barrier.ApproveAsync);
         await using var server = serverBuilder.Build();
         await using var client = clientBuilder.Build();
@@ -199,6 +200,11 @@ public sealed partial class NodeV5Tests
         if (phase == "published" && interruption == "cancel") CheckRecovery(result!.OperationId);
         else Check(local.Node.PendingRecovery(session).Length == 0, "A settled or withdrawn operation left pending recovery.");
         await local.FinishAsync(outcome, change, stopped, ct);
+        // Zero grace can return before the transport factory is disposed.
+        if (stopped && !reverse) await factory.Disposed.Task.WaitAsync(ct);
+        Check(remote.Node is { State: NodeState.Running, Fault: null } &&
+            local.Node.State == (stopped ? NodeState.Stopped : NodeState.Running),
+            "The interruption changed the wrong node's lifecycle.");
         await remote.FinishAsync(both ? promoted : staged, other, stopped: false, ct);
     }
 }
