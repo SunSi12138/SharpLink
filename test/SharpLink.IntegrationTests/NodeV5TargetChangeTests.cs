@@ -204,7 +204,7 @@ public sealed partial class NodeV5Tests
         try
         {
             Task pending = resolving
-                ? target.RefreshAsync(_ =>
+                ? (Task)target.RefreshAsync(_ =>
                 {
                     started.TrySetResult();
                     return new(release.Task);
