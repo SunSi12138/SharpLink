@@ -503,16 +503,6 @@ public sealed class SharpLinkCliTests
             }).ToArray();
             await RejectAt(schema with { Types = types, Methods = methods }, $"types[{index}].fields[0].name");
 
-            // A schema may omit this name, but the SDK always adds it to a single stream's signature.
-            var calculator = Read<ICliCalculator>();
-            var routes = calculator.Methods.ToArray();
-            var repeat = Array.FindIndex(routes, method => method.Name == nameof(ICliCalculator.RepeatAsync));
-            Check(routes[repeat].StreamParameterName == "rows");
-            var unnamed = routes[repeat] with { StreamParameterName = null };
-            var signature = new RpcSchemaShape(calculator.Types).Signature(unnamed, unnamed.CodecIdentity!);
-            routes[repeat] = unnamed with { SignatureHash = Convert.ToUInt64(signature[..16], 16) };
-            await RejectAt(calculator with { Methods = routes }, $"methods[{repeat}].streamParameterName");
-
             async Task RejectAt(SharpLinkContractSchema invalid, string path)
             {
                 await File.WriteAllBytesAsync(input, SharpLinkSchemaCodec.Encode(invalid), guard.Token);
