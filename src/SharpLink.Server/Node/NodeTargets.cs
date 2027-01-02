@@ -340,13 +340,16 @@ public sealed class RpcTarget : IAsyncDisposable
         cancellationToken.ThrowIfCancellationRequested();
         using var change = _node.BeginTargetChange(this, expectedRevision);
         var deadline = timeout == Timeout.InfiniteTimeSpan ? default : RpcDeadline.Create(timeout, _node.Clock);
-        using var limit = new DeadlineCancellation(timeout, _node.Clock, cancellationToken, change.Lifetime,
-            separateWait: resolver != null);
+        using var limit = new DeadlineCancellation(Timeout.InfiniteTimeSpan, _node.Clock, cancellationToken,
+            change.Lifetime, separateWait: resolver != null);
         var token = limit.Token;
         TargetSet? next = null;
         try
         {
+            // A late timer factory must not extend either resolution or warm-up.
+            if (deadline.HasValue) limit.ArmOutbound(ref deadline, _node.Clock);
             cancellationToken.ThrowIfCancellationRequested();
+            token.ThrowIfCancellationRequested();
             NodeTargetResolution? snapshot = null;
             if (resolver != null)
             {
