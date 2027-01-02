@@ -137,11 +137,14 @@ public sealed partial class NodeV5Tests
     }
 
     [Test]
-    public async Task RequestCompressorSeesTheRemainingBudgetBeforeAdmission()
+    [Arguments(0)]
+    [Arguments(100)]
+    public async Task RequestCompressorSeesTheRemainingBudgetBeforeAdmission(int setupMs)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
-        var clock = new ManualTimeProvider();
+        var clock = new InboundBudgetClock();
+        var setup = TimeSpan.FromMilliseconds(setupMs);
         var limit = TimeSpan.FromMilliseconds(500);
         var compressor = new BlockingRequestCompressor(ct);
         using var runtime = new SharpLinkRuntimeContextBuilder().UseTimeProvider(clock)
@@ -159,14 +162,19 @@ public sealed partial class NodeV5Tests
         var peer = await client.ConnectAsync("dial", ct);
         var handle = peer.CreateProxy<ICompressionService>();
         await handle.PrepareAsync(TimeSpan.FromSeconds(5), ct);
+        clock.Creating = (_, _) => clock.Time.Advance(setup);
         var call = Task.Run(async () => await handle.Service.EchoBytesAsync(new byte[8192]), ct);
         var token = await compressor.Entered.Task.WaitAsync(ct);
-        clock.Advance(limit - TimeSpan.FromTicks(1));
+        clock.Time.Advance(limit - setup - TimeSpan.FromTicks(1));
         Check(!token.IsCancellationRequested && !call.IsCompleted, "Compression deadline fired early.");
-        clock.Advance(TimeSpan.FromTicks(1));
+        clock.Time.Advance(TimeSpan.FromTicks(1));
+        var expired = token.IsCancellationRequested;
+        // Release the blocked compressor even if its timer was started late.
+        if (!expired) clock.Time.Advance(setup);
         await compressor.Notified.Task.WaitAsync(ct);
         await ExpectAsync<SharpLinkException>(() => call.WaitAsync(ct),
             e => e.Code == SharpLinkErrorCode.DeadlineExceeded);
+        Check(expired, "Timer setup extended the request compressor's deadline.");
         Check(peer.IsActive && server.AdmissionSnapshot.Active == 0 && client.CompressionSnapshot == default,
             "An expired pre-submission compressor consumed admission or reported a successful write.");
         Check((await handle.Service.EchoBytesAsync([42])).Single() == 42, "Compression timeout closed the peer.");
