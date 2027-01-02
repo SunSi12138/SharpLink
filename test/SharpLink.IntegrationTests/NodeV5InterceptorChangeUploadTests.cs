@@ -6,6 +6,7 @@ public sealed partial class NodeV5Tests
 {
     [Test]
     [Arguments("reply")]
+    [Arguments("blocked-upload")]
     [Arguments("stop")]
     [Arguments("abandon")]
     public async Task EarlyOutputCompletionStopsPendingInputHooksAndRetainsTheirCallbacks(string terminal)
@@ -14,6 +15,9 @@ public sealed partial class NodeV5Tests
         using var caller = new CancellationTokenSource();
         using var resume = new ManualResetEventSlim();
         using var releaseCallback = new ManualResetEventSlim();
+        using var releaseUpload = new ManualResetEventSlim();
+        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken input = default;
         var ct = guard.Token;
         var incoming = new Pipe();
         var outgoing = new Pipe();
@@ -30,6 +34,17 @@ public sealed partial class NodeV5Tests
             SharpLinkInterceptorRegistration.RequestMessages<int>((item, context) =>
             {
                 var token = context.CancellationToken;
+                if (terminal == "blocked-upload")
+                {
+                    input = token;
+                    // A later registration on the wire upload token runs
+                    // before its callbacks can forward cancellation.
+                    source.Token.Register(() =>
+                    {
+                        blocked.TrySetResult();
+                        releaseUpload.Wait(ct);
+                    });
+                }
                 token.Register(() =>
                 {
                     callback.TrySetResult();
@@ -47,6 +62,8 @@ public sealed partial class NodeV5Tests
             SharpLinkInterceptorRegistration.Response<int>((value, context) =>
             {
                 context.CancellationToken.ThrowIfCancellationRequested();
+                if (terminal == "blocked-upload")
+                    Check(input.IsCancellationRequested, "The response stage would wait for a blocked upload callback.");
                 Interlocked.Increment(ref responses);
                 return value;
             })
@@ -70,6 +87,8 @@ public sealed partial class NodeV5Tests
             {
                 await wire.WriteAsync(5, 0, 1, [.. new byte[8], .. I32(42)]);
                 Check(await result!.WaitAsync(ct) == 42 && responses == 1, "The pending hook changed the early result.");
+                if (terminal == "blocked-upload") await blocked.Task.WaitAsync(ct);
+                releaseUpload.Set();
             }
             else
             {
@@ -94,6 +113,7 @@ public sealed partial class NodeV5Tests
         finally
         {
             resume.Set();
+            releaseUpload.Set();
             releaseCallback.Set();
             peer.Abort();
             if (first is { IsCompleted: false }) await CancelFailedInterceptorCallAsync(first, caller, ct);
