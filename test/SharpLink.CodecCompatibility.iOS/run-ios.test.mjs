@@ -12,6 +12,8 @@ const other = '00000000-0000-0000-0000-000000000002';
 const containerCommand = `simctl get_app_container ${selected} com.sharplink.codeccompat.ios data\n`;
 const launchCommand = `simctl launch --terminate-running-process ${selected} com.sharplink.codeccompat.ios`;
 const terminateCommand = `simctl terminate ${selected} com.sharplink.codeccompat.ios`;
+const owned = { IOS_SIMULATOR_UDID: selected, IOS_SIMULATOR_OWNED_UDID: selected };
+const ownedEnv = `IOS_SIMULATOR_UDID=${selected}\nIOS_SIMULATOR_OWNED_UDID=${selected}\n`;
 const produce = ['produce', 'corpus', 'revision', '11', 'net11.0-ios/iossimulator-arm64'];
 const verify = ['verify', 'corpus', 'out/report.json', ...produce.slice(2)];
 const identity = {
@@ -43,6 +45,7 @@ case "$2" in
                 fi ;;
             error) echo "inventory unavailable" >&2; exit 6 ;;
             invalid) echo 'malformed'; exit 0 ;;
+            running) echo '{"devices":{"iOS-27":[{"isAvailable":true,"name":"iPhone","udid":"${selected}","state":"Booted"}]}}'; exit 0 ;;
             missing) echo '{"devices":{"iOS-27":[]}}'; exit 0 ;;
             alias) echo '{"devices":{"iOS-27":[{"isAvailable":true,"name":"iPhone","udid":"booted"}]}}'; exit 0 ;;
         esac
@@ -51,6 +54,8 @@ case "$2" in
             {"isAvailable":true,"name":"iPhone","udid":"${other}","state":"Booted"}
         ]}}'
         ;;
+    boot) if [ -n "$FAIL_START" ]; then echo "boot refused" >&2; exit 8; fi ;;
+    shutdown) if [ -n "$HANG_SHUTDOWN" ]; then exec sleep 10; fi ;;
     bootstatus)
         if [ -n "$FAIL_BOOT" ]; then echo "boot error" >&2; exit 9; fi
         : > booted ;;
@@ -89,7 +94,8 @@ esac
             cwd, timeout: 5_000, encoding: 'utf8', killSignal: 'SIGKILL',
             env: {
                 ...process.env, PATH: `${cwd}:${process.env.PATH}`, GITHUB_ACTIONS: 'true',
-                IOS_SIMULATOR_UDID: selected, FAIL_BOOT: '', FAIL_INSTALL: '',
+                IOS_SIMULATOR_UDID: selected, IOS_SIMULATOR_OWNED_UDID: '',
+                FAIL_START: '', FAIL_BOOT: '', FAIL_INSTALL: '', HANG_SHUTDOWN: '',
                 LIST_MODE: '', CONTAINER_MODE: '', HANG: '', RESULT: '', ...env
             }
         });
@@ -102,19 +108,47 @@ esac
 test('boot, install and both probes stay on the exported UDID without a post-boot inventory', t => {
     const { run, read } = fixture(t);
     assert.equal(run(['boot', 'env'], { IOS_SIMULATOR_UDID: '' }).status, 0);
-    assert.equal(read('env'), `IOS_SIMULATOR_UDID=${selected}\n`);
-    const env = { IOS_SIMULATOR_UDID: read('env').trim().split('=')[1] };
+    assert.equal(read('env'), ownedEnv);
+    const env = Object.fromEntries(read('env').trim().split('\n').map(line => line.split('=')));
     assert.equal(run(['install', 'Codec.app'], env).status, 0);
     assert.equal(run(produce, { ...env, RESULT: JSON.stringify(corpus) }).status, 0);
     assert.equal(read('corpus/cases/a'), 'a');
     assert.equal(run(verify, { ...env, RESULT: JSON.stringify(report) }).status, 0);
     assert.deepEqual(JSON.parse(read('out/report.json')), report);
-    const [inventory, boot, install, ...commands] = read('commands').trim().split('\n');
+    assert.equal(run(['shutdown'], env).status, 0);
+    const [inventory, boot, ready, install, ...commands] = read('commands').trim().split('\n');
     assert.equal(inventory, 'simctl list devices available -j');
-    assert.equal(boot, `simctl bootstatus ${selected} -b`);
+    assert.equal(boot, `simctl boot ${selected}`);
+    assert.equal(ready, `simctl bootstatus ${selected}`);
     assert.equal(install, `simctl install ${selected} Codec.app`);
     const probe = [containerCommand.trim(), launchCommand, terminateCommand];
-    assert.deepEqual(commands, [...probe, ...probe]);
+    assert.deepEqual(commands, [...probe, ...probe, `simctl shutdown ${selected}`]);
+});
+
+test('an already booted simulator is never claimed or shut down', t => {
+    const { run, read } = fixture(t);
+    assert.equal(run(['boot', 'env'], { LIST_MODE: 'running' }).status, 0);
+    assert.equal(read('env'), `IOS_SIMULATOR_UDID=${selected}\nIOS_SIMULATOR_OWNED_UDID=\n`);
+    for (const env of [{}, { IOS_SIMULATOR_OWNED_UDID: other },
+        { IOS_SIMULATOR_UDID: 'booted', IOS_SIMULATOR_OWNED_UDID: 'booted' }]) {
+        assert.equal(run(['shutdown'], env).status, 1);
+    }
+    assert.equal(read('commands'), `simctl list devices available -j\nsimctl bootstatus ${selected}\n`);
+});
+
+test('a refused boot never grants permission to shut down the simulator', t => {
+    const { run, read, cwd } = fixture(t);
+    assert.equal(run(['boot', 'env'], { FAIL_START: '1' }).status, 1);
+    assert.equal(read('commands'), `simctl list devices available -j\nsimctl boot ${selected}\n`);
+    assert.ok(!existsSync(path.join(cwd, 'env')));
+});
+
+test('shutdown is bounded and never retried', t => {
+    const { run, read } = fixture(t);
+    const result = run(['shutdown'], { ...owned, HANG_SHUTDOWN: '1', SHARPLINK_IOS_SIMCTL_TIMEOUT_MS: '250' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Finished simctl shutdown .*error=ETIMEDOUT/);
+    assert.equal(read('commands'), `simctl shutdown ${selected}\n`);
 });
 
 test('bootstatus failure cannot publish a target', t => {
@@ -123,6 +157,7 @@ test('bootstatus failure cannot publish a target', t => {
     assert.equal(failure.status, 1);
     assert.match(failure.stderr, /exit=9[\s\S]*boot error/);
     assert.equal(read('commands').match(/simctl bootstatus/g).length, 1);
+    assert.ok(read('commands').endsWith(`simctl shutdown ${selected}\n`));
     assert.ok(!existsSync(path.join(cwd, 'env')));
 });
 
@@ -134,7 +169,7 @@ for (const mode of ['once', 'always']) {
         assert.match(result.stderr, /error=ETIMEDOUT[\s\S]*stalled device inventory[\s\S]*Retrying/);
         assert.equal(read('commands').match(/simctl list devices available -j/g).length, 2);
         assert.equal(read('commands').includes('bootstatus'), mode === 'once');
-        if (mode === 'once') assert.equal(read('env'), `IOS_SIMULATOR_UDID=${selected}\n`);
+        if (mode === 'once') assert.equal(read('env'), ownedEnv);
         else assert.ok(!existsSync(path.join(cwd, 'env')));
     });
 }
@@ -210,11 +245,17 @@ test('a local booted alias cannot be resolved again after a container timeout', 
 
 test('hung launch fails with a timestamp and the original timeout, without retrying', t => {
     const { run, read } = fixture(t);
-    const result = run(produce, { HANG: '1', SHARPLINK_IOS_SIMCTL_TIMEOUT_MS: '250' });
+    const result = run(produce, { HANG: '1', LIST_MODE: 'error', SHARPLINK_IOS_SIMCTL_TIMEOUT_MS: '250' });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /\[\d{4}-.*Z\] \[iOS\] Starting xcrun simctl launch/);
     assert.match(result.stderr, /Finished simctl launch .*signal=SIGKILL error=ETIMEDOUT/);
-    assert.deepEqual(read('commands').trim().split('\n'), [containerCommand.trim(), launchCommand, terminateCommand]);
+    assert.match(result.stderr, /inventory unavailable/);
+    assert.match(result.stderr, /simulator log[\s\S]*Simulator command failure: xcrun simctl launch .*error=ETIMEDOUT/);
+    const commands = read('commands').trim().split('\n');
+    assert.equal(commands.filter(command => command.startsWith('simctl launch ')).length, 1);
+    assert.deepEqual(commands.slice(0, 2), [containerCommand.trim(), launchCommand]);
+    assert.ok(commands.some(command => command.startsWith(`simctl spawn ${selected} log show`)));
+    assert.equal(commands.at(-1), terminateCommand);
 });
 
 test('a missing result still triggers cleanup before retry and after the last attempt', t => {

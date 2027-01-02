@@ -138,14 +138,26 @@ async function bootSimulator(envFile) {
             && udidPattern.test(device.udid));
         if (!phone) continue;
         trace(`Selected ${phone.name} ${phone.udid} on ${runtime} (${phone.state})`);
-        // bootstatus waits for this device's services. A second global inventory can
-        // hang after startup. Installation and both probes must use this exact UDID.
-        const output = simctl(['bootstatus', phone.udid, '-b'], { timeout: remainingMs(deadline) });
-        trace(`bootstatus succeeded for ${phone.udid}: ${output.trim()}`);
-        await fs.appendFile(envFile, `IOS_SIMULATOR_UDID=${phone.udid}\n`);
+        // bootstatus -b can reuse another process's device. Only a successful,
+        // explicit boot of a stopped device gives this job permission to shut it down.
+        const owned = phone.state === 'Shutdown';
+        if (owned) simctl(['boot', phone.udid], { timeout: remainingMs(deadline) });
+        try {
+            const output = simctl(['bootstatus', phone.udid], { timeout: remainingMs(deadline) });
+            trace(`bootstatus succeeded for ${phone.udid}: ${output.trim()}`);
+            await fs.appendFile(envFile,
+                `IOS_SIMULATOR_UDID=${phone.udid}\nIOS_SIMULATOR_OWNED_UDID=${owned ? phone.udid : ''}\n`);
+        } catch (error) {
+            if (owned) shutdown(phone.udid, true);
+            throw error;
+        }
         return;
     }
     throw new Error('No available iPhone simulator found.');
+}
+
+function shutdown(udid, optional = false) {
+    simctl(['shutdown', udid], { timeout: Math.min(commandTimeoutMs, 10_000), optional });
 }
 
 function terminate() {
@@ -177,6 +189,14 @@ async function waitForResult(resultPath, launchOutput) {
     }
 
     trace(`Probe result timed out after launch: ${launchOutput.trim()}`);
+    collectDiagnostics();
+    const error = new Error(
+        `iOS simulator probe timed out after ${probeTimeoutMs} ms waiting for container result file.`);
+    error.code = probeTimeoutCode;
+    throw error;
+}
+
+function collectDiagnostics() {
     for (const args of [
         ['list', 'devices'],
         ['get_app_container', simulator, bundleId, 'app'],
@@ -190,10 +210,6 @@ async function waitForResult(resultPath, launchOutput) {
     ]) {
         trace(simctl(args, { timeout: 15_000, optional: true }));
     }
-    const error = new Error(
-        `iOS simulator probe timed out after ${probeTimeoutMs} ms waiting for container result file.`);
-    error.code = probeTimeoutCode;
-    throw error;
 }
 
 function validateProbeResult(parsed, mode, commit, sdkVersion, targetFramework) {
@@ -267,9 +283,15 @@ async function runIos(mode, producerRoot, outputPath, commit, sdkVersion, target
 
             await fs.rm(resultPath, { force: true });
             if (input !== null) await fs.writeFile(inputPath, input, 'utf8');
-            const launchOutput = simctl(
-                ['launch', '--terminate-running-process', simulator, bundleId],
-                { env: launchEnv });
+            let launchOutput;
+            try {
+                launchOutput = simctl(
+                    ['launch', '--terminate-running-process', simulator, bundleId],
+                    { env: launchEnv });
+            } catch (error) {
+                if (error.cause?.code === 'ETIMEDOUT') collectDiagnostics();
+                throw error;
+            }
             trace(`iOS simulator launch attempt ${attempt}/${maxProbeAttempts}: ${launchOutput.trim()}`);
 
             try {
@@ -315,6 +337,11 @@ try {
     }
     if (mode === 'boot' && args.length === 1) {
         await bootSimulator(args[0]);
+    } else if (mode === 'shutdown' && args.length === 0) {
+        if (!udidPattern.test(simulator) || simulator !== process.env.IOS_SIMULATOR_OWNED_UDID) {
+            throw new Error('Refusing to shut down a simulator this job did not boot.');
+        }
+        shutdown(simulator);
     } else if (mode === 'install' && args.length === 1) {
         simctl(['install', simulator, args[0]], { timeout: 300_000 });
     } else if (mode === 'produce' && args.length === 4) {
@@ -322,7 +349,7 @@ try {
     } else if (mode === 'verify' && args.length === 5) {
         await runIos(mode, ...args);
     } else {
-        console.error('Usage: run-ios.mjs boot <github-env-file> | install <app>');
+        console.error('Usage: run-ios.mjs boot <github-env-file> | install <app> | shutdown');
         console.error('   or: run-ios.mjs produce <corpus-output> <commit> <sdk> <target-framework>');
         console.error('   or: run-ios.mjs verify <producer-root> <report-output> <commit> <sdk> <target-framework>');
         process.exitCode = 2;

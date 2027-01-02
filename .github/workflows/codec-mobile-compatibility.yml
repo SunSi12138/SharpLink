@@ -334,6 +334,14 @@ jobs:
           console.log(`Validated iOS CoreCLR cross-platform semantic report with ${report?.results?.length ?? 0} result(s) and no blockers.`);
           NODE
 
+      - name: Shut down the simulator booted by this job
+        if: ${{ always() && env.IOS_SIMULATOR_OWNED_UDID != '' }}
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          set -o pipefail
+          node test/SharpLink.CodecCompatibility.iOS/run-ios.mjs shutdown 2>&1 | tee -a "$IOS_SIMULATOR_LOG"
+
       - name: Upload iOS CoreCLR evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
