@@ -1,6 +1,6 @@
 # RFC-512　配置写入屏障验收矩阵
 
-按 [RFC-512「验收」](./RFC-512-control-plane.md#验收) 和 [5.0 Server 公开接口](../../../eng/public-api/5.0.0/SharpLink.Server.api.txt) 逐项核对。**本表仅索引测试源码，未核实同版发现、执行和通过情况。** 新增分阶段用例按 `7dcd87fc` 核对。补充断言沿用 `5de7e634` 基线，其中 P1、P2、I1、I2 另按 `cb9a5d1e` 核对。签收还需同一候选版本的逐例报告，参见[验收证据索引](./TEST-EVIDENCE.md)。
+按 [RFC-512「验收」](./RFC-512-control-plane.md#验收) 和 [5.0 Server 公开接口](../../../eng/public-api/5.0.0/SharpLink.Server.api.txt) 逐项核对。**本表仅索引测试源码，未核实同版发现、执行和通过情况。** 新增分阶段用例按 `1d868177` 核对。补充断言沿用 `5de7e634` 基线，其中 P1、P2、I1、I2 另按 `cb9a5d1e` 核对。签收还需同一候选版本的逐例报告，参见[验收证据索引](./TEST-EVIDENCE.md)。
 
 ## 读表和复测
 
@@ -18,7 +18,7 @@
 - **锁前** 使用 [AtNodeChangeGate](../../../test/SharpLink.IntegrationTests/NodeV5ChangeBarrier.cs)。测试持有节点锁，待专用线程进入委托并处于 `WaitSleepJoin` 时注入事件。定位依赖当前实现的首个阻塞点，线程状态不能标识具体锁。未在锁内检查与交换之间插入事件。
 - **读前** 仅在同步入口已返回 `ValueTask`、调用方尚未读取结果时注入。**挂起** 表示提交后确有未完成的交付步骤，见各方法指定的定时器、传输或引用归还屏障。**待释放** 表示撤回已生效，释放入口返回的任务还在等待清理。不能把三种时点互换。
 - **即** 表示本次提交没有置换待排空的资源。事件改在取得结果后立即注入，核零剩余、已释放和回执稳定。目标创建只有句柄，核原句柄及所有权。**～** 表示部分覆盖，如没有注册修订或退役回执的相邻操作。内部提交、未固定先后的并发写和带新条件的后续写也只能作补充。
-- 同修订指相同的 `PublisherEpoch`、`RegistrationId` 和 `Revision`。创建无前置修订，改用同契约或同名目标争夺首次所有权，重复者应为 `AlreadyExists`。仅数字条件默认来自接收者。省略条件时，B 在 A 进入前提交只检验后续写或重复撤回。同修订竞争须在 A 取修订后安排 B。S14 和 T11 的省略条件分支让 B 在入口前先撤回，未覆盖 B 先替换、A 在同一存活所有者上接续提交。异域、跨代次、解析源修订、定时器到期或取消观察均另计。
+- 同修订指相同的 `PublisherEpoch`、`RegistrationId` 和 `Revision`。创建无前置修订，改用同契约或同名目标争夺首次所有权，重复者应为 `AlreadyExists`。仅数字条件默认来自接收者。省略条件时，B 在 A 进入前提交只检验后续写或重复撤回。同修订竞争须在 A 取修订后安排 B。S14 和 T11 的省略条件分支让 B 在入口前先撤回。B 先替换、A 在同一存活所有者上接续提交的目标测试见 T15。异域、跨代次、解析源修订、定时器到期或取消观察均另计。
 - 除另注外，每行同时查直接入口和同名 `Try…Async`。对照 [RpcChangeExtensions](../../../src/SharpLink.Server/Node/RpcChangeExtensions.cs) 的 `expectedChange`、实例方法的 `expectedRevision` 和省略条件。创建没有条件参数，目标刷新没有数字条件。预期拒绝分别核 `RpcChangeException.Code` 与 `ChangeResult.Code`，参数错误、调用方取消及解析器异常另验。
 
 ## 服务与灰度
@@ -52,9 +52,9 @@
 | 写域与入口 | 准备前 | 交换前 | 交换后 | 排空中 | 补充断言 |
 | --- | --- | --- | --- | --- | --- |
 | 创建 · `SharpLinkNode.CreateTargetAsync` | T10 | T10 | 读前 T10 | 即 T10 | T1、T2 |
-| 替换 · `RpcTarget.ReplaceAsync` | T11 | T11 | 挂起 T12 | T12、～T14 | T1–T7 |
-| 刷新 · `RpcTarget.RefreshAsync` | T11 | T11 | 挂起 T12 | T12、～T14 | T2、T4、T6、T8 |
-| 撤回 · `RpcTarget.RemoveAsync` | T11 | 锁前 T11 | 读前 T12 | T12、～T14 | T1、T2、T4、T9 |
+| 替换 · `RpcTarget.ReplaceAsync` | T11、T15 | T11 | 挂起 T12 | T12、T14 | T1–T7 |
+| 刷新 · `RpcTarget.RefreshAsync` | T11、T15 | T11 | 挂起 T12 | T12、T14 | T2、T4、T6、T8 |
+| 撤回 · `RpcTarget.RemoveAsync` | T11、T15 | 锁前 T11 | 读前 T12 | T12、T14 | T1、T2、T4、T9 |
 | 准入 · `SharpLinkNode.UpdateAdmissionAsync` | P5 | 锁前 P4 | 读前 P4 | 即 P5 | P1、P2 |
 | 请求压缩 · `UpdateCompressionAsync(responses: false)` | P5 | 锁前 P4 | 读前 P4 | 即 P5 | P1–P3 |
 | 响应压缩 · `UpdateCompressionAsync(responses: true)` | P5 | 锁前 P4 | 读前 P4 | 即 P5 | P1–P3 |
@@ -82,7 +82,7 @@
 
 ## 方法与断言索引
 
-以下新增方法位于 [SharpLink.IntegrationTests](../../../test/SharpLink.IntegrationTests/) 的 `NodeV5Tests`。表内组数按源码参数静态展开，合计 **2,071 组**，其中组写入按未标注的布尔参数展开两值，策略不含 P1、P2 原有的 6 组。发现清单、用例标识及执行结果均待同版报告核实。编号在多格出现时按方法与参数去重。
+以下新增方法位于 [SharpLink.IntegrationTests](../../../test/SharpLink.IntegrationTests/) 的 `NodeV5Tests`。表内组数按源码参数静态展开，合计 **2,107 组**，其中组写入按未标注的布尔参数展开两值，策略不含 P1、P2 原有的 6 组。发现清单、用例标识及执行结果均待同版报告核实。编号在多格出现时按方法与参数去重。
 
 - `useTry/viaTry/tryWrite` 取 `false/true` 分别对应直接及 Try。`stamp/number/implicit` 依次为完整、数字和省略条件，G7–G9 用 `omitted` 表示省略，可空数字参数传 `null`。A 省略条件时，提交后到来的同修订 B 仍须显式使用旧条件。
 - `race/interruption/interference` 取 `stop/writer/cancel`，策略把写者记作 `compete`，拦截器分 `same/opposite`，会话另有 `replay`。阶段通常依次为 `before/prepared/published/draining`，G6–G10 用 `committed` 表示交换后，G8–G10 和 T12、T13 用 `drain` 表示排空中。即时核对用 `immediate`，其他取值见下表。
@@ -126,13 +126,14 @@
 | T11 | [`TargetWritersDiscardSupersededSnapshotsBeforePublication`](../../../test/SharpLink.IntegrationTests/NodeV5TargetChangeBarrierTests.cs) | 96 | `prepared` 在替换或刷新复制端点时暂停，撤回在取锁前。核复制及解析次数、原快照、源修订、赢家回执。准备前省略条件且 B 先撤回并同名重建时，原句柄不能改写新所有者，重复撤回复用旧回执。 |
 | T12 | [`TargetPublicationRetainsItsReceiptAndPendingResolver`](../../../test/SharpLink.IntegrationTests/NodeV5TargetChangeDrainTests.cs) | 96 | `published` 在替换或刷新交换后暂停期限定时器的释放，撤回只在同步返回后、读取结果前注入。`drain` 已取得修订 2 回执。B 持原完整条件撤回报 Conflict。停止另撤回替换或刷新结果至修订 3。核原回执、观察取消及旧解析器仅退出一次。迟到的源修订 77 不得覆盖刷新值 42、改写未刷新值 −1 或复活目标。 |
 | T13 | [`TargetDisposalJoinsOneWithdrawalAcrossThePublicationGate`](../../../test/SharpLink.IntegrationTests/NodeV5TargetChangeDrainTests.cs) | 8 | `prepared` 在取锁前，`published` 在释放调用返回后，`drain` 已重取撤回回执。两次释放与显式撤回共用同一退役，解析器实际退出前均不能完成清理。 |
-| T14 | [`TargetPoolChangeRetainsTheSubmittedStreamAndCancelledHandshakeUntilBothExit`](../../../test/SharpLink.IntegrationTests/NodeV5TargetPoolChangeTests.cs)，`operation=replaceStamp/refreshStamp/removeStamp` | 18 | 仅排空中，完整条件的直接和 Try 入口。已取回执，旧流仍在原命名管道会话，另一条握手已取消，传输的 `DisposeAsync` 尚未完成。此时注入带宽限期的停止、原条件刷新或取消 A。核新路由、独立撤回和选择次数。旧流退出仅归还一个名额，回执和停止仍等握手清理。最后核实际释放及运行中节点的总容量恢复。 |
+| T14 | [`TargetPoolChangeRetainsTheSubmittedStreamAndCancelledHandshakeUntilBothExit`](../../../test/SharpLink.IntegrationTests/NodeV5TargetPoolChangeTests.cs)，`operation` 同 T11 | 48 | 仅排空中，核所有条件的直接和 Try 入口。已取回执，旧流仍在原命名管道会话，另一条握手已取消，传输的 `DisposeAsync` 尚未完成。此时注入带宽限期的停止、原条件刷新或取消 A。核新路由、独立撤回和选择次数。旧流退出仅归还一个名额，回执和停止仍等握手清理。最后核实际释放及运行中节点的总容量恢复。 |
+| T15 | [`TargetWritersWithoutAConditionObserveTheLastCommittedSnapshot`](../../../test/SharpLink.IntegrationTests/NodeV5TargetChangeBarrierTests.cs) | 6 | 直接或 Try 在第一次替换后省略条件，分别替换、刷新或撤回。最早的解析器仍在运行，核两份独立回执、后提交的回执先释放、旧解析器不能改写当前目标。 |
 | P4 | [`SynchronousPolicyUpdatesRecheckInsideTheGateAndDeliverTheWinningReceipt`](../../../test/SharpLink.IntegrationTests/NodeV5SynchronousPolicyChangeTests.cs) | 108 | `afterCommit=false/true` 对应取锁前及同步返回后、读取结果前。B 带原修订号写 22，A 写 11。核停机 InvalidState、冲突或原令牌，以及发布后的值、历史和原回执。 |
 | P5 | [`PolicyChangeChecksPreexistingWritersAndImmediateRetirement`](../../../test/SharpLink.IntegrationTests/NodeV5SynchronousPolicyChangeTests.cs) | 108 | `before/immediate`。B 先行时旧条件冲突，省略条件的 A 采用新修订，核两笔不同操作。交付后立即干预，核零剩余、已释放、两种历史查询仍为原对象。 |
 | I4、I5 | [`InterceptorReplacementKeepsOneSharedRevisionAndRetiresOnlyItsDirection`](../../../test/SharpLink.IntegrationTests/NodeV5InterceptorChangeBarrierTests.cs)，依次为 `outbound=false/true` | 192 | 同向和反向 B 分测。`prepared` 暂停锁外枚举末尾，预取消与完整旧条件不枚举。核共享修订和双向调用，仅被替换方向的旧链退役。`draining` 在开始等待且新链已处理调用后注入。核观察取消、原流尾项和仅一次释放。 |
 
-- [目标夹具](../../../test/SharpLink.IntegrationTests/NodeV5TargetChangeFixture.cs)的 T11、T12 各有八个 `operation`，由 `replace/remove` 各接 `Stamp/Number/Implicit`，`refresh` 接 `Stamp/Implicit`。T10–T13 均为空端点。T12、T13 挂起旧解析器，不能据此推断非空池预热、拨号容量或旧连接关闭次数。预热、拨号和容量另核 T3–T9、T14。
-- T14 另对照 [RFC-515](./RFC-515-topology.md)。替换和刷新后 B 在原所有者上用旧条件竞争。撤回后先同名重建，B 针对新所有者使用原完整条件，核旧代理隔离和跨所有者拒绝。同一所有者的旧条件撤回见 T12。T14 只用完整条件，未展开数字或省略条件。
+- [目标夹具](../../../test/SharpLink.IntegrationTests/NodeV5TargetChangeFixture.cs)的 T11、T12、T14 各有八个 `operation`，由 `replace/remove` 各接 `Stamp/Number/Implicit`，`refresh` 接 `Stamp/Implicit`。T10–T13 均为空端点。T12、T13 挂起旧解析器，不能据此推断非空池预热、拨号容量或旧连接关闭次数。预热、拨号和容量另核 T3–T9、T14。
+- T14 另对照 [RFC-515](./RFC-515-topology.md)。替换和刷新后 B 在原所有者上用旧条件竞争。撤回后先同名重建，B 针对新所有者使用原完整条件，核旧代理隔离和跨所有者拒绝。T12、T14 都用原所有者的旧条件另试撤回，必须报告 Conflict。
 - P4、P5 的 `policy=admission/request/response` 分别核 `MaxCalls`、请求和响应的 `MinimumPayloadBytes`。两项压缩同时核反向阈值不变，B 与 A 写同方向。跨向修订另查 P3。准入矩阵没有在途调用，无法核对更新前后活跃计数。
 - [拦截器夹具](../../../test/SharpLink.IntegrationTests/NodeV5InterceptorChangeFixture.cs)使用双向管道。早期停止先完成停机，不启动旧流。后两阶段停止保留宽限等待旧流，宽限耗尽另查 I3。准备前省略条件的 A 在 B 之后可顺序提交。
 
