@@ -316,12 +316,14 @@ public sealed partial class PeerSession
                 // A shared Bind has its own HandshakeTimeout. The assignment
                 // above has not completed, so routes still names the prior attempt.
                 token.ThrowIfCancellationRequested();
+                if (deadline.Source is ForeignParentDeadline binding) deadline = binding.Current(deadline);
                 if (!error.FromPeerResult && error.Code == SharpLinkErrorCode.DeadlineExceeded &&
                     deadline.IsExpired(routes.Session._node.Clock)) throw;
                 trace?.Failure?.PreserveLost(uncertain);
                 throw uncertain;
             }
             var session = routes.Session;
+            if (deadline.Source is ForeignParentDeadline selected) selected.Refresh(ref deadline, session._node.Clock);
             trace?.Select(session.TransportRole);
             bool retry = number < maxAttempts;
             var attempt = NodeTelemetry.Begin(false, method, session.TransportRole, attempt: true, shared: trace?.Failure);
@@ -425,6 +427,7 @@ public sealed partial class PeerSession
             if (deadline.Source is ForeignParentDeadline parent) parent.Refresh(ref deadline, session._node.Clock);
             if (deadline.WouldExpireBeforeOrAt(delay, session._node.Clock)) throw Deadline();
             await Task.Delay(delay, session._node.Clock, token).ConfigureAwait(false);
+            if (deadline.Source is ForeignParentDeadline resumed) resumed.Refresh(ref deadline, session._node.Clock);
             if (deadline.IsExpired(session._node.Clock)) throw Deadline();
             if (pinned && !routes.CanSubmit) throw Unavailable();
         }
@@ -434,6 +437,7 @@ public sealed partial class PeerSession
         PeerRequest request, SharpLinkMetadata? metadata, IRpcClientStreamWriter? streams, IRpcCodec<T> codec,
         RpcDeadline deadline, IOutputLifetime owner, NodeTelemetry.Scope? logical, [EnumeratorCancellation] CancellationToken token)
     {
+        if (deadline.Source is ForeignParentDeadline parent) parent.Refresh(ref deadline, _node.Clock);
         var attempt = NodeTelemetry.Begin(false, method, TransportRole, attempt: true, shared: logical?.Failure);
         var observation = logical?.Failure != null ? logical : attempt;
         var progress = observation?.Failure;

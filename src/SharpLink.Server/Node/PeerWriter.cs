@@ -10,6 +10,8 @@ internal interface IRequestSubmission
     // A budget can withdraw its queued request before the cancellation
     // signal reaches the physical call's token.
     bool Withdrawn => false;
+    // Before submission, the writer still owns the physical receipt.
+    void TightenDeadline(ref RpcDeadline deadline) { }
     bool TrySubmit();
     // Must only signal an asynchronous waiter. Can run during writer teardown.
     void WriteFailed(Exception error);
@@ -463,8 +465,8 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
             {
                 try
                 {
-                    if (source is ForeignParentDeadline parent)
-                        parent.Refresh(ref deadline, clock ?? TimeProvider.System);
+                    if (source is ForeignParentDeadline parent && parent.Refresh(ref deadline, clock ?? TimeProvider.System))
+                        work.Submission?.TightenDeadline(ref deadline);
                     source.Origin?.CheckExpiry();
                 }
                 catch (Exception error)

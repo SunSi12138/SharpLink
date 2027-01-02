@@ -52,26 +52,40 @@ internal sealed class DeadlineCancellation : IDisposable
     internal void ArmInbound(in RpcDeadline deadline, TimeProvider clock)
     {
         System.Diagnostics.Debug.Assert(_timer == null);
+        var local = deadline;
+        ArmEarlier(ref local, clock);
+    }
+
+    // An outbound writer still owns the request receipt. Finish must join
+    // that receipt before disposing these timers, even on cancellation.
+    // Keep any earlier timer running instead of postponing its callback.
+    internal void ArmEarlier(ref RpcDeadline deadline, TimeProvider clock)
+    {
         if (_source.IsCancellationRequested) return;
         var remaining = deadline.GetRemaining(clock);
         if (_source.IsCancellationRequested) return;
         if (remaining <= TimeSpan.Zero) { SignalDeadline(); return; }
         var first = clock.CreateTimer(static state => ((DeadlineCancellation)state!).SignalDeadline(),
             this, remaining, Timeout.InfiniteTimeSpan);
-        _timer = first;
+        var original = _timer;
+        IDisposable armed = original == null || ReferenceEquals(original, first) ? first : new DeadlineTimers(original, first);
+        _timer = armed;
         if (_source.IsCancellationRequested) return;
 
         // A custom factory can advance the clock before OR after registering
         // the timer. Changing a timer that already started may postpone its
         // tick. Keep it armed and allow at most one independent correction.
+        if (deadline.Source is ForeignParentDeadline parent) parent.Refresh(ref deadline, clock);
         var adjusted = deadline.GetRemaining(clock);
         if (_source.IsCancellationRequested || adjusted >= remaining) return;
         if (adjusted > TimeSpan.Zero)
         {
             var correction = clock.CreateTimer(static state => ((DeadlineCancellation)state!).SignalDeadline(),
                 this, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
-            if (!ReferenceEquals(first, correction)) _timer = new InboundTimers(first, correction);
+            if (!ReferenceEquals(first, correction) && !ReferenceEquals(original, correction))
+                _timer = new DeadlineTimers(armed, correction);
             if (_source.IsCancellationRequested) return;
+            if (deadline.Source is ForeignParentDeadline updated) updated.Refresh(ref deadline, clock);
             adjusted = deadline.GetRemaining(clock);
             if (_source.IsCancellationRequested) return;
             if (adjusted > TimeSpan.Zero)
@@ -84,7 +98,7 @@ internal sealed class DeadlineCancellation : IDisposable
         SignalDeadline();
     }
 
-    private sealed class InboundTimers(IDisposable first, IDisposable correction) : IDisposable
+    private sealed class DeadlineTimers(IDisposable first, IDisposable correction) : IDisposable
     {
         public void Dispose()
         {

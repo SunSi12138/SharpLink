@@ -9,24 +9,44 @@ internal sealed class ForeignParentDeadline(SharpLinkParentDeadline parent) : IR
     private readonly SharpLinkParentDeadline _parent = parent;
     public RpcDeadlineOrigin? Origin { get; } = parent.Deadline.Origin;
 
-    internal void Refresh(ref RpcDeadline local, TimeProvider clock)
+    // The writer and retry loop each receive a copy of the local deadline.
+    // Publish only earlier limits. A saved interceptor context can concurrently
+    // supply this call as an ancestor, but its children have their own slot.
+    private sealed class Cutoff(RpcDeadline deadline)
+    {
+        internal readonly RpcDeadline Deadline = deadline;
+    }
+    private volatile Cutoff? _cutoff;
+    internal RpcDeadline Current(in RpcDeadline original) => _cutoff?.Deadline ?? original;
+
+    internal bool Refresh(ref RpcDeadline local, TimeProvider clock)
     {
         // Anchor before sampling foreign clocks so a slow callback spends
         // local time too. An interceptor can pass its own projection onward.
         var now = clock.GetTimestamp();
         var frequency = clock.TimestampFrequency;
         var limit = local.GetRemainingAt(now, frequency);
-        var budget = limit;
+        if (_cutoff is { } saved && saved.Deadline.IsEarlierOrEqual(local, now)) local = saved.Deadline;
+        var projected = local.GetRemainingAt(now, frequency);
+        var budget = projected;
         for (ForeignParentDeadline? source = this; source != null;
              source = source._parent.Deadline.Source as ForeignParentDeadline)
         {
-            var remaining = source._parent.Deadline.GetRemaining(source._parent.Clock!);
+            var parent = source._parent.Deadline;
+            if (parent.Source is ForeignParentDeadline ancestor) parent = ancestor.Current(parent);
+            var remaining = ReferenceEquals(source._parent.Clock, clock)
+                ? parent.GetRemainingAt(now, frequency) : parent.GetRemaining(source._parent.Clock!);
             if (remaining < budget) budget = remaining;
         }
         // Record even a zero budget before reporting expiry. Retry arbitration
         // distinguishes this deadline from a replacement binding's timeout.
-        if (budget < limit) local = RpcDeadline.Create(budget, now, frequency) with { Source = this };
+        if (budget < projected)
+        {
+            local = RpcDeadline.Create(budget, now, frequency) with { Source = this };
+            _cutoff = new(local);
+        }
         if (local.IsExpired(clock)) throw PeerSession.Deadline();
+        return budget < limit;
     }
 }
 
@@ -97,6 +117,7 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         // Sampling eligibility can itself consume part or all of the original
         // budget. Never restart the clock when switching from selection to binding.
         cancellationToken.ThrowIfCancellationRequested();
+        if (deadline.Source is ForeignParentDeadline initial) initial.Refresh(ref deadline, node.Clock);
         if (deadline.IsExpired(node.Clock)) throw PeerSession.Deadline();
         if (eligible.Length == 0) throw PeerSession.Unavailable();
         var pending = eligible.Select(peer => PrepareOne(peer)).ToArray();
@@ -108,6 +129,7 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         var remaining = pending.ToList();
         while (true)
         {
+            if (deadline.Source is ForeignParentDeadline waiting) waiting.Refresh(ref deadline, node.Clock);
             var wait = deadline.GetRemaining(node.Clock);
             if (wait <= TimeSpan.Zero) throw PeerSession.Deadline();
             try { await Task.WhenAny(remaining).WaitAsync(wait, node.Clock, cancellationToken).ConfigureAwait(false); }
@@ -146,6 +168,7 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
                 ? prepared.Where(r => r.Routes.ContainsKey(id)).ToArray() : prepared);
             // Revalidation can run an application clock. Until the first
             // publication the observer still owns its deadline and cancellation.
+            if (observer.Source is ForeignParentDeadline parent) parent.Refresh(ref observer, node.Clock);
             if (observer.IsExpired(node.Clock)) throw PeerSession.Deadline();
             token.ThrowIfCancellationRequested();
             if (!qualifies) return false;
@@ -259,6 +282,7 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
             token.ThrowIfCancellationRequested();
             var published = Volatile.Read(ref _routes);
             var current = Eligible(deadline.Origin);
+            if (deadline.Source is ForeignParentDeadline parent) parent.Refresh(ref deadline, node.Clock);
             var ready = ReadyRoutes(published, current, method, out var active);
             if (Qualifies(ready))
             {
@@ -320,7 +344,8 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         if (deadline.IsExpired(clock)) throw PeerSession.Deadline();
         return (_probe?.Limit(deadline) ?? deadline) with
         {
-            Source = shared ? parent.Deadline.Source : new ForeignParentDeadline(parent)
+            Source = shared && parent.Deadline.Source is not ForeignParentDeadline
+                ? parent.Deadline.Source : new ForeignParentDeadline(parent)
         };
     }
 

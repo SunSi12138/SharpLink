@@ -158,6 +158,7 @@ internal sealed partial class PeerChannel
         SharpLinkMetadata? metadata, CancellationToken token) where TStreams : struct, IRpcClientStreamWriter
     {
         token.ThrowIfCancellationRequested();
+        if (deadline.Source is ForeignParentDeadline parent) parent.Refresh(ref deadline, Node.Clock);
         using var module = Node.PinModule(_module);
         var pipeline = Node.CaptureOutbound(method.HasClientStreams);
         var trace = NodeTelemetry.Begin(false, method);

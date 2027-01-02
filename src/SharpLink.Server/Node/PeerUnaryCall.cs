@@ -33,6 +33,8 @@ public sealed partial class PeerSession
         internal abstract bool FlushedSuccessfully { get; }
 
         bool IRequestSubmission.Withdrawn => Volatile.Read(ref _submission) == 2;
+        void IRequestSubmission.TightenDeadline(ref RpcDeadline deadline)
+            => Cancellation.ArmEarlier(ref deadline, _session._node.Clock);
         bool IRequestSubmission.TrySubmit() =>
             !Token.IsCancellationRequested && Interlocked.CompareExchange(ref _submission, 1, 0) == 0;
         void IRequestSubmission.WriteFailed(Exception error) => WriteFailed(error);
