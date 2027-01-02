@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -254,7 +254,8 @@ test('hung launch fails with a timestamp and the original timeout, without retry
     const commands = read('commands').trim().split('\n');
     assert.equal(commands.filter(command => command.startsWith('simctl launch ')).length, 1);
     assert.deepEqual(commands.slice(0, 2), [containerCommand.trim(), launchCommand]);
-    assert.ok(commands.some(command => command.startsWith(`simctl spawn ${selected} log show`)));
+    assert.ok(commands[2].startsWith(`simctl spawn ${selected} log show`));
+    assert.ok(commands[2].includes('eventMessage CONTAINS[c] "com.sharplink.codeccompat.ios"'));
     assert.equal(commands.at(-1), terminateCommand);
 });
 
@@ -263,6 +264,7 @@ test('a missing result still triggers cleanup before retry and after the last at
     const result = run(produce, { SHARPLINK_IOS_PROBE_ATTEMPTS: '2', SHARPLINK_IOS_PROBE_TIMEOUT_MS: '20' });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /Retrying iOS simulator probe.*after timeout/);
+    assert.equal(read('commands').match(/simctl spawn .* log show/g).length, 2);
     const lifecycle = read('commands').trim().split('\n').filter(command => /^simctl (launch|terminate) /.test(command));
     assert.deepEqual(lifecycle, [launchCommand, terminateCommand, launchCommand, terminateCommand]);
 });
@@ -308,4 +310,86 @@ test('verification rejects empty evidence and persists blocking reports', t => {
     assert.equal(result.status, 1);
     assert.match(result.stderr, /launched verify/);
     assert.deepEqual(JSON.parse(read('out/report.json')), blocked);
+});
+
+const workflow = readFileSync(new URL('../../.github/workflows/codec-mobile-compatibility.yml', import.meta.url), 'utf8');
+const iosJob = workflow.split('\n  ios-coreclr:\n')[1].split('\n  summary:\n')[0];
+
+test('both iOS workflow steps can finish two slow attempts and cleanup within the job', () => {
+    const minutes = text => Number(text.match(/timeout-minutes: (\d+)/)[1]);
+    const step = name => minutes(iosJob.split(`- name: ${name}\n`)[1].split('- name:')[0]);
+    const produce = step('Run iOS CoreCLR producer');
+    const verify = step('Verify desktop and self edges on iOS CoreCLR');
+    const seconds = 360 + 2 * (180 + 300 + 4 * 15 + 10) + 3;
+    assert.ok(Math.min(produce, verify) * 60 > seconds);
+    assert.ok(minutes(iosJob) > produce + verify + step('Boot an iOS simulator')
+        + step('Install iOS CoreCLR producer') + step('Shut down the simulator booted by this job'));
+});
+
+// Run the workflow's actual Bash and Python against a temporary /Applications tree.
+function xcodeFixture(t) {
+    const { cwd: temp, read } = fixture(t);
+    const cwd = realpathSync(temp);
+    const apps = path.join(cwd, 'Applications');
+    const xcodebuild = path.join(cwd, 'xcodebuild');
+    mkdirSync(apps);
+    writeFileSync(xcodebuild, `#!/bin/sh
+set -eu
+test "$1" = "-version"
+echo "$DEVELOPER_DIR" >> inspected
+printf 'Xcode %s\\nBuild version fixture\\n' "$(cat "$DEVELOPER_DIR/version")"
+`, { mode: 0o755 });
+    const source = iosJob.split('- name: Inspect the installed Xcode version\n')[1]
+        .split('run: |\n')[1].split('\n      - name:')[0].replace(/^          /gm, '')
+        .replaceAll('/Applications', apps).replaceAll('/usr/bin/xcodebuild', xcodebuild);
+    function install(name, version) {
+        const directory = path.join(apps, name + '.app', 'Contents', 'Developer');
+        mkdirSync(directory, { recursive: true });
+        writeFileSync(path.join(directory, 'version'), version);
+        return directory;
+    }
+    function inspect(version) {
+        writeFileSync(path.join(cwd, 'version'), version);
+        writeFileSync(path.join(cwd, 'env'), '');
+        writeFileSync(path.join(cwd, 'out'), '');
+        return spawnSync('bash', ['-eo', 'pipefail', '-c', source], {
+            cwd, encoding: 'utf8', timeout: 5000,
+            env: { ...process.env, DEVELOPER_DIR: cwd, GITHUB_ENV: 'env', GITHUB_OUTPUT: 'out' }
+        });
+    }
+    return { cwd, apps, read, install, inspect };
+}
+
+test('Xcode selection finds nondefault installations by measured version, preferring 27.2', t => {
+    const { cwd, apps, read, install, inspect } = xcodeFixture(t);
+    const old = install('Xcode_27.2', '27.1.99');
+    const newer = install('Xcode_27.10', '27.10');
+    const patch = install('Xcode_27.2.1', '27.2.1');
+    symlinkSync(cwd, path.join(apps, 'Xcode_untrusted.app'));
+    mkdirSync(path.join(cwd, 'Contents', 'Developer'), { recursive: true });
+    const result = inspect('26.6');
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(read('out'), 'supported=true\n');
+    assert.equal(read('env'), `DEVELOPER_DIR=${patch}\n`);
+    assert.deepEqual(read('inspected').trim().split('\n').sort(), [cwd, old, newer, patch].sort());
+    const exact = install('Xcode', '27.2');
+    assert.equal(inspect('27.3').status, 0);
+    assert.equal(read('env'), `DEVELOPER_DIR=${exact}\n`);
+});
+
+test('only measured old Xcodes reach the Intel prerequisite failure', t => {
+    const { read, install, inspect } = xcodeFixture(t);
+    install('Xcode_27', '27.1');
+    assert.equal(inspect('26.6').status, 0);
+    assert.equal(read('out'), 'supported=false\n');
+    assert.equal(read('env'), '');
+    assert.equal(inspect('28').status, 0);
+    assert.equal(read('out'), 'supported=true\n');
+    assert.equal(read('env'), '');
+    assert.equal(inspect('27.x').status, 1);
+    assert.equal(read('out'), '');
+    install('Xcode_27.2', '27.x');
+    assert.equal(inspect('26.6').status, 1);
+    assert.equal(read('out'), '');
+    assert.equal(read('env'), '');
 });
