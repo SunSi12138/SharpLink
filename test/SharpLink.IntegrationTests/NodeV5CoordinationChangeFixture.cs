@@ -120,7 +120,7 @@ public sealed partial class NodeV5Tests
             {
                 var promote = outcome == CoordinationOutcome.Promoted;
                 var retirement = change!.Retirement;
-                await CheckRolloutObservers(retirement, promote ? first : second);
+                await CheckRolloutObservers(retirement, promote ? first : second, ct);
                 await (promote ? firstCall : secondCall).DisposeAsync();
                 await retirement.WaitAsync(ct);
                 Check(await retirement.DrainAsync(TimeSpan.Zero, ct) && first.Released == (promote ? 1 : 0) &&

@@ -135,7 +135,7 @@ public sealed partial class NodeV5Tests
             if (displaced != null)
             {
                 CheckInterceptorStream(displaced);
-                await CancelSingleObserversAsync(displaced.Retirement, ct);
+                await CancelChangeObserversAsync(displaced.Retirement, ct);
                 CheckInterceptorStream(displaced);
                 Check(stop?.IsCompleted != true && waiting?.IsCompleted != true,
                     "An observer cancelled the physical drain.");
