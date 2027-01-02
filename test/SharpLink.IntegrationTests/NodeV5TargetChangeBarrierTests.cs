@@ -10,7 +10,8 @@ public sealed partial class NodeV5Tests
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var ct = guard.Token;
         using var caller = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        await using var node = SharpLinkNode.CreateBuilder().Build();
+        var node = SharpLinkNode.CreateBuilder().Build();
+        await using var nodeCleanup = new ChangeCleanup(node);
         await node.StartAsync(ct);
         using var copy = new TargetCopyBarrier(node, phase == "copy", ct);
         var write = new ChangeWrite<RpcTarget>(useTry,
@@ -83,9 +84,11 @@ public sealed partial class NodeV5Tests
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var ct = guard.Token;
-        await using var node = SharpLinkNode.CreateBuilder().Build();
+        var node = SharpLinkNode.CreateBuilder().Build();
+        await using var nodeCleanup = new ChangeCleanup(node);
         await node.StartAsync(ct);
-        await using var target = await node.CreateTargetAsync("owner", new([]), ct);
+        var target = await node.CreateTargetAsync("owner", new([]), ct);
+        await using var targetCleanup = new ChangeCleanup(target);
         var stamp = target.RevisionStamp;
         var tail = new TargetTail(target, ct);
         await tail.BeginAsync();
@@ -128,9 +131,11 @@ public sealed partial class NodeV5Tests
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var ct = guard.Token;
         using var caller = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        await using var node = SharpLinkNode.CreateBuilder().Build();
+        var node = SharpLinkNode.CreateBuilder().Build();
+        await using var nodeCleanup = new ChangeCleanup(node);
         await node.StartAsync(ct);
-        await using var target = await node.CreateTargetAsync("owner", new([]), ct);
+        var target = await node.CreateTargetAsync("owner", new([]), ct);
+        await using var targetCleanup = new ChangeCleanup(target);
         var stamp = target.RevisionStamp;
         var original = target.Current;
         var publication = new TargetPublication(target, stamp, operation, useTry, caller.Token);

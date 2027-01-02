@@ -14,9 +14,11 @@ public sealed partial class NodeV5Tests
         using var caller = CancellationTokenSource.CreateLinkedTokenSource(ct);
         using var resume = new ManualResetEventSlim(phase == "drain");
         var clock = new TargetReceiptClock(resume, ct);
-        await using var node = SharpLinkNode.CreateBuilder().ConfigureRuntime(b => b.UseTimeProvider(clock)).Build();
+        var node = SharpLinkNode.CreateBuilder().ConfigureRuntime(b => b.UseTimeProvider(clock)).Build();
+        await using var nodeCleanup = new ChangeCleanup(node);
         await node.StartAsync(ct);
-        await using var target = await node.CreateTargetAsync("owner", new([]), ct);
+        var target = await node.CreateTargetAsync("owner", new([]), ct);
+        await using var targetCleanup = new ChangeCleanup(target);
         var stamp = target.RevisionStamp;
         var published = stamp with { Revision = 2 };
         var original = target.Current;
@@ -106,7 +108,8 @@ public sealed partial class NodeV5Tests
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var ct = guard.Token;
-        await using var node = SharpLinkNode.CreateBuilder().Build();
+        var node = SharpLinkNode.CreateBuilder().Build();
+        await using var nodeCleanup = new ChangeCleanup(node);
         await node.StartAsync(ct);
         var target = await node.CreateTargetAsync("owner", new([]), ct);
         var stamp = target.RevisionStamp;

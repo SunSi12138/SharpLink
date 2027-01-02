@@ -48,6 +48,15 @@ public sealed partial class NodeV5Tests
         return result;
     }
 
+    // Failure cleanup must not wait indefinitely on the same physical
+    // retirement whose bounded assertion just failed. Always initiate real
+    // disposal, including after the test's observation token has expired.
+    private readonly struct ChangeCleanup(IAsyncDisposable owner) : IAsyncDisposable
+    {
+        public ValueTask DisposeAsync()
+            => new(owner.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
     // Independent observer tokens must not release the lease or interrupt
     // one another. Bound both observations even if cancellation regresses.
     private static async Task CancelChangeObserversAsync(Retirement retirement, CancellationToken ct)

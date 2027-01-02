@@ -33,8 +33,9 @@ public sealed partial class NodeV5Tests
         using var caller = new CancellationTokenSource();
         var ct = guard.Token;
         var manifest = new RolloutManifest();
-        await using var node = SharpLinkNode.CreateBuilder().Gateway("api").AllowAnonymous("api")
+        var node = SharpLinkNode.CreateBuilder().Gateway("api").AllowAnonymous("api")
             .AllowDiscovery("api").UseGeneratedManifests([manifest]).Build();
+        await using var nodeCleanup = new ChangeCleanup(node);
         var exposure = Expose.On("api");
         await using RpcRegistration owner = group
             ? await node.CreateServiceAsync(manifest.OwnerAssembly, exposure, ct)

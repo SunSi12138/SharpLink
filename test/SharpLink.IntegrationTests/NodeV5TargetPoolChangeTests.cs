@@ -19,12 +19,14 @@ public sealed partial class NodeV5Tests
         await using var oldService = await oldServer.CreateServiceAsync<INodeV5Counter>(counter, Expose.On("api"), ct);
         await using var nextServer = SharpLinkNode.CreateBuilder().ListenPipe("api", pipe + "b").AllowAnonymous("api").Build();
         await using var nextService = await nextServer.CreateServiceAsync<INodeV5Counter>(new Counter(12), Expose.On("api"), ct);
-        await using var node = SharpLinkNode.CreateBuilder().DialPipe("old", pipe).DialPipe("next", pipe + "b")
+        var node = SharpLinkNode.CreateBuilder().DialPipe("old", pipe).DialPipe("next", pipe + "b")
             .Dial("pending", () => new SingleConnectionClientFactory(handshake)).AllowAnonymous("old", "next", "pending")
             .UseLimits(new() { MaxSessions = 3, MaxTargetSurgeSessions = 1, HandshakeTimeout = TimeSpan.FromMinutes(1) })
             .Build();
+        await using var nodeCleanup = new ChangeCleanup(node);
         await Task.WhenAll(oldServer.StartAsync(ct), nextServer.StartAsync(ct), node.StartAsync(ct));
-        await using var target = await node.CreateTargetAsync("owner", new(["old", "pending"]), ct);
+        var target = await node.CreateTargetAsync("owner", new(["old", "pending"]), ct);
+        await using var targetCleanup = new ChangeCleanup(target);
         var stamp = target.RevisionStamp;
         var published = stamp with { Revision = 2 };
         var publication = new TargetPublication(target, stamp, operation, useTry, caller.Token);

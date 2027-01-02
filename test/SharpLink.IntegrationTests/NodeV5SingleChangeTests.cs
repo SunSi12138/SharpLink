@@ -14,7 +14,8 @@ public sealed partial class NodeV5Tests
         var ct = timeout.Token;
         using var caller = new CancellationTokenSource();
         var manifest = new SingleChangeManifest();
-        await using var node = manifest.Build();
+        var node = manifest.Build();
+        await using var nodeCleanup = new ChangeCleanup(node);
         await using var module = await node.ImportModuleAsync(manifest.OwnerAssembly, ct);
         var assets = module.Assets!;
         await node.StartAsync(ct);
@@ -116,7 +117,8 @@ public sealed partial class NodeV5Tests
         var ct = timeout.Token;
         using var caller = new CancellationTokenSource();
         var manifest = new SingleChangeManifest();
-        await using var node = manifest.Build();
+        var node = manifest.Build();
+        await using var nodeCleanup = new ChangeCleanup(node);
         await using var module = await node.ImportModuleAsync(manifest.OwnerAssembly, ct);
         var assets = module.Assets!;
         await node.StartAsync(ct);
