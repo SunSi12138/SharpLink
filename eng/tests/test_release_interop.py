@@ -70,6 +70,23 @@ class ReleaseInteropTests(unittest.TestCase):
         self.assertIn('"release_interop.py"))["verify_release"](root, observed, validation_jobs)',
                       (ENG / "release_promotion.py").read_text())
 
+    def test_equal_projections_must_fit_the_generated_identifiers_and_nonzero_signature(self):
+        source = codec_fixture("linux-x64")["projections"][targets[0]]
+
+        def check(contract, method, signature):
+            lines = source.splitlines()
+            lines[0] = str(contract)
+            lines[1] = f"DoubleAsync {method} {signature}"
+            payload = "\n".join(lines)
+            return gate["check_projections"](dict.fromkeys(targets, payload))
+
+        check(2**63 - 1, -(2**63), 2**64 - 1)
+        check(-(2**63), 0, 1)
+        for values in ((2**63, 0, 1), (-2**63 - 1, 0, 1), (1, -2**63 - 1, 1),
+                       (1, 0, 0), (1, 0, 2**64)):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                check(*values)
+
     def test_codec_replay_requires_each_observation_and_matching_projections(self):
         data = codec_fixture("linux-x64")
         gate["check_codecs"](data, "linux-x64")

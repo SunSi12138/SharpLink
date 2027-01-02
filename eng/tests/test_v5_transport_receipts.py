@@ -28,6 +28,18 @@ class TransportReceipts(unittest.TestCase):
             with self.subTest(item=list(invalid)), self.assertRaises(ValueError):
                 probe["summarize"]("shared", self.client, self.server | {"metrics": self.server["metrics"] | invalid})
 
+    def test_boolean_values_never_count_as_measurements_or_shared_parent_counts(self):
+        for endpoint, fields in ((self.client, ("parents", "elapsedSeconds", "failures", "handshakeUs",
+                                                "firstUs", "latencyUs")),
+                                 (self.server, ("parents",)),
+                                 (self.client["metrics"], ("cpuMs", "rss", "sendQueueUs")),
+                                 (self.server["metrics"], ("cpuMs", "rss", "sendQueueUs", "admissionQueueUs"))):
+            for key in fields:
+                value = endpoint[key]
+                bad = [*value[:-1], True] if isinstance(value, list) else bool(value)
+                with self.subTest(key=key), patch.dict(endpoint, {key: bad}), self.assertRaises(ValueError):
+                    probe["summarize"]("shared", self.client, self.server)
+
     def test_percentile_and_cpu_are_derived_from_endpoint_samples(self):
         values = probe["summarize"]("shared", self.client, self.server)
         self.assertEqual(506, values["steadyP99Us"])

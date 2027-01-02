@@ -88,10 +88,17 @@ def publish(root, framework, role, rid, feed, version, env):
 def parse(log, peer, child, rid):
     parent_tag, child_tag, *lines = log.splitlines()
     architecture = rid.split("-")[-1].upper()
+    suffix = f" ARCH={architecture} SCHEMA=1"
+    descriptions = []
     for tag, framework in ((parent_tag, peer), (child_tag, child)):
-        if (not tag.startswith(f"TFM=.NETCoreApp,Version=v{framework[3:]} OS=") or
-                not tag.upper().endswith(f" ARCH={architecture} SCHEMA=1")):
+        prefix = f"TFM=.NETCoreApp,Version=v{framework[3:]} OS="
+        description = tag[len(prefix):-len(suffix)]
+        if not (tag.startswith(prefix) and tag.upper().endswith(suffix) and description.strip()):
             raise ValueError(f"Unexpected runtime for {framework}/{rid}: {tag}")
+        descriptions.append(description)
+    # CodecVectorExchange validates the child's OSDescription against the parent at launch.
+    if descriptions[0] != descriptions[1]:
+        raise ValueError(f"Codec processes reported different operating systems: {descriptions}")
     rows = {}
     for line in lines:
         name, layout, wire = line.split()

@@ -33,27 +33,33 @@ def link(condition):
     return dict(qdisc=qdisc, dropped=int(dropped[1]))
 
 
+def finite(value):
+    # JSON booleans also pass math.isfinite and compare equal to integer counts.
+    return type(value) in (int, float) and math.isfinite(value)
+
+
 def p99(samples):
-    require(samples and all(math.isfinite(x) and x >= 0 for x in samples), "invalid timing samples")
+    require(samples and all(finite(x) and x >= 0 for x in samples), "invalid timing samples")
     return sorted(samples)[math.ceil(len(samples) * .99) - 1]
 
 
 def summarize(mapping, client, server):
-    require(client["sessions"] == server["sessions"] == SESSIONS
-            and client["parents"] == server["parents"] == (1 if mapping == "shared" else SESSIONS),
+    parents = 1 if mapping == "shared" else SESSIONS
+    require(all(type(endpoint["parents"]) is int and endpoint["parents"] == parents
+                and endpoint["sessions"] == SESSIONS for endpoint in (client, server)),
             "physical connection count changed")
     require(len(client["latencyUs"]) == OPERATIONS and client["bytes"] == 256 and client["workers"] == 8
             and server["executed"] == SESSIONS + 32 + OPERATIONS, "incomplete message validation")
     require(len(client["handshakeUs"]) == len(client["firstUs"]) == SESSIONS, "missing cold observations")
     duration = client["elapsedSeconds"]
-    require(math.isfinite(duration) and duration > 0, "invalid duration")
+    require(finite(duration) and duration > 0, "invalid duration")
     values = dict(operationsPerSecond=OPERATIONS / duration, steadyP99Us=p99(client["latencyUs"]),
                   handshakeP99Us=p99(client["handshakeUs"]), firstCallP99Us=p99(client["firstUs"]))
     for role, result in (("client", client), ("server", server)):
         m = result["metrics"]
         require(len(m["sendQueueUs"]) == OPERATIONS
                 and len(m["admissionQueueUs"]) == (OPERATIONS if role == "server" else 0)
-                and math.isfinite(m["rss"]) and m["rss"] > 0 and math.isfinite(m["cpuMs"]) and m["cpuMs"] >= 0,
+                and type(m["rss"]) is int and m["rss"] > 0 and finite(m["cpuMs"]) and m["cpuMs"] >= 0,
                 f"incomplete {role} telemetry")
         values[role + "QueueP99Us"] = p99(m["sendQueueUs"])
         if role == "server":
@@ -62,8 +68,8 @@ def summarize(mapping, client, server):
         values[role + "CpuMs"] = m["cpuMs"]
     # Every request and response was validated. A missing, duplicated or failed
     # call aborts the run and gets a failure receipt instead of a summary.
+    require(type(client["failures"]) is int and client["failures"] == 0, "invalid or nonzero RPC failure count")
     values["errorRate"] = client["failures"] / OPERATIONS
-    require(values["errorRate"] == 0, "at least one RPC failed")
     return values
 
 

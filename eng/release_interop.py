@@ -29,12 +29,17 @@ def check_projections(table):
     signature = table[TARGETS[0]]
     contract, *rows = signature.splitlines()
     methods = {"DoubleAsync", "SumAsync", "FollowAsync", "SplitAsync", "IdentifyAsync", "MergeAsync", "NotifyAsync"}
-    require(re.fullmatch(r"-?[0-9]+", contract) and len(rows) == len(methods), "contract projection")
+
+    # ProjectionProbe reads signed Int64 identifiers and a nonzero UInt64 signature.
+    def identifier(value):
+        return re.fullmatch(r"-?[0-9]+", value) and -2**63 <= int(value) < 2**63
+
+    require(identifier(contract) and len(rows) == len(methods), "contract projection")
     ids = []
     for row in rows:
         name, method, fingerprint = row.split()
-        require(name in methods and re.fullmatch(r"-?[0-9]+", method) and re.fullmatch("[0-9]+", fingerprint),
-                "method projection")
+        require(name in methods and identifier(method) and re.fullmatch("[0-9]+", fingerprint)
+                and 0 < int(fingerprint) < 2**64, "method projection")
         methods.remove(name)
         ids.append(int(method))
     require(ids == sorted(set(ids)), "method order")

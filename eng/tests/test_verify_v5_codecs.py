@@ -49,6 +49,17 @@ class CodecTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 parse(bad)
 
+    def test_parent_and_child_report_the_same_nonempty_os_description(self):
+        raw = self.transcript("net11.0", "net10.0")
+        for rid, description in (("linux-x64", "Debian GNU/Linux 13 (trixie)"),
+                                 ("osx-arm64", "macOS 15.7.1"), ("win-x64", "Microsoft Windows 10.0.26100")):
+            log = raw.replace("X64", rid.split("-")[1].upper()).replace("Linux", description)
+            CODECS["parse"](log, "net11.0", "net10.0", rid)
+            for bad in (log.replace(description, ""), log.replace(description, "  "),
+                        log.replace(description, "different OS", 1)):
+                with self.subTest(rid=rid, log=bad[:160]), self.assertRaises(ValueError):
+                    CODECS["parse"](bad, "net11.0", "net10.0", rid)
+
     def test_all_framework_pairs_and_static_runtimes_must_agree_on_every_byte(self):
         binaries = {(tfm, role): (tfm, role) for tfm in CODECS["TARGETS"] for role in ("peer", "jit", "nativeaot")}
         expected = {(a, b, mode) for a in ("net10.0", "net11.0") for b in ("net10.0", "net11.0")
