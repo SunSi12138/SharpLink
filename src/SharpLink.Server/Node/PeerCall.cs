@@ -56,7 +56,7 @@ public sealed partial class PeerSession
         }
     }
 
-    private ReceivedReply RetainReply(ReceivedReply result)
+    private ReceivedReply RetainReply(ReceivedReply result, DeadlineCancellation? scalar)
     {
         if (_compression != null)
         {
@@ -71,7 +71,11 @@ public sealed partial class PeerSession
                 ReadOnlyMemory<byte> payload;
                 try { payload = PeerFrame.ReadResult(bytes, out headers); }
                 catch (SharpLinkException malformed) { return new(malformed, null); }
-                try { result = new(new ParsedReply(this, payload, headers), result.Owner); }
+                try
+                {
+                    result = new(new ParsedReply(this, payload, headers), result.Owner);
+                    if (!payload.IsEmpty && payload.Span[0] == 1) scalar?.ProtectScalarReply();
+                }
                 catch (SharpLinkException error)
                 {
                     // The peer already executed this attempt. Publish a reply
@@ -258,7 +262,7 @@ public sealed partial class PeerSession
             // reached. Observe the fault here too, without consuming it for awaiters.
             if (_outgoing && Result.TrySetException(error)) _ = Result.Task.Exception;
             CloseReaders(error);
-            Cancel();
+            Cancellation.StopFromPeer();
             // The consumer can be paused after yielding an item. Session
             // completion cannot depend on its next MoveNext or disposal.
             if (_outgoing) ReleaseReaders();
@@ -312,7 +316,7 @@ public sealed partial class PeerSession
             }
             if (Token.IsCancellationRequested && !Result.Task.IsCompleted) CancelResult(_stop);
             if (Result.Task.IsCompleted) return;
-            result = _session.RetainReply(result);
+            result = _session.RetainReply(result, HasOutput ? null : Cancellation);
             if (!Result.TrySetResult(result))
             {
                 result.Dispose();

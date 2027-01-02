@@ -113,7 +113,7 @@ public sealed partial class PeerSession
         internal override void Fail(Exception error)
         {
             WriteFailed(error);
-            Cancel();
+            Cancellation.StopFromPeer();
         }
 
         void ICallCancellationObserver.OnCancellation(DeadlineCancellation reason) => CancelReply(reason);
@@ -147,7 +147,7 @@ public sealed partial class PeerSession
             if (!TryClaim()) return;
             // The reader still owns the original reference. Only the winning
             // reply transfers a second one to the single InvokeAsync waiter.
-            _reply.SetResult(_session.RetainReply(result));
+            _reply.SetResult(_session.RetainReply(result, Cancellation));
         }
 
         internal override void Receive(PeerFrame frame) => throw PeerFrame.Protocol();

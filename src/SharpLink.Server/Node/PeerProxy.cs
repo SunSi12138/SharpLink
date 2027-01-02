@@ -335,12 +335,17 @@ public sealed partial class PeerSession
         return error;
     }
 
-    private DecodedPayload DecodeReply(ReceivedReply reply, SharpLinkMetadata? metadata, RpcFailureTrace? progress)
+    private DecodedPayload DecodeReply(ReceivedReply reply, SharpLinkMetadata? metadata, WireCall call,
+        RpcFailureTrace? progress)
     {
         var response = reply.Read(metadata?.Observation, progress);
-        // The received terminal already won against cancellation. A queued
-        // continuation must decode it on the same terms as a raw response.
-        var decoded = DecodeBusiness(response, default, reply.Input);
+        // A cancellation already pending when this continuation resumes
+        // cannot replace the selected reply. Once local expansion starts,
+        // let the caller and the same deadline interrupt the provider.
+        var input = reply.Input;
+        var token = input != null && !call.Cancellation.CancellationPending &&
+            call.LogicalBudget is not { CancellationPending: true } ? call.Token : default;
+        var decoded = DecodeBusiness(response, token, input);
         if (reply.Owner == null || decoded.Owner != null) return decoded;
         reply.Owner.Retain();
         return new(decoded.Bytes, reply.Owner);
@@ -445,7 +450,7 @@ public sealed partial class PeerSession
                     // Even on the last attempt it matters for a prior lost reply.
                     refused = (retry || uncertain != null) && reply.IsAdmissionRefusal;
                     retry = retry && refused;
-                    decoded = session.DecodeReply(reply, metadata, progress);
+                    decoded = session.DecodeReply(reply, metadata, call, progress);
                 }
                 finally { if (call is UnaryCall) reply.Dispose(); }
             }

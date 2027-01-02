@@ -13,7 +13,7 @@ internal interface ICallCancellationObserver
 internal sealed class DeadlineCancellation : IDisposable
 {
     private const int Deadline = 1, Caller = 2, Stopped = 3, Consumer = 4, CauseMask = 7;
-    private const int Disposed = 8, CallbacksDone = 16, Finished = 32, ServiceDetached = 64;
+    private const int Disposed = 8, CallbacksDone = 16, Finished = 32, ServiceDetached = 64, ScalarReply = 128;
     private int _state;
     private IDisposable? _timer;
     private readonly CancellationTokenRegistration _callerRegistration, _closedRegistration;
@@ -136,7 +136,7 @@ internal sealed class DeadlineCancellation : IDisposable
             _consumer = new(consumer);
             _consumer.Registration = consumer.UnsafeRegister(static state => ((DeadlineCancellation)state!).Signal(Consumer), this);
         }
-        _closedRegistration = closed.UnsafeRegister(static state => ((DeadlineCancellation)state!).Stop(), this);
+        _closedRegistration = closed.UnsafeRegister(static state => ((DeadlineCancellation)state!).StopFromPeer(), this);
         if (remaining == TimeSpan.Zero) SignalDeadline();
     }
 
@@ -237,16 +237,22 @@ internal sealed class DeadlineCancellation : IDisposable
     internal void SignalDeadline() => Signal(Deadline);
     internal void SignalCaller()
     {
-        if (Volatile.Read(ref _state) is not (0 or Finished)) return;
+        if (Volatile.Read(ref _state) is not (0 or Finished or ScalarReply)) return;
         Signal(Retry?.Expired() == true ? Deadline : Caller);
     }
     internal void Stop() => Signal(Stopped);
 
-    private void Signal(int cause)
+    // The peer has supplied the complete compressed reply. Its late Cancel,
+    // GoAway or disconnect must not interrupt local expansion or consume the
+    // signal still needed by the caller, the original deadline or Finish.
+    internal void ProtectScalarReply() => Interlocked.CompareExchange(ref _state, ScalarReply, 0);
+    internal void StopFromPeer() => Signal(Stopped, fromPeer: true);
+
+    private void Signal(int cause, bool fromPeer = false)
     {
         var prior = Interlocked.CompareExchange(ref _state, cause, 0);
-        if (prior == 0 || prior == Finished &&
-            Interlocked.CompareExchange(ref _state, Finished | cause, Finished) == Finished)
+        if (prior == 0 || (prior == Finished || prior == ScalarReply && !fromPeer) &&
+            Interlocked.CompareExchange(ref _state, prior | cause, prior) == prior)
             PublishCancellation();
     }
 

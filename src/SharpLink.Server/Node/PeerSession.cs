@@ -444,7 +444,7 @@ public sealed partial class PeerSession : IPeerSession
                 FindCall(true, frame.Id)?.Complete(new ReceivedReply(frame.Body, received));
                 break;
             case PeerOp.Cancel:
-                FindCall(local, frame.Id)?.Cancel();
+                FindCall(local, frame.Id)?.Cancellation.StopFromPeer();
                 break;
             case PeerOp.Credit or PeerOp.Item or PeerOp.End:
                 FindCall(local, frame.Id)?.Receive(frame);
