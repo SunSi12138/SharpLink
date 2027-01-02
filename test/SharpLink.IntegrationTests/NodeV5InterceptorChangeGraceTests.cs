@@ -111,6 +111,7 @@ public sealed partial class NodeV5Tests
         {
             resume.TrySetResult();
             releaseCallback.Set();
+            if (!call.IsCompleted) await CancelFailedInterceptorCallAsync(call, caller, ct);
         }
         await retired.WaitAsync(ct);
         Check(callbacks == 1 && retired.ReferencesReleased && retired.RemainingCalls == 0 &&
@@ -194,9 +195,21 @@ public sealed partial class NodeV5Tests
             CheckInterceptorStream(receipt);
             Check(!caller.IsCancellationRequested && source.Disposals == 0, "Cancellation escaped the old pipeline.");
         }
-        finally { resume.Set(); }
+        finally
+        {
+            resume.Set();
+            if (!call.IsCompleted) await CancelFailedInterceptorCallAsync(call, caller, ct);
+        }
         await receipt.Retirement.WaitAsync(ct);
         CheckSingleRelease(receipt);
         Check(source.Disposals == 1 && source.Reads == 0, "A late upload read Current or skipped disposal.");
+    }
+
+    // Only on an earlier assertion failure. A stream reader cannot be
+    // disposed while MoveNext is pending, which would mask that assertion.
+    private static async Task CancelFailedInterceptorCallAsync(Task call, CancellationTokenSource caller, CancellationToken ct)
+    {
+        await caller.CancelAsync();
+        await call.WaitAsync(ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
     }
 }
