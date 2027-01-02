@@ -91,4 +91,67 @@ public sealed partial class NodeV5Tests
         Check(await releasedDuringCallback.Task.WaitAsync(ct) == 0 && retired.RemainingCalls == 0 &&
             retired.ReferencesReleased && old.Released == 1, "The instance must be disposed once after the callback.");
     }
+
+    // Drive native admission directly so the test can stop the dispatch
+    // between the cancellation claim, callback publication and cleanup.
+    private static async Task<RpcServiceCall<IJsonQuotaProbe>> AdmitCallbackProbeAsync(
+        RpcService<IJsonQuotaProbe> service, string session, CancellationToken token, DeadlineCancellation? source = null)
+    {
+        var generation = service.Primary.Values.Single();
+        var contract = generation.Contract;
+        var lease = await service.Node.AcquireAsync<IJsonQuotaProbe>(null, "api", null, session,
+            contract.ContractId, contract.Methods.Single().MethodId, generation.Generation, token, source);
+        NodeTelemetry.Lease(1);
+        return lease;
+    }
+
+    [Test]
+    public async Task DeferredCallDisposalKeepsAdmissionAfterTheCallbackReturns()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        await using var node = SharpLinkNode.CreateBuilder().Gateway("api").AllowAnonymous("api").Build();
+        await node.UpdateAdmissionAsync(new(1, 1, 1, 1), cancellationToken: ct);
+        var held = new DelayedReturn();
+        await using var service = await node.CreateServiceAsync<IJsonQuotaProbe>(
+            _ => held, RpcLifetime.Call, Expose.On("api"), ct);
+        await node.StartAsync(ct);
+        using var resume = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var source = new DeadlineCancellation(Timeout.InfiniteTimeSpan, TimeProvider.System, default);
+        await using var lease = await AdmitCallbackProbeAsync(service, "first", source.Token, source);
+        try
+        {
+            await lease.ActivateAsync("first");
+            source.Token.Register(() =>
+            {
+                entered.TrySetResult();
+                resume.Wait(ct);
+            });
+            source.Stop();
+            await entered.Task.WaitAsync(ct);
+            lease.DeferRelease(source);
+            source.Dispose();
+            resume.Set();
+
+            // Only the asynchronous disposal remains. Another session
+            // still cannot enter the same generation under a limit of one.
+            await held.Disposing.Task.WaitAsync(ct);
+            await ExpectAsync<SharpLinkException>(async () =>
+            {
+                await using var unexpected = await AdmitCallbackProbeAsync(service, "second", ct);
+            }, e => e.Code == SharpLinkErrorCode.ResourceExhausted &&
+                e.DetailCode == SharpLinkErrorDetails.ResourceExhausted.AdmissionConcurrency);
+            Check(node.AdmissionSnapshot == new NodeAdmissionSnapshot(1, 0, 1, 0),
+                "Pending disposal lost the call or identity permit.");
+        }
+        finally
+        {
+            resume.Set();
+            held.Release.TrySetResult();
+        }
+        while (node.AdmissionSnapshot.Active != 0) await Task.Delay(1, ct);
+        await using var next = await AdmitCallbackProbeAsync(service, "second", ct);
+        Check(node.AdmissionSnapshot.Active == 1, "Disposal did not return exactly one permit.");
+    }
 }
