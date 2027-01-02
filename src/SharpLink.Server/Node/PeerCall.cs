@@ -29,8 +29,23 @@ public sealed partial class PeerSession
         private readonly RpcMethodDescriptor _method;
         private readonly CompressionSendPolicySnapshot? _policy;
         private readonly DeadlineCancellation _stop;
-        private readonly CancellationTokenSource? _upload;
+
+        // Only uploads need a callback receipt. A linked source could cancel
+        // first and leave a later CancelAsync with an already-completed task.
+        private sealed class UploadCancellation : CancellationTokenSource
+        {
+            internal Task? Callbacks;
+        }
+
+        private readonly UploadCancellation? _upload;
         internal CancellationToken UploadToken => _upload?.Token ?? Token;
+
+        internal Task? StopUpload()
+        {
+            if (_upload == null) return null;
+            lock (_gate) return _upload.Callbacks ??= _upload.CancelAsync();
+        }
+
         // Allocate slot state only for active streams. Never await under _gate.
         private Dictionary<ushort, CreditWindow>? _credits;
         private Dictionary<ushort, Incoming>? _streams;
@@ -112,22 +127,24 @@ public sealed partial class PeerSession
         {
             _policy = policy;
             _method = method;
-            if (_outgoing) _result = new();
+            if (_outgoing)
+            {
+                _result = new();
+                // The cancellation observer can run during construction.
+                if (method.HasClientStreams) _upload = new();
+            }
             _stop = new(remaining, session._node.Clock, token, session._closed.Token,
                 separateWait: _outgoing && method.HasClientStreams,
                 observer: this);
             Token = _stop.Token;
-            if (_outgoing && method.HasClientStreams && method.Kind != RpcMethodKind.OneWay)
-                _upload = CancellationTokenSource.CreateLinkedTokenSource(Token);
         }
 
         void ICallCancellationObserver.OnCancellation(DeadlineCancellation reason)
         {
             if (_outgoing)
             {
-                // The linked upload callback otherwise runs asynchronously.
                 // Withdraw unsubmitted items before publishing a local Cancel.
-                if (_upload != null) CancelObserved(_upload);
+                _ = StopUpload();
                 if (!Result.Task.IsCompleted)
                 {
                     // Publish withdrawal before releasing the caller. Prepare
@@ -227,7 +244,7 @@ public sealed partial class PeerSession
                 result.Owner?.Dispose();
                 return;
             }
-            if (_upload != null) CancelObserved(_upload);
+            _ = StopUpload();
             CloseReaders(null);
         }
 
@@ -352,7 +369,13 @@ public sealed partial class PeerSession
             CloseReaders(null);
             Cancel();
             ReleaseReaders();
-            _upload?.Dispose();
+            if (_upload != null)
+            {
+                // OpenCall can fail before a producer exists, racing an
+                // observer that has claimed cancellation but not signalled it.
+                _ = StopUpload();
+                _upload.Dispose();
+            }
             _stop.Dispose();
             ProducerLease?.Dispose();
             lock (_gate)

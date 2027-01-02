@@ -258,14 +258,38 @@ public sealed partial class PeerSession
             ControlSend(new(PeerOp.Cancel, _origin, call.Id, []));
         try { await producer.ConfigureAwait(false); }
         catch (Exception) { /* The logical completion already selected its result. */ }
+        if (call is PeerCall upload && upload.StopUpload() is { IsCompletedSuccessfully: false } callbacks)
+        {
+            // All writes and producers are done. Allow GoAway and session
+            // cleanup to progress, retaining the producer and target leases
+            // until every callback on the upload token has actually returned.
+            RemoveWireCall(call);
+            try { await callbacks.ConfigureAwait(false); }
+            catch (Exception error)
+            {
+                System.Diagnostics.Trace.TraceError("Upload cancellation callback failed: {0}", error.GetType().Name);
+            }
+            finally { FinishAttempt(call); }
+            return;
+        }
         ReleaseCall(call);
     }
 
     private void ReleaseCall(WireCall call)
     {
+        FinishAttempt(call);
+        RemoveWireCall(call);
+    }
+
+    private void FinishAttempt(WireCall call)
+    {
         call.Finish();
-        if (call.Id != 0) _outgoing.TryRemove(call.Id, out _);
         if (call.Target != TargetLease.None) _node.ReturnTargetAttempt(this, call, call.Target == TargetLease.Stream);
+    }
+
+    private void RemoveWireCall(WireCall call)
+    {
+        if (call.Id != 0) _outgoing.TryRemove(call.Id, out _);
         Interlocked.Decrement(ref _pendingCalls);
     }
 
