@@ -134,6 +134,15 @@ internal sealed class DeadlineCancellation : IDisposable
         }
     }
 
+    // The original token becomes cancelled before it runs its registrations.
+    // A later application registration can keep our callback queued indefinitely.
+    internal bool CancellationPending => _caller.IsCancellationRequested || IsSignalled;
+
+    internal void ObserveCallerCancellation()
+    {
+        if (_caller.IsCancellationRequested) SignalCaller();
+    }
+
     internal void SignalDeadline() => Signal(Deadline);
     internal void SignalCaller() => Signal(Caller);
     internal void Stop() => Signal(Stopped);

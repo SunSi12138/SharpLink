@@ -32,6 +32,11 @@ internal readonly record struct PeerRequest(byte[] Buffer, bool OwnsPrefix = tru
 {
     internal DeadlineCancellation? Plain { get; init; }
     internal DeadlineCancellation? Budget => Interceptor?.Cancellation ?? Plain;
+    internal void CheckCancellation(CancellationToken token)
+    {
+        Budget?.ObserveCallerCancellation();
+        token.ThrowIfCancellationRequested();
+    }
     internal const int Prefix = 18;
     // Request-only bit in the little-endian metadata count. Admission
     // still requires the publisher's opt-in and the caller's scope.
@@ -74,13 +79,13 @@ public sealed partial class PeerSession
     public IRpcContractChannel CreateSchemaChannel(SharpLinkSchemaEntry entry, IReadOnlyList<SharpLinkGeneratedMethodDescriptor> methods)
         => new PeerChannel(_node, Snapshot, new(entry.ContractId, entry.AssemblyHash, methods.ToArray()), null);
 
-    private void CheckAttemptBudget(ref RpcDeadline deadline, CancellationToken token)
+    private void CheckAttemptBudget(ref RpcDeadline deadline, in PeerRequest request, CancellationToken token)
     {
         // Encoding, route selection or a deferred first pull can use up the
         // logical budget. Do not start or report a physical attempt then.
         if (deadline.Source is ForeignParentDeadline parent) parent.Refresh(ref deadline, _node.Clock);
         else if (deadline.IsExpired(_node.Clock)) throw Deadline();
-        token.ThrowIfCancellationRequested();
+        request.CheckCancellation(token);
     }
 
     private WireCall OpenCall(RouteSelection routes, RpcMethodDescriptor method, PeerRequest request,
@@ -121,7 +126,7 @@ public sealed partial class PeerSession
         }
         else payload = EncodeWithMetadata(route, remaining, metadata, encoded);
         if (request.Probe) payload[PeerRequest.Prefix - 1] |= (byte)(PeerRequest.ProbeFlag >> 8);
-        token.ThrowIfCancellationRequested();
+        request.CheckCancellation(token);
         // Reserve physical capacity, but leave the wire identity unassigned
         // until the writer has checked the final route, deadline and cancellation.
         observation?.Failure?.Stage(RpcFailureStage.Admission);
@@ -133,6 +138,7 @@ public sealed partial class PeerSession
             !method.HasClientStreams && method.ClientStreamCount == 0
             ? new UnaryCall(this, due, token)
             : new PeerCall(this, _origin, 0, method, due, token, policy, request.Interceptor?.Upload);
+        call.LogicalBudget = request.Budget;
         var reserved = Interlocked.Increment(ref _pendingCalls);
         try
         {
@@ -144,7 +150,7 @@ public sealed partial class PeerSession
                 call.Cancellation.ArmOutbound(ref deadline, _node.Clock);
                 if (call.TimedOut) throw Deadline();
             }
-            token.ThrowIfCancellationRequested();
+            request.CheckCancellation(token);
             EnsureBusinessAllowed(method.ContractId);
             if (!IsActive || routes.Binding.Retired) throw Unavailable();
             if (call.TimedOut) throw Deadline();
@@ -157,7 +163,7 @@ public sealed partial class PeerSession
                     // Publish before the final check. Abandonment either sees
                     // this call to withdraw it or has already cancelled token.
                     output.ObserveOutput(peer);
-                    token.ThrowIfCancellationRequested();
+                    request.CheckCancellation(token);
                     peer.PrepareOutput(outputWidth);
                 }
                 if (method.HasClientStreams) peer.ProducerLease = _node.HoldProducer();
@@ -194,16 +200,26 @@ public sealed partial class PeerSession
                 _ = DrainAsync();
                 return false;
             }
-            if (!selection.TrySubmit(submission)) return false;
-            if (submission is WireCall call)
+            if (selection.TrySubmit(submission))
             {
-                var id = ++_sent;
-                call.AssignId(id);
-                _outgoing[id] = call;
-                frame = frame with { Id = id };
+                if (submission is WireCall call)
+                {
+                    var id = ++_sent;
+                    call.AssignId(id);
+                    _outgoing[id] = call;
+                    frame = frame with { Id = id };
+                }
+                return true;
             }
-            return true;
         }
+        // Only publish cancellation after releasing both the target and
+        // session locks. The writer still owns the physical receipt.
+        if (submission is WireCall rejected)
+        {
+            rejected.LogicalBudget?.ObserveCallerCancellation();
+            rejected.Cancellation.ObserveCallerCancellation();
+        }
+        return false;
     }
 
     private static byte[] EncodeWithMetadata(ulong route, TimeSpan remaining, SharpLinkMetadata metadata,
@@ -355,6 +371,7 @@ public sealed partial class PeerSession
             try
             {
                 trace?.Failure?.Stage(RpcFailureStage.Prepare);
+                request.Budget?.ObserveCallerCancellation();
                 if (!pinned)
                     routes = await channel.ChooseAsync(method.MethodId, ref deadline, token, submitted).ConfigureAwait(false);
             }
@@ -373,7 +390,7 @@ public sealed partial class PeerSession
                 throw uncertain;
             }
             var session = routes.Session;
-            session.CheckAttemptBudget(ref deadline, token);
+            session.CheckAttemptBudget(ref deadline, request, token);
             trace?.Select(session.TransportRole);
             bool retry = number < maxAttempts;
             var attempt = NodeTelemetry.Begin(false, method, session.TransportRole, attempt: true, shared: trace?.Failure);
@@ -487,7 +504,7 @@ public sealed partial class PeerSession
         PeerRequest request, SharpLinkMetadata? metadata, IRpcClientStreamWriter? streams, IRpcCodec<T> codec,
         RpcDeadline deadline, IOutputLifetime owner, NodeTelemetry.Scope? logical, [EnumeratorCancellation] CancellationToken token)
     {
-        CheckAttemptBudget(ref deadline, token);
+        CheckAttemptBudget(ref deadline, request, token);
         var attempt = NodeTelemetry.Begin(false, method, TransportRole, attempt: true, shared: logical?.Failure);
         var observation = logical?.Failure != null ? logical : attempt;
         var progress = observation?.Failure;

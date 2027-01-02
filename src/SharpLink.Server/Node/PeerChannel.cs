@@ -414,6 +414,7 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         NodeTelemetry.Scope? trace, IOutputLifetime owner, CancellationToken token)
     {
         trace?.Failure?.Stage(RpcFailureStage.Prepare);
+        request.Budget?.ObserveCallerCancellation();
         var routes = await ChooseAsync(method.MethodId, ref deadline, token).ConfigureAwait(false);
         trace?.Select(routes.Session.TransportRole);
         return routes.Session.StreamAsync(routes, method, request, metadata, PinUpload(streams), codec, deadline, owner, trace, token);

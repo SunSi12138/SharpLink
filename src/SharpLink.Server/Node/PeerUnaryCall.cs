@@ -21,6 +21,7 @@ public sealed partial class PeerSession
         // Published by the writer before the physical request receipt that
         // FinishAsync always joins. Fixed and withdrawn attempts have no lease.
         internal TargetLease Target;
+        internal DeadlineCancellation? LogicalBudget;
 
         protected WireCall(PeerSession session, byte origin, long id)
             => (_session, _origin, _id) = (session, origin, id);
@@ -38,8 +39,17 @@ public sealed partial class PeerSession
         bool IRequestSubmission.Withdrawn => Volatile.Read(ref _submission) == 2;
         void IRequestSubmission.TightenDeadline(ref RpcDeadline deadline)
             => Cancellation.ArmEarlier(ref deadline, _session._node.Clock);
-        bool IRequestSubmission.TrySubmit() =>
-            !Token.IsCancellationRequested && Interlocked.CompareExchange(ref _submission, 1, 0) == 0;
+        bool IRequestSubmission.TrySubmit()
+        {
+            // Under the send and eligibility locks only read published state
+            // and claim the queue entry. Never signal callbacks here.
+            if (LogicalBudget is { CancellationPending: true })
+            {
+                WithdrawIfQueued();
+                return false;
+            }
+            return !Token.IsCancellationRequested && Interlocked.CompareExchange(ref _submission, 1, 0) == 0;
+        }
         void IRequestSubmission.WriteFailed(Exception error) => WriteFailed(error);
         protected int WithdrawIfQueued() => Interlocked.CompareExchange(ref _submission, 2, 0);
         void IQueuedAttempt.Withdraw()
