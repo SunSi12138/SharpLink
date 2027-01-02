@@ -640,12 +640,16 @@ internal sealed class InterceptorBudget : ICallCancellationObserver
     {
         // Even a same-clock timestamp read can run application code that
         // cancels the caller or stops this node before an interceptor enters.
-        if (Token.IsCancellationRequested || _deadline.IsExpired(_clock) || _stop.IsSignalled) throw Failure();
+        _stop.ObserveCallerCancellation();
+        if (Token.IsCancellationRequested || _deadline.IsExpired(_clock)) throw Failure();
+        _stop.ObserveCallerCancellation();
+        if (_stop.IsSignalled) throw Failure();
         if (_deadline.Source is ForeignParentDeadline parent)
         {
             var local = _deadline;
             parent.Refresh(ref local, _clock, out var expired);
             // Cancellation can win during sampling even when time remains.
+            _stop.ObserveCallerCancellation();
             if (expired || _stop.IsSignalled) throw Failure();
         }
     }

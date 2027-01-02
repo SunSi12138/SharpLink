@@ -167,6 +167,10 @@ public sealed partial class PeerSession
                     }
                     else
                     {
+                        // A paused caller can resume while an unrelated registration
+                        // still prevents its token from reaching the linked reader.
+                        // Publish cancellation outside the call and window locks.
+                        LogicalBudget?.ObserveCallerCancellation();
                         ValueTask<int> pending;
                         lock (_gate)
                         {
@@ -175,6 +179,7 @@ public sealed partial class PeerSession
                             pending = _session._receiveWindow.Acquire(stream, allowBatch);
                         }
                         count = await pending.ConfigureAwait(false);
+                        LogicalBudget?.ObserveCallerCancellation();
                         lock (_gate)
                         {
                             linked.Token.ThrowIfCancellationRequested();
@@ -232,6 +237,7 @@ public sealed partial class PeerSession
                                 if (consumed || stream.Abandoned) _session._receiveWindow.Release(stream);
                             }
                         }
+                        LogicalBudget?.ObserveCallerCancellation();
                         linked.Token.ThrowIfCancellationRequested();
                         if (stream.Refused) break;
                         yield return value!;
