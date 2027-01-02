@@ -21,6 +21,26 @@ def encode_json(value):
     return json.dumps(value, allow_nan=False).encode("utf-8")
 
 
+def _member_span(text, start, name):
+    # The parsed object contains this key. Follow json.loads and use the last
+    # matching member, skipping entire sibling values (including nested objects).
+    decoder = json.JSONDecoder()
+    span = None
+    while True:
+        key, end = decoder.raw_decode(text, text.index('"', start))
+        start = text.index(":", end) + 1
+        while text[start].isspace():
+            start += 1
+        _, end = decoder.raw_decode(text, start)
+        if key == name:
+            span = start, end
+        while text[end].isspace():
+            end += 1
+        if text[end] == "}":
+            return span
+        start = end + 1
+
+
 def decode_message(payload):
     text = payload.decode("utf-8")
     message = json.loads(text)
@@ -30,20 +50,8 @@ def decode_message(payload):
     if not isinstance(params, dict) or "data" not in params:
         return message
 
-    # The message is already valid JSON. Skip complete sibling values so nested
-    # names, escaped quotes and the order of the envelope cannot change the span.
-    decoder = json.JSONDecoder()
-    start = 0
-    for member in ("params", "data"):
-        while True:
-            key, end = decoder.raw_decode(text, text.index('"', start))
-            start = text.index(":", end) + 1
-            while text[start].isspace():
-                start += 1
-            if key == member:
-                break
-            _, start = decoder.raw_decode(text, start)
-    _, end = decoder.raw_decode(text, start)
+    start, _ = _member_span(text, 0, "params")
+    start, end = _member_span(text, start, "data")
     message["params"] = _ItemParams(params)
     message["params"].item_bytes = len(text[start:end].encode("utf-8"))
     return message
