@@ -9,6 +9,7 @@ public sealed partial class NodeV5Tests
         private readonly ChangeJournal? _journal = ChangeJournal.Current;
         internal CoordinationSide Responder = null!;
         internal readonly TaskCompletionSource<RpcPromotionOffer> Proposal = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Approved = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Publishing = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource<bool> Resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -19,6 +20,7 @@ public sealed partial class NodeV5Tests
             Proposal.SetResult(offer);
             if (phase == "approval") await Resume.Task.WaitAsync(guard);
             _journal?.Stamp("approved", Responder.Stamp);
+            Approved.SetResult();
             return Responder.Rollout;
         }
 
@@ -267,6 +269,9 @@ public sealed partial class NodeV5Tests
 
         Check(caller.IsCancellationRequested == (interruption == "cancel"), "The wrong token was cancelled.");
         if (!session.IsActive) await Task.WhenAll(outgoing.Completion, incoming.Completion).WaitAsync(ct);
+        // Session shutdown can complete while the application callback is
+        // still resuming. Join its observation before sampling the final state.
+        if (phase != "before") await barrier.Approved.Task.WaitAsync(ct);
         if (phase == "published" && (timeout || interruption == "cancel")) CheckRecovery(result!.OperationId);
         else Check(local.Node.PendingRecovery(session).Length == 0, "A settled or withdrawn operation left pending recovery.");
         journal.Step("settled", new
