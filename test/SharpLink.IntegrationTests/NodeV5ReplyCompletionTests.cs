@@ -109,23 +109,44 @@ public sealed partial class NodeV5Tests
     {
         internal readonly TaskCompletionSource Disposing = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource? Return;
         internal CancellationToken InvocationToken;
+        internal bool ActiveOnEntry, CancelledOnDispose;
+        internal int Disposals;
 
         public ValueTask<int> Hold(int id, CancellationToken cancellationToken)
         {
             InvocationToken = cancellationToken;
-            return new(id);
+            ActiveOnEntry = cancellationToken.CanBeCanceled && !cancellationToken.IsCancellationRequested;
+            Entered.SetResult();
+            return Return == null ? new(id) : WaitAsync(Return.Task, id);
+
+            static async ValueTask<int> WaitAsync(Task gate, int value)
+            {
+                await gate;
+                return value;
+            }
         }
 
         public ValueTask DisposeAsync()
         {
+            Interlocked.Increment(ref Disposals);
+            CancelledOnDispose = InvocationToken.IsCancellationRequested;
             Disposing.SetResult();
             return new(Release.Task);
         }
     }
 
     [Test]
-    public async Task EarlyUnaryReplyKeepsTheInvocationAliveAcrossLaterDispatches()
+    public Task EarlyUnaryReplyKeepsTheInvocationAliveAcrossLaterDispatches()
+        => CheckReplyLifetimeAsync(pauseHandler: false);
+
+    [Test]
+    public Task PendingUnaryHandlerKeepsItsTokenUntilReturnAcrossLaterDispatches()
+        => CheckReplyLifetimeAsync(pauseHandler: true);
+
+    private static async Task CheckReplyLifetimeAsync(bool pauseHandler)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
@@ -133,6 +154,7 @@ public sealed partial class NodeV5Tests
         await using var server = SharpLinkNode.CreateBuilder().ListenPipe("rpc", pipe).AllowAnonymous("rpc").Build();
         await using var client = SharpLinkNode.CreateBuilder().DialPipe("rpc", pipe).AllowAnonymous("rpc").Build();
         var held = new DelayedReturn();
+        if (pauseHandler) held.Return = new(TaskCreationOptions.RunContinuationsAsynchronously);
         var calls = 0;
         await using var registration = await server.CreateServiceAsync<IJsonQuotaProbe>(_ =>
         {
@@ -146,17 +168,45 @@ public sealed partial class NodeV5Tests
         try
         {
             var first = proxy.Hold(0, ct).AsTask();
+            if (held.Return != null)
+            {
+                await held.Entered.Task.WaitAsync(ct);
+                for (var i = 1; i <= 64; ++i)
+                    Check(await proxy.Hold(-i, ct) == -i, "A later dispatch reused the running handler.");
+                while (server.AdmissionSnapshot.Active > 1) await Task.Delay(1, ct);
+                Check(server.AdmissionSnapshot.Active == 1 && !held.InvocationToken.IsCancellationRequested &&
+                    !held.InvocationToken.WaitHandle.WaitOne(0) && !first.IsCompleted && !held.Disposing.Task.IsCompleted,
+                    "Later replies cancelled or released the running invocation.");
+                held.Return.SetResult();
+            }
             await held.Disposing.Task.WaitAsync(ct);
             Check(await first.WaitAsync(ct) == 0, "A reply waited for service disposal.");
+            Check(held.ActiveOnEntry && held.CancelledOnDispose && held.Disposals == 1,
+                "Completion must signal the call token after execution and before service disposal.");
             for (var i = 1; i <= 64; ++i)
                 Check(await proxy.Hold(i, ct) == i, "A reused dispatch returned a stale result.");
             while (server.AdmissionSnapshot.Active > 1) await Task.Delay(1, ct);
-            Check(server.AdmissionSnapshot.Active == 1 && !held.InvocationToken.IsCancellationRequested,
-                "A completed flush released the outstanding scope or cancelled its token.");
+            // The final signal protects registered callbacks. The source itself
+            // must remain usable until this outstanding disposal has returned.
+            Check(server.AdmissionSnapshot.Active == 1 && held.InvocationToken.IsCancellationRequested &&
+                held.InvocationToken.WaitHandle.WaitOne(0) && held.Disposals == 1,
+                "A completed flush released the outstanding scope or its cancellation source.");
         }
-        finally { held.Release.TrySetResult(); }
-        while (!held.InvocationToken.IsCancellationRequested || server.AdmissionSnapshot.Active != 0)
+        finally
+        {
+            held.Return?.TrySetResult();
+            held.Release.TrySetResult();
+        }
+        while (!SourceDisposed(held.InvocationToken) || server.AdmissionSnapshot.Active != 0)
             await Task.Delay(1, ct);
-        Check(calls == 65 && await proxy.Hold(65, ct) == 65, "Late cleanup affected a new invocation.");
+        Check(held.Disposals == 1 && held.InvocationToken.IsCancellationRequested &&
+            calls == (pauseHandler ? 129 : 65) && await proxy.Hold(65, ct) == 65,
+            "Late cleanup affected a new invocation.");
+
+        static bool SourceDisposed(CancellationToken token)
+        {
+            try { _ = token.WaitHandle; return false; }
+            catch (ObjectDisposedException) { return true; }
+        }
     }
 }
