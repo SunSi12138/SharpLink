@@ -224,12 +224,12 @@ public sealed partial class NodeV5Tests
     [Arguments("bind-timeout")]
     [Arguments("call-timeout")]
     [Arguments("cancel")]
-    [Arguments("remote-admission")]
-    [Arguments("remote-application")]
-    [Arguments("remote-ok")]
     [Arguments("short-bind")]
     [Arguments("short-metadata")]
     [Arguments("invalid-key")]
+    [Arguments("remote-admission")]
+    [Arguments("remote-application")]
+    [Arguments("remote-ok")]
     public async Task ReplacementPreparationAndLocalRefusalsKeepTheOriginalDelivery(string scenario)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
