@@ -61,6 +61,12 @@ public sealed partial class PeerSession
         internal RpcDeliveryException Disconnected(Exception? cause = null) => new(WithdrawIfQueued() == 1, cause);
         internal void Cancel() => Cancellation.Stop();
 
+        // Once a scalar response owns the slot, keeping its compressed bytes
+        // may wait for the decoder budget lock. Fence the session's close
+        // registration before the claim, not after that wait.
+        protected bool ScalarReplyCancelled()
+            => _session._compression == null ? Token.IsCancellationRequested : !Cancellation.TryProtectScalarReply();
+
         internal virtual void AssignId(long id)
         {
             if (!_outgoing || _id != 0 || id <= 0) throw new InvalidOperationException();
@@ -139,7 +145,7 @@ public sealed partial class PeerSession
 
         internal override void Complete(ReceivedReply result)
         {
-            if (Token.IsCancellationRequested)
+            if (ScalarReplyCancelled())
             {
                 CancelReply(Cancellation);
                 return;
@@ -147,7 +153,7 @@ public sealed partial class PeerSession
             if (!TryClaim()) return;
             // The reader still owns the original reference. Only the winning
             // reply transfers a second one to the single InvokeAsync waiter.
-            _reply.SetResult(_session.RetainReply(result, Cancellation));
+            _reply.SetResult(_session.RetainReply(result));
         }
 
         internal override void Receive(PeerFrame frame) => throw PeerFrame.Protocol();

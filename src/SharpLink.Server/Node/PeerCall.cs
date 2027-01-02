@@ -56,7 +56,7 @@ public sealed partial class PeerSession
         }
     }
 
-    private ReceivedReply RetainReply(ReceivedReply result, DeadlineCancellation? scalar)
+    private ReceivedReply RetainReply(ReceivedReply result)
     {
         if (_compression != null)
         {
@@ -71,11 +71,7 @@ public sealed partial class PeerSession
                 ReadOnlyMemory<byte> payload;
                 try { payload = PeerFrame.ReadResult(bytes, out headers); }
                 catch (SharpLinkException malformed) { return new(malformed, null); }
-                try
-                {
-                    result = new(new ParsedReply(this, payload, headers), result.Owner);
-                    if (!payload.IsEmpty && payload.Span[0] == 1) scalar?.ProtectScalarReply();
-                }
+                try { result = new(new ParsedReply(this, payload, headers), result.Owner); }
                 catch (SharpLinkException error)
                 {
                     // The peer already executed this attempt. Publish a reply
@@ -314,9 +310,10 @@ public sealed partial class PeerSession
                 catch (Exception error) { Fail(error); return; }
                 throw PeerFrame.Protocol();
             }
-            if (Token.IsCancellationRequested && !Result.Task.IsCompleted) CancelResult(_stop);
+            if ((HasOutput ? Token.IsCancellationRequested : ScalarReplyCancelled()) && !Result.Task.IsCompleted)
+                CancelResult(_stop);
             if (Result.Task.IsCompleted) return;
-            result = _session.RetainReply(result, HasOutput ? null : Cancellation);
+            result = _session.RetainReply(result);
             if (!Result.TrySetResult(result))
             {
                 result.Dispose();

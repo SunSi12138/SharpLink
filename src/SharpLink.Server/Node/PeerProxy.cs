@@ -346,6 +346,23 @@ public sealed partial class PeerSession
         var token = input != null && !call.Cancellation.CancellationPending &&
             call.LogicalBudget is not { CancellationPending: true } ? call.Token : default;
         var decoded = DecodeBusiness(response, token, input);
+        if (decoded.Owner != null && token.CanBeCanceled)
+        {
+            // A newer registration on the caller token can hold up both
+            // forwards while the decoder runs. Check the original sources
+            // before handing over the expanded buffer.
+            try
+            {
+                call.LogicalBudget?.ObserveCallerCancellation();
+                call.Cancellation.ObserveCallerCancellation();
+                token.ThrowIfCancellationRequested();
+            }
+            catch
+            {
+                decoded.Dispose();
+                throw;
+            }
+        }
         if (reply.Owner == null || decoded.Owner != null) return decoded;
         reply.Owner.Retain();
         return new(decoded.Bytes, reply.Owner);

@@ -250,7 +250,8 @@ internal sealed class DeadlineCancellation : IDisposable
     // The peer has supplied the complete compressed reply. Its late Cancel,
     // GoAway or disconnect must not interrupt local expansion or consume the
     // signal still needed by the caller, the original deadline or Finish.
-    internal void ProtectScalarReply() => Interlocked.CompareExchange(ref _state, ScalarReply, 0);
+    internal bool TryProtectScalarReply()
+        => (Interlocked.CompareExchange(ref _state, ScalarReply, 0) & CauseMask) == 0;
     internal void StopFromPeer() => Signal(Stopped, fromPeer: true);
 
     private void Signal(int cause, bool fromPeer = false)
