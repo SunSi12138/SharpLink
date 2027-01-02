@@ -100,10 +100,19 @@ public sealed partial class NodeV5Tests
     }
 
     [Test, NotInParallel]
-    public async Task CallerCancellationAlreadyVisibleAtAttemptEntryPreventsSubmission()
+    public Task CallerCancellationAlreadyVisibleAtAttemptEntryPreventsSubmission()
+        => CheckAttemptEntryCancellationAsync(cancelConsumer: null);
+
+    [Test, MatrixDataSource, NotInParallel]
+    public Task DistinctOutputTokensPreventSubmissionAtAttemptEntry([Matrix(false, true)] bool cancelConsumer)
+        => CheckAttemptEntryCancellationAsync(cancelConsumer);
+
+    private static async Task CheckAttemptEntryCancellationAsync(bool? cancelConsumer)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var caller = new CancellationTokenSource();
+        using var consumer = cancelConsumer.HasValue ? new CancellationTokenSource() : null;
+        var signal = cancelConsumer == true ? consumer! : caller;
         using var resume = new ManualResetEventSlim();
         var ct = guard.Token;
         var pipe = "n5-caller-" + Guid.NewGuid().ToString("N");
@@ -135,28 +144,35 @@ public sealed partial class NodeV5Tests
                 if (activity.Kind != ActivityKind.Client || activity.OperationName != "rpc.attempt" || cancelled != null) return;
                 // The new callback must delay all earlier registrations. The
                 // original token is already signalled before OpenCall runs.
-                registration = caller.Token.Register(() =>
+                registration = signal.Token.Register(() =>
                 {
                     blocked.SetResult();
                     resume.Wait(ct);
                 });
-                cancelled = caller.CancelAsync();
+                cancelled = signal.CancelAsync();
             }
         };
         ActivitySource.AddActivityListener(observer);
+        // With distinct tokens a late registration can block propagation
+        // from either source to the async iterator's combined token.
+        await using var output = consumer == null ? null : proxy.Service.Count(1, caller.Token).GetAsyncEnumerator(consumer.Token);
+        Task pending = output == null ? proxy.Service.Add(1, caller.Token).AsTask() : output.MoveNextAsync().AsTask();
         try
         {
-            var pending = proxy.Service.Add(1, caller.Token).AsTask();
             await blocked.Task.WaitAsync(ct);
-            Check(caller.IsCancellationRequested && cancelled is { IsCompleted: false }, "The caller was not held.");
-            await ExpectAsync<OperationCanceledException>(() => pending.WaitAsync(ct), e => e.CancellationToken == caller.Token);
-            Check(Volatile.Read(ref calls) == 0, "Cancellation visible during preparation was ignored at submission.");
+            Check(signal.IsCancellationRequested && cancelled is { IsCompleted: false }, "The caller was not held.");
+            await ExpectAsync<OperationCanceledException>(() => pending.WaitAsync(ct), e => e.CancellationToken == signal.Token);
+            if (consumer != null)
+                Check(!(signal == consumer ? caller : consumer).IsCancellationRequested, "Cancellation escaped to the other token.");
+            Check(Volatile.Read(ref calls) == 0 && Volatile.Read(ref instance.Produced) == 0,
+                "Cancellation visible during preparation was ignored at submission.");
         }
         finally
         {
             resume.Set();
             if (cancelled != null) await cancelled.WaitAsync(ct);
             registration.Dispose();
+            if (!pending.IsCompleted) await CancelFailedInterceptorCallAsync(pending, caller, ct);
         }
         Check(await proxy.Service.Add(40, ct) == 42 && calls == 1 && peer.IsActive, "The next request was affected.");
     }

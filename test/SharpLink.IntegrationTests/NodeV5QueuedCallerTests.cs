@@ -5,12 +5,22 @@ namespace SharpLink.IntegrationTests;
 public sealed partial class NodeV5Tests
 {
     [Test, MatrixDataSource, NotInParallel]
-    public async Task CallerCancellationDuringFinalWriterSamplePreventsSubmission(
+    public Task CallerCancellationDuringFinalWriterSamplePreventsSubmission(
         [Matrix("empty", "unmatched", "matched")] string chain, [Matrix(false, true)] bool stream)
+        => CheckFinalWriterCancellationAsync(chain, stream, cancelConsumer: null);
+
+    [Test, MatrixDataSource, NotInParallel]
+    public Task DistinctOutputTokensPreventSubmissionDuringFinalWriterSample(
+        [Matrix("empty", "unmatched", "matched")] string chain, [Matrix(false, true)] bool cancelConsumer)
+        => CheckFinalWriterCancellationAsync(chain, stream: true, cancelConsumer);
+
+    private static async Task CheckFinalWriterCancellationAsync(string chain, bool stream, bool? cancelConsumer)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
         using var caller = new CancellationTokenSource();
+        using var consumer = cancelConsumer.HasValue ? new CancellationTokenSource() : null;
+        var signal = cancelConsumer == true ? consumer! : caller;
         using var clock = new PausedSubmissionClock(ct);
         using var release = new ManualResetEventSlim();
         var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -48,7 +58,7 @@ public sealed partial class NodeV5Tests
         // A matching chain opens next on a worker, so wait for that worker too.
         await wire.WriteAsync(14, 1, 1, [41]);
         var first = await outgoing.Reader.ReadAtLeastAsync(17, ct);
-        await using var output = stream ? proxy.Service.Count(1, caller.Token).GetAsyncEnumerator() : null;
+        await using var output = stream ? proxy.Service.Count(1, caller.Token).GetAsyncEnumerator(consumer?.Token ?? default) : null;
         Task pending = output == null ? proxy.Service.Add(1, caller.Token).AsTask() : output.MoveNextAsync().AsTask();
         CancellationTokenRegistration registration = default;
         Task cancellation = Task.CompletedTask;
@@ -65,21 +75,23 @@ public sealed partial class NodeV5Tests
             // The writer is inside Prepare's final deadline refresh. Hold
             // propagation on the original caller token, before any framework
             // registration can signal the logical budget or the wire call.
-            registration = caller.Token.Register(() =>
+            registration = signal.Token.Register(() =>
             {
                 blocked.SetResult();
                 release.Wait(ct);
             });
-            cancellation = caller.CancelAsync();
+            cancellation = signal.CancelAsync();
             await blocked.Task.WaitAsync(ct);
-            Check(caller.IsCancellationRequested && !cancellation.IsCompleted, "Missed the caller cancellation barrier.");
+            Check(signal.IsCancellationRequested && !cancellation.IsCompleted, "Missed the caller cancellation barrier.");
             await wire.WriteAsync(14, 1, 2, [42]);
             clock.Resume();
             // An escaped Request would precede this Pong. The withdrawal must
             // also wake the caller while cancellation callbacks are still held.
             (await wire.ReadAsync(15, 1, 2)).End([42]);
             await ExpectAsync<OperationCanceledException>(() => pending.WaitAsync(ct),
-                error => error.CancellationToken == caller.Token);
+                error => error.CancellationToken == signal.Token);
+            if (consumer != null)
+                Check(!(signal == consumer ? caller : consumer).IsCancellationRequested, "Cancellation escaped to the other token.");
             Check(!cancellation.IsCompleted && peer.ReservedStreamBytes == 0, "Withdrawal waited or leaked stream credit.");
         }
         finally
