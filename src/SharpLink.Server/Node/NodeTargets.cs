@@ -476,15 +476,20 @@ internal sealed partial class TargetSet(SharpLinkNode node, NodeTargetOptions op
         return change;
     }
 
-    private readonly TaskCompletionSource _publication = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource<Exception?> _publication = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal bool Expired => ExpiredAt(node.Clock.GetUtcNow());
     private bool ExpiredAt(DateTimeOffset now) => Volatile.Read(ref _expired) != 0 || expires <= now;
     internal bool CanPublish(DateTimeOffset now) => !ExpiredAt(now) && (options.Endpoints.Count == 0 || Status(0, now).IsReady);
 
     // The same expiry monitor ends warm-up and supervises the published
     // snapshot. Recheck readiness and expiry under the node lock when swapping.
-    internal Task WaitForPublicationAsync(CancellationToken token)
-        => options.Endpoints.Count == 0 ? Task.CompletedTask : _publication.Task.WaitAsync(token);
+    internal async Task WaitForPublicationAsync(CancellationToken token)
+    {
+        // A cancelled writer may leave before the monitor reports an error.
+        // Carry it as data so the unobserved handoff cannot fault retirement.
+        var failure = await _publication.Task.WaitAsync(token).ConfigureAwait(false);
+        if (failure != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+    }
 
     private bool Eligible(PeerSession session, DateTimeOffset? now = null)
         => session.IsActiveAt(now) && session.CanInvoke && (options.PeerId == null || session.PeerId == options.PeerId) &&

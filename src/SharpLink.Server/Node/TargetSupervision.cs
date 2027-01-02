@@ -25,7 +25,11 @@ internal sealed partial class TargetSet
         if (lifetime != null) workers.Add(ExpireAsync(lifetime));
         // ExpireAsync samples the clock and arms a timer synchronously. Keep
         // that worker in retirement even if its setup cancelled the change.
-        var endpoints = change is { CancellationPending: true } ? Array.Empty<string>() : options.Endpoints;
+        // An empty replacement is ready only after its expiry timer has
+        // started. A synchronous monitor failure already owns the receipt.
+        if (options.Endpoints.Count == 0) _publication.TrySetResult(null);
+        var endpoints = change is { CancellationPending: true } || Volatile.Read(ref _expired) != 0
+            ? Array.Empty<string>() : options.Endpoints;
         change = null; // Supervision must not retain the writer after publication.
         foreach (var name in endpoints)
         {
@@ -38,6 +42,7 @@ internal sealed partial class TargetSet
 
     private async Task ExpireAsync(CancellationTokenSource lifetime)
     {
+        Exception? failure = null;
         try
         {
             while (true)
@@ -47,13 +52,18 @@ internal sealed partial class TargetSet
                 var slice = TimeSpan.FromDays(30);
                 await Task.Delay(remaining > slice ? slice : remaining, node.Clock, lifetime.Token).ConfigureAwait(false);
             }
-            Volatile.Write(ref _expired, 1);
-            _capacity.Retire();
-            _publication.TrySetResult();
-            await lifetime.CancelAsync().ConfigureAwait(false);
-            node.SessionsChanged();
         }
-        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { return; }
+        catch (Exception error) { failure = error; }
+
+        Volatile.Write(ref _expired, 1);
+        _capacity.Retire();
+        var preparing = _publication.TrySetResult(failure);
+        await lifetime.CancelAsync().ConfigureAwait(false);
+        node.SessionsChanged();
+        // After readiness the writer can no longer observe a monitor fault.
+        // Stop the published workers and report it through physical retirement.
+        if (!preparing && failure != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
     }
 
     private async Task SuperviseAsync(string name, TargetDialCircuit? circuit, CancellationToken token)
@@ -109,7 +119,7 @@ internal sealed partial class TargetSet
                     circuit?.Complete(generation, true);
                 }
                 node.SessionsChanged();
-                if (Status(0).IsReady) _publication.TrySetResult();
+                if (Status(0).IsReady) _publication.TrySetResult(null);
                 while (Eligible(peer) && !Expired && !routes.Any(r => r.Retired))
                     await Task.Delay(TimeSpan.FromMilliseconds(50), node.Clock, token).ConfigureAwait(false);
                 _ready.TryRemove(peer, out _);
