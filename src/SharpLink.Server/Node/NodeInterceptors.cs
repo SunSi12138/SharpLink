@@ -278,8 +278,11 @@ internal sealed partial class PeerChannel
                 var inputs = InterceptInputs(streams, pipeline, budget.Upload, context, headers);
                 var pending = SendScalarAsync(method, deadline, value, codec, response, inputs, headers, budget.Token,
                     budget.Upload, trace, budget);
-                return trace?.Failure is { } progress && !pending.IsCompletedSuccessfully
-                    ? ObserveNextAsync(pending, progress) : pending;
+                var progress = trace?.Failure;
+                if (progress == null && (budget.Upload == null || !pipeline.Chain!.HasRequestMessages)) return pending;
+                if (!pending.IsCompletedSuccessfully) return ObserveNextAsync(pending, progress, budget.Upload);
+                budget.Upload?.StopRemainingInputs();
+                return pending;
             }
             catch (Exception error)
             {
@@ -289,16 +292,19 @@ internal sealed partial class PeerChannel
         }
     }
 
-    // Only the sampled interceptor path needs the identity at the boundary
-    // of next. The interceptor may recover, rethrow or substitute a failure.
-    private static async ValueTask<T> ObserveNextAsync<T>(ValueTask<T> pending, RpcFailureTrace progress)
+    // A response hook may itself wait for the input hook to stop. Publish
+    // the input signal before handing next's result back to user code,
+    // independently of any blocked registrations on the wire upload token.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private static async ValueTask<T> ObserveNextAsync<T>(ValueTask<T> pending, RpcFailureTrace? progress, TrackedInputs? upload)
     {
         try { return await pending.ConfigureAwait(false); }
         catch (Exception error)
         {
-            progress.NextFailed(error);
+            progress?.NextFailed(error);
             throw;
         }
+        finally { upload?.StopRemainingInputs(); }
     }
 
     private ValueTask<TResponse> SendScalarAsync<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
