@@ -37,7 +37,44 @@ utc_sites = {
     "src/SharpLink.Runtime/Transport/SharedMemoryMapping.cs": (1, "compare filesystem mapping age against filesystem UTC metadata"),
     "src/SharpLink.Abstractions/SharpLinkAuthenticationContext.cs": (1, "externally defined absolute authentication expiry"),
 }
-# Keep the additional entries tied to the 4.0 authentication and reader paths.
+# These are absolute expiry instants, independent of the elapsed-time
+# limits for calls, admission rate windows, readiness and reconnection.
+# Name each expression in its use site as well as counting all UTC reads.
+expiry_checks = {
+    "src/SharpLink.Abstractions/RpcDeadline.cs": (
+        "recheck absolute credential expiry on a propagated parent identity",
+        ("if (_expires is { } expires && expires <= _clock!.GetUtcNow())",)),
+    "src/SharpLink.Server/Node/NodeAdmission.cs": (
+        "credential validity before provisional selection and at final admission",
+        ("expiryRevision = Volatile.Read(ref _sessionExpiryRevision); now = clock.GetUtcNow();",
+         "CheckAdmissionScope(registration, endpoint, auth, sessionId, ref contract); } now = Clock.GetUtcNow();")),
+    "src/SharpLink.Server/Node/NodeHealth.cs": (
+        "exclude expired targets and session credentials from readiness",
+        ("DateTimeOffset? now = timed && !ReferenceEquals(Clock, TimeProvider.System) ? Clock.GetUtcNow() : null;",
+         "if (timed) now ??= TimeProvider.System.GetUtcNow();")),
+    "src/SharpLink.Server/Node/NodeTargets.cs": (
+        "absolute target snapshot and session validity at submit, publication, status and selection",
+        ("var now = Clock.GetUtcNow(); lock (_gate) { if (_state != NodeState.Running || target.Removed",
+         "var now = Clock.GetUtcNow(); lock (_gate) return target.Current.Status(target.Version, now);",
+         "var now = _node.Clock.GetUtcNow(); if (deadline.IsExpired(_node.Clock)) throw TimedOut();",
+         "internal bool Expired => ExpiredAt(node.Clock.GetUtcNow());",
+         "var sessions = Snapshot(now ?? node.Clock.GetUtcNow());",
+         "var eligible = Snapshot(now ?? node.Clock.GetUtcNow());",
+         "var now = node.Clock.GetUtcNow(); var sessions = Snapshot(now);")),
+    "src/SharpLink.Server/Node/PeerSession.cs": (
+        "remaining validity of the peer's absolute credential expiry",
+        ("var delay = expires - _node.Clock.GetUtcNow();",)),
+    "src/SharpLink.Server/Node/SharpLinkNode.cs": (
+        "exclude expired credentials at reuse, readiness, publication and session snapshots",
+        ("now = Clock.GetUtcNow(); }",
+         "auth?.ExpiresAt != null && !ReferenceEquals(Clock, TimeProvider.System) ? Clock.GetUtcNow() : null;",
+         "if (session.Authentication?.ExpiresAt != null) now ??= TimeProvider.System.GetUtcNow();",
+         "var now = Clock.GetUtcNow(); lock (_gate) return _state == NodeState.Running ? _sessions.Values")),
+    "src/SharpLink.Server/Node/TargetSupervision.cs": (
+        "remaining validity of an externally supplied target snapshot",
+        ("var remaining = expires!.Value - node.Clock.GetUtcNow();",)),
+}
+
 # A new use cannot replace an existing one merely by preserving the file count.
 reviewed_expressions = {
     "src/SharpLink.Runtime/RpcSession.cs": {
@@ -55,6 +92,10 @@ reviewed_expressions = {
         "if (send is not null) await Task.Yield()": 1,
     },
 }
+for path, (purpose, expressions) in expiry_checks.items():
+    utc_sites[path] = len(expressions), purpose
+    reviewed_expressions[path] = dict.fromkeys(expressions, 1)
+
 patterns = {
     "yield": (r"\bTask\s*\.\s*Yield\s*\(", yield_sites),
     "UTC": (r"\b(?:DateTime(?:Offset)?\s*\.\s*UtcNow|GetUtcNow\s*\()", utc_sites),
