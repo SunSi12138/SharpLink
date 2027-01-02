@@ -6,6 +6,7 @@ public sealed partial class NodeV5Tests
     public async Task ImplicitServiceWriteFollowsReplacementOnTheSameOwner(
         [Matrix("instance", "factory", "remove")] string operation, [Matrix(false, true)] bool useTry)
     {
+        using var journal = new ChangeJournal();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
         var manifest = new SingleChangeManifest();
@@ -26,12 +27,17 @@ public sealed partial class NodeV5Tests
         var remove = operation == "remove";
         var write = remove ? SingleRemoval(owner, "implicit", stamp, useTry, ct)
             : last.Replace(owner, "implicit", stamp, useTry, ct);
+        journal.Receipt("before", initial);
+        journal.Step("interrupt", new { writer = "B", condition = "stamp" });
         var preceding = await middle.Replace(owner, "stamp", stamp, false, ct).PublishAsync();
+        journal.Receipt("writerB", preceding);
         manifest.CheckLatest(owner, preceding, 2, removed: false);
         await using var intermediate = await owner.AcquireGatewayAsync("api", manifest.Add, new("two", null), ct);
         Check(ReferenceEquals(intermediate.Instance, middle.Instance), "B's replacement was not selectable.");
 
+        journal.Stamp("implicitEntry", owner.RevisionStamp);
         var next = await write.PublishAsync();
+        journal.Receipt("writerA", next);
         manifest.CheckLatest(owner, next, 3, remove);
         manifest.CheckReceipt(owner, initial, 1);
         manifest.CheckReceipt(owner, preceding, 2);
@@ -52,12 +58,15 @@ public sealed partial class NodeV5Tests
         // nor release the original call.
         await intermediate.DisposeAsync();
         await next.Retirement.WaitAsync(ct);
+        journal.Receipt("releasedA", next);
+        journal.Receipt("heldB", preceding);
         CheckSingleRelease(next);
         middle.CheckOwnership(true);
         Check(!preceding.Retirement.WhenReleased.IsCompleted && preceding.Retirement.RemainingCalls == 1 &&
             first.Released == 0, "A released the generation displaced by B.");
         await original.DisposeAsync();
         await preceding.Retirement.WaitAsync(ct);
+        journal.Receipt("releasedB", preceding);
         CheckSingleRelease(preceding);
         await owner.DisposeAsync().AsTask().WaitAsync(ct);
         manifest.CheckLatest(owner, remove ? next : owner.LastChange, remove ? 3 : 4, removed: true);
@@ -68,6 +77,10 @@ public sealed partial class NodeV5Tests
         Check(first.Released == 1 && assets.Usage == default, "The first singleton or service graph leaked.");
         middle.CheckOwnership(true);
         last.CheckOwnership(!remove);
+        journal.Receipt("withdrawn", owner.LastChange);
+        journal.Step("ownership", new { first = first.Released, middle = middle.Instance.Released,
+            last = last.Instance.Released, assets.References });
         if (operation == "instance") await last.Instance.DisposeAsync();
+        journal.Step("after", new { node.State, last = last.Instance.Released, owner.Revision });
     }
 }

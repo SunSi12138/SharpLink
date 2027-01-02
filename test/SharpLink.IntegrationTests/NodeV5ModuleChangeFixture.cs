@@ -59,6 +59,10 @@ public sealed partial class NodeV5Tests
                 ModuleHistory(node).Count == 0, "Wrong import owners or unexpected service publication.");
     }
 
+    private static void RecordModuleUsage(string step, RpcModuleUsage usage)
+        => ChangeJournal.Current?.Step(step, new { usage.Imports, usage.Dependents,
+            usage.Services, usage.Operations, usage.UnloadBlocker });
+
     private static void CheckModuleGraph(ModuleAssets graph, int imports, int dependents = 0, int operations = 0)
     {
         var usage = new RpcModuleUsage(imports, dependents, 0, operations);
@@ -78,6 +82,7 @@ public sealed partial class NodeV5Tests
         var gate = NodeChangeGate(node);
         lock (ModuleHolders(releasing))
         {
+            ChangeJournal.Current?.Step("resumeForCommit");
             resume();
             Check(SpinWait.SpinUntil(() =>
             {
@@ -85,6 +90,7 @@ public sealed partial class NodeV5Tests
                 try { return committed(); }
                 finally { gate.Exit(); }
             }, TimeSpan.FromSeconds(10)), "Module ownership did not change before cleanup.");
+            ChangeJournal.Current?.Step("ownershipChanged");
             interrupt();
         }
     }

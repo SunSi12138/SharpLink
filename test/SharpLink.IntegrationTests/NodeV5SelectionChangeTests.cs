@@ -8,6 +8,7 @@ public sealed partial class NodeV5Tests
         [Matrix("before", "gate", "published", "immediate")] string phase,
         [Matrix("stop", "writer", "cancel")] string interruption, [Matrix(false, true)] bool tryWrite)
     {
+        using var journal = new ChangeJournal();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var ct = guard.Token;
         using var caller = new CancellationTokenSource();
@@ -34,6 +35,7 @@ public sealed partial class NodeV5Tests
         var probe = new SelectionProbe(owner, id, current, candidate, ct);
         await rollout.UpdateHealthAsync(new(1, 100), rollout.RevisionStamp, ct);
         var baseline = await rollout.SetWeightAsync(100, rollout.RevisionStamp, ct);
+        journal.Receipt("before", baseline);
         await probe.Suspend();
 
         // Compete across the two policy fields with the same original stamp.
@@ -54,6 +56,7 @@ public sealed partial class NodeV5Tests
 
         void Interrupt()
         {
+            journal.Step("interrupt", new { phase, interruption });
             if (interruption == "stop") stop = node.StopAsync(TimeSpan.Zero, ct);
             else if (interruption == "cancel") caller.Cancel();
             else competitor = weight ? rollout.TryUpdateHealthAsync(policy, stamp, ct)
@@ -63,6 +66,7 @@ public sealed partial class NodeV5Tests
         async Task AfterCommit()
         {
             observed = owner.LastChange;
+            journal.Receipt("published", observed);
             CheckRolloutReceipt(owner, observed, 5, primary.Keys, immediate: true);
             // Stop closes admission, so observe the published routes while
             // they are still available. For other events check after the race.
@@ -97,10 +101,12 @@ public sealed partial class NodeV5Tests
         if (interruption == "writer")
         {
             var result = await competitor;
+            journal.Step("writerB", new { result.Succeeded, result.Code });
             if (early)
             {
                 Check(result.Succeeded && result.Code == null, "The first policy writer was rejected.");
                 observed = result.Value!;
+                journal.Receipt("committedB", observed);
                 winner = weight ? "health" : "weight";
             }
             else Check(result.Code == RpcChangeCode.Conflict && result.Value == null, "Both policy writers committed.");
@@ -108,6 +114,7 @@ public sealed partial class NodeV5Tests
         if (stop != null)
         {
             await stop;
+            journal.Receipt("stopWithdrawal", owner.LastChange);
             await probe.CheckClosed();
             Check(ReferenceEquals(owner.Removed, owner.LastChange), "Stop did not withdraw the registration.");
         }
@@ -118,6 +125,9 @@ public sealed partial class NodeV5Tests
             await probe.CheckRoutes(winner);
         }
 
+        journal.Receipt("retained", observed);
+        journal.Step("policy", new { winner, caller.IsCancellationRequested, rollout.Revision,
+            manifest.Activations, primary = current.Released, candidate = candidate.Released });
         var revision = winner == null ? 4 : 5;
         Check(caller.IsCancellationRequested == (interruption == "cancel") &&
             rollout.RevisionStamp == observed.RevisionStamp && manifest.Activations == 2 &&
@@ -130,13 +140,18 @@ public sealed partial class NodeV5Tests
         Check(ReferenceEquals(owner.Removed, removed) &&
             removed.Retirement is { RemainingCalls: 2, RemainingStreams: 0, ReferencesReleased: false },
             "The two pinned calls did not belong to the independent withdrawal.");
+        journal.Receipt("withdrawn", removed);
         await second.DisposeAsync();
         await first.DisposeAsync();
         await removed.Retirement.WaitAsync(ct);
         await node.DisposeAsync().AsTask().WaitAsync(ct);
         CheckRolloutReceipt(owner, baseline, 4, primary.Keys, immediate: true);
         CheckRolloutReceipt(owner, observed, revision, primary.Keys, immediate: true);
+        journal.Receipt("released", removed);
         CheckSingleRelease(removed);
+        journal.Step("after", new { node.State, owner.Revision, primary = current.Released,
+            candidate = candidate.Released,
+            graphsInUse = primary.Values.Concat(staged.Values).Count(g => g.Assets.References != 0) });
         Check(current.Released == 1 && candidate.Released == 1 &&
             primary.Values.Concat(staged.Values).All(g => g.Assets.Usage == default &&
                 g.Drain.Completion.Task.IsCompletedSuccessfully), "A rollout activation or dependency leaked.");

@@ -6,6 +6,7 @@ public sealed partial class NodeV5Tests
     public async Task AdmissionChangePreservesTheBusyUnaryAndStreamUntilPhysicalReturn(
         [Matrix("stop", "compete", "cancel")] string race, [Matrix(false, true)] bool published)
     {
+        using var journal = new ChangeJournal();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var ct = guard.Token;
         await using var node = SharpLinkNode.CreateBuilder().Gateway("api").AllowAnonymous("api")
@@ -49,12 +50,17 @@ public sealed partial class NodeV5Tests
             if (stop == null) await ProbeLimitAsync(2, 1);
             else
             {
+                journal.Receipt("stopWithdrawal", service.LastChange);
                 Check(service.LastChange.Retirement is { RemainingCalls: 2, RemainingStreams: 1, ReferencesReleased: false },
                     "Stop did not retain both calls on the service withdrawal.");
                 await ExpectAsync<SharpLinkException>(TryExtraAsync, e => e.Code == SharpLinkErrorCode.Unavailable);
             }
         }
-        finally { resume.TrySetResult(); }
+        finally
+        {
+            journal.Step("resume");
+            resume.TrySetResult();
+        }
 
         Check(await result.WaitAsync(ct) == 42, "The old unary call lost its result.");
         await unary.DisposeAsync();
@@ -75,9 +81,12 @@ public sealed partial class NodeV5Tests
         Check(node.AdmissionSnapshot == default && drain.Calls == 0 && drain.Streams == 0,
             "The last physical return retained an admission or stream.");
         verify();
+        journal.Step("after", new { node.State, drain.Calls, drain.Streams, counter.Produced, counter.Released,
+            node.AdmissionSnapshot.Active, rejected = node.AdmissionRejections.Node });
 
         void CheckHeld(int active, int streams)
         {
+            journal.Step("held", new { drain.Calls, drain.Streams, counter.Released, rejected = node.AdmissionRejections.Node });
             Check(node.AdmissionSnapshot == new NodeAdmissionSnapshot(active, 0, active, 0) &&
                 drain.Calls == active && drain.Streams == streams && counter.Released == 0,
                 "Business permits, identity partitions and generation leases diverged.");
@@ -116,6 +125,9 @@ public sealed partial class NodeV5Tests
         using var caller = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var change = new PolicyChange(node, policy);
         var initial = change.Stamp;
+        var journal = ChangeJournal.Current;
+        journal?.Stamp("before", initial);
+        journal?.Step("busyPolicy", new { change.CurrentValue, candidate, rival });
         Check(initial.Revision == 0 && change.CurrentValue == original, "Unexpected initial policy.");
         var next = initial with { Revision = 1 };
         Task? stop = null;
@@ -123,6 +135,7 @@ public sealed partial class NodeV5Tests
 
         void Interrupt()
         {
+            journal?.Step("interrupt", new { race, published });
             if (race == "stop") stop = node.StopAsync(TimeSpan.FromMinutes(1), ct);
             else if (race == "cancel") caller.Cancel();
             else
@@ -130,6 +143,7 @@ public sealed partial class NodeV5Tests
                 var other = change.TryUpdate(initial.Revision, rival, ct);
                 Check(other.IsCompletedSuccessfully, "B blocked while holding the publication gate.");
                 var result = other.Result;
+                journal?.Step("writerB", new { result.Succeeded, result.Code, id = result.Value?.OperationId });
                 if (published) Check(!result.Succeeded && result.Code == RpcChangeCode.Conflict && result.Value == null,
                     "The stale writer overwrote A.");
                 else
@@ -144,10 +158,12 @@ public sealed partial class NodeV5Tests
         if (published)
         {
             var pending = Write();
+            journal?.Stamp("published", change.Stamp);
             Check(pending.IsCompletedSuccessfully && change.Stamp == next && change.CurrentValue == candidate,
                 "A had not published before delivery.");
             Interrupt();
             winner = await pending;
+            journal?.Receipt("writerA", winner);
         }
         else
         {
@@ -158,6 +174,7 @@ public sealed partial class NodeV5Tests
             await AtNodeChangeGate(node, Reject, Interrupt).WaitAsync(ct);
         }
 
+        journal?.Step("decision", new { node.State, caller.IsCancellationRequested });
         Check(stop == null || !stop.IsCompleted && node.State == NodeState.Draining,
             "Graceful stop lost the busy call.");
         Verify();
@@ -167,6 +184,9 @@ public sealed partial class NodeV5Tests
         {
             // Stop publishes a withdrawal under a different owner.
             var history = SingleChangeManifest.History(node).Where(r => r.RegistrationId == initial.RegistrationId).ToArray();
+            journal?.Stamp("verified", change.Stamp);
+            journal?.Step("history", new { change.CurrentValue, count = history.Length });
+            if (winner != null) journal?.Receipt("winner", winner);
             Check(change.Stamp == (winner == null ? initial : next) &&
                 change.CurrentValue == (published ? candidate : race == "compete" ? rival : original) &&
                 history.Length == (winner == null ? 0 : 1), "Wrong policy, revision or history during drain.");

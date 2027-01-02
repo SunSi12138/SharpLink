@@ -113,6 +113,7 @@ public sealed partial class NodeV5Tests
     private static async Task CheckPolicyChangeAsync(string policy, string interference, string condition,
         string phase, bool useTry)
     {
+        using var journal = new ChangeJournal();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var ct = guard.Token;
         await using var node = SharpLinkNode.CreateBuilder().Build();
@@ -125,6 +126,8 @@ public sealed partial class NodeV5Tests
         Task? stopping = null;
         ChangeReceipt? competing = null;
         var afterCommit = phase is "published" or "immediate";
+        journal.Stamp("before", initial);
+        journal.Step("policy", new { policy, phase, value });
         var write = change.Write(initial, condition, useTry, caller.Token);
 
         if (afterCommit)
@@ -132,10 +135,12 @@ public sealed partial class NodeV5Tests
             var receipt = await write.PublishAsync(phase == "published" ? () =>
             {
                 change.CheckCurrent(next, 11);
+                journal.Stamp("published", change.Stamp);
                 Interrupt();
                 return Task.CompletedTask;
             }
             : null, synchronous: true);
+            journal.Receipt("writerA", receipt);
             if (phase == "immediate")
             {
                 change.CheckReceipt(receipt, next);
@@ -144,6 +149,7 @@ public sealed partial class NodeV5Tests
             if (stopping != null) await stopping.WaitAsync(ct);
             change.CheckCurrent(next, 11);
             change.CheckReceipt(receipt, next);
+            Finish();
             return;
         }
 
@@ -163,10 +169,12 @@ public sealed partial class NodeV5Tests
             {
                 change.CheckCurrent(next, 22);
                 var second = await write.PublishAsync(synchronous: true);
+                journal.Receipt("writerA", second);
                 change.CheckCurrent(next with { Revision = next.Revision + 1 }, 11);
                 change.CheckReceipt(second, change.Stamp);
                 change.CheckReceipt(competing, next);
                 Check(second.OperationId != competing.OperationId, "Two sequential writes shared a receipt.");
+                Finish();
                 return;
             }
             await Reject();
@@ -178,9 +186,18 @@ public sealed partial class NodeV5Tests
             change.CheckCurrent(next, 22);
             change.CheckReceipt(competing, next);
         }
+        Finish();
+
+        void Finish()
+        {
+            if (competing != null) journal.Receipt("committedB", competing);
+            journal.Step("settled", new { node.State, change.CurrentValue, caller.IsCancellationRequested });
+            journal.Stamp("after", change.Stamp);
+        }
 
         void Interrupt()
         {
+            journal.Step("interrupt", new { phase, interference });
             if (interference == "stop") stopping = node.StopAsync(TimeSpan.Zero, ct);
             else if (interference == "cancel") caller.Cancel();
             else
@@ -188,6 +205,7 @@ public sealed partial class NodeV5Tests
                 var other = change.TryUpdate(initial.Revision, 22, ct);
                 Check(other.IsCompletedSuccessfully, "A policy writer tried to block inside the gate.");
                 var result = other.Result;
+                journal.Step("writerB", new { result.Succeeded, result.Code, id = result.Value?.OperationId });
                 if (afterCommit) Check(result.Code == RpcChangeCode.Conflict && result.Value == null, "Two commits won.");
                 else
                 {

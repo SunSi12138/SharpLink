@@ -52,11 +52,13 @@ public sealed partial class NodeV5Tests
             {
                 await Task.WhenAny(entered.Task, pending).WaitAsync(ct);
                 Check(entered.Task.IsCompletedSuccessfully && !pending.IsCompleted, "Missed the interceptor barrier.");
+                ChangeJournal.Current?.Step("enumerationPaused", new { Enumerations, pending.IsCompleted });
                 await interrupt();
                 Check(!pending.IsCompleted, "The writer escaped its paused iterator.");
             }
             finally
             {
+                ChangeJournal.Current?.Step("resumeEnumeration");
                 resume.Set();
                 await pending.WaitAsync(ct);
             }

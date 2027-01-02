@@ -10,6 +10,7 @@ public sealed partial class NodeV5Tests
     [Arguments("dispose", "writer")]
     public async Task ModuleChangesPreserveTheWithdrawnProxyCall(string operation, string interruption)
     {
+        using var journal = new ChangeJournal();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var ct = timeout.Token;
         using var caller = new CancellationTokenSource();
@@ -34,6 +35,7 @@ public sealed partial class NodeV5Tests
         await node.StartAsync(ct);
         await using var original = await node.ImportModuleAsync(contracts, ct);
         var old = original.Assets!;
+        journal.Receipt("interceptor", policy);
         var peer = node.Peers.GetEndpoint("test");
         var proxy = ModuleProxy(peer, contract);
         var call = Call(proxy, 21);
@@ -45,15 +47,19 @@ public sealed partial class NodeV5Tests
             if (await Task.WhenAny(entered.Task, call).WaitAsync(ct) == call) await call;
             Check(entered.Task.IsCompletedSuccessfully && !call.IsCompleted, "The old proxy never held its call.");
             CheckModuleGraph(old, 1, operations: 1);
+            RecordModuleUsage("before", old.Usage);
             await original.DisposeAsync();
             CheckProxyWithdrawn(node, contract);
+            RecordModuleUsage("withdrawn", old.Usage);
             CheckModuleGraph(old, 0, operations: 1);
             if (operation == "import")
             {
                 imported = await node.ImportModuleAsync(contracts, caller.Token);
+                RecordModuleUsage("writerA", imported.Usage);
                 Check(imported.Assets != old && imported.ReferenceCount == 1, "Reimport revived the old graph.");
             }
 
+            journal.Step("interrupt", new { interruption, call.IsCompleted });
             if (interruption == "writer") other = await node.ImportModuleAsync(contracts, ct);
             else if (interruption == "cancel") caller.Cancel();
             else
@@ -66,6 +72,9 @@ public sealed partial class NodeV5Tests
             }
 
             await original.DisposeAsync();
+            if (other != null) RecordModuleUsage("writerB", other.Usage);
+            journal.Step("attempt", new { caller.IsCancellationRequested, disposalCompleted = disposing?.IsCompleted,
+                call.IsCompleted, node.State });
             var live = new[] { imported, other }.OfType<RpcModule>().ToArray();
             Check(ModuleImports(node).Count == live.Length && ModuleImports(node).SetEquals(live) &&
                 ModuleDirectory(node).Count == 0 && ReferenceEquals(ModuleHistory(node).Single(), policy) &&
@@ -76,6 +85,7 @@ public sealed partial class NodeV5Tests
                 Check(current != old && live.All(m => m.Assets == current && m.ReferenceCount == live.Length),
                     "Imports redirected or lost the current owner.");
                 CheckModuleGraph(current, live.Length);
+                RecordModuleUsage("live", current.Usage);
             }
             if (disposing == null)
             {
@@ -83,11 +93,16 @@ public sealed partial class NodeV5Tests
                 Check(await Call(ModuleProxy(peer, contract), 3).WaitAsync(ct) == 6 && !call.IsCompleted,
                     "A new proxy lost its graph or released the old call.");
             }
+            RecordModuleUsage("held", old.Usage);
             Check(original.ReferenceCount == 0 && original.Usage.UnloadBlocker == RpcChangeCode.InUse,
                 "Withdrawal lost the physical holder.");
             CheckModuleGraph(old, 0, operations: 1);
         }
-        finally { resume.TrySetResult(42); }
+        finally
+        {
+            journal.Step("resumeProxy");
+            resume.TrySetResult(42);
+        }
 
         if (disposing == null)
         {
@@ -98,6 +113,9 @@ public sealed partial class NodeV5Tests
         await (disposing ?? node.DisposeAsync().AsTask()).WaitAsync(ct);
         CheckModuleGraph(old, 0);
         if (current != null) CheckModuleGraph(current, 0);
+        if (current != null) RecordModuleUsage("released", current.Usage);
+        journal.Step("cleanup", new { node.State, call.IsCompleted, disposalCompleted = disposing?.IsCompleted });
+        RecordModuleUsage("after", old.Usage);
         Check(ModuleImports(node).Count == 0 && original.Usage == default &&
             imported?.Assets == null && other?.Assets == null, "Node shutdown leaked a module.");
     }

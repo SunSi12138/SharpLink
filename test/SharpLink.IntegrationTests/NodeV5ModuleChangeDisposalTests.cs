@@ -7,6 +7,7 @@ public sealed partial class NodeV5Tests
         [Matrix("before", "entered", "committed")] string phase,
         [Matrix("stop", "writer")] string interruption)
     {
+        using var journal = new ChangeJournal();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var ct = timeout.Token;
         using var load = new ModuleLoadContext();
@@ -18,10 +19,12 @@ public sealed partial class NodeV5Tests
         var graph = module.Assets!;
         CheckModuleOwners(node, module, sibling);
         CheckModuleGraph(graph, 2);
+        RecordModuleUsage("before", graph.Usage);
         Task? stop = null;
 
         void Interrupt()
         {
+            journal.Step("interrupt", new { phase, interruption });
             if (interruption == "stop")
             {
                 stop = node.StopAsync(TimeSpan.Zero, ct);
@@ -30,6 +33,7 @@ public sealed partial class NodeV5Tests
             else
             {
                 Check(module.DisposeAsync().AsTask().IsCompletedSuccessfully, "Repeat disposal did not finish.");
+                journal.Step("writerB");
                 CheckModuleOwners(node, sibling);
                 CheckModuleGraph(graph, phase == "committed" ? 2 : 1);
             }
@@ -62,10 +66,13 @@ public sealed partial class NodeV5Tests
             await pending!.WaitAsync(ct);
         }
 
+        journal.Step("writerA", new { module.ReferenceCount, siblingReferences = sibling.ReferenceCount });
         if (stop != null) await stop;
+        journal.Step("settled", new { node.State });
         await module.DisposeAsync();
         CheckModuleOwners(node, sibling);
         CheckModuleGraph(graph, 1);
+        RecordModuleUsage("retained", graph.Usage);
         Check(module.ReferenceCount == 0 && module.Usage == sibling.Usage &&
             sibling.Assets == graph && sibling.ReferenceCount == 1, "Disposal revoked a sibling import.");
         await node.DisposeAsync().AsTask().WaitAsync(ct);
@@ -73,5 +80,6 @@ public sealed partial class NodeV5Tests
         CheckModuleOwners(node);
         CheckModuleGraph(graph, 0);
         Check(sibling.ReferenceCount == 0 && module.Usage == default, "Node disposal left an import behind.");
+        RecordModuleUsage("after", graph.Usage);
     }
 }

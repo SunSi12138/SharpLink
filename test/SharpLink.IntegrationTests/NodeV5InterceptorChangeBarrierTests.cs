@@ -9,6 +9,7 @@ public sealed partial class NodeV5Tests
         [Matrix("before", "prepared", "published", "draining")] string phase,
         [Matrix("stop", "same", "opposite", "cancel")] string race)
     {
+        using var journal = new ChangeJournal();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         using var caller = new CancellationTokenSource();
         var ct = guard.Token;
@@ -25,6 +26,8 @@ public sealed partial class NodeV5Tests
         var other = await node.ReplaceInterceptorsAsync(new InterceptorOffer(node, 10).Stages(), !outbound, 0, ct);
         var original = await node.ReplaceInterceptorsAsync(new InterceptorOffer(node, 1).Stages(), outbound, 1, ct);
         var stamp = original.RevisionStamp;
+        journal.Receipt("initialOpposite", other);
+        journal.Receipt("before", original);
         var history = new List<ChangeReceipt> { other, original };
         CheckInterceptorHistory(node, owner, history);
         await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
@@ -50,9 +53,11 @@ public sealed partial class NodeV5Tests
             {
                 observed = SingleChangeManifest.History(node).Last();
                 history.Add(observed);
+                journal.Receipt("published", observed);
                 CheckInterceptorStream(observed);
             }
             CheckInterceptorHistory(node, owner, history);
+            journal.Step("interrupt", new { phase, race, candidate.Enumerations });
             if (stopped)
             {
                 stop = node.StopAsync(early ? TimeSpan.Zero : TimeSpan.FromMinutes(1), ct);
@@ -63,12 +68,14 @@ public sealed partial class NodeV5Tests
             else if (early)
             {
                 var winner = await second.PublishAsync();
+                journal.Receipt("writerB", winner);
                 history.Add(winner);
                 if (race == "same") displaced = winner;
                 else CheckSingleRelease(winner);
             }
             else
             {
+                journal.Step("writerB", new { rivalCondition });
                 await second.RejectAsync(RpcChangeCode.Conflict, ct);
                 if (rivalCondition == "stamp") Check(rival.Enumerations == 0, "A stale competitor prepared a chain.");
             }
@@ -93,6 +100,8 @@ public sealed partial class NodeV5Tests
             if (stream != null)
             {
                 await Task.WhenAny(stream, counter.Entered.Task).WaitAsync(ct);
+                journal.Step("streamHeld", new { entered = counter.Entered.Task.IsCompletedSuccessfully,
+                    stream.IsCompleted, counter.Disposals });
                 Check(counter.Entered.Task.IsCompletedSuccessfully && !stream.IsCompleted,
                     "The original stream did not reach its lease barrier.");
             }
@@ -110,9 +119,11 @@ public sealed partial class NodeV5Tests
             else
             {
                 var receipt = await write.PublishAsync(phase == "published" ? InterruptAsync : null);
+                journal.Receipt("writerA", receipt);
                 if (phase == "draining")
                 {
                     waiting = receipt.Retirement.WaitAsync(ct);
+                    journal.Step("waiting", new { waiting.IsCompleted });
                     Check(await forward.Add(3, ct) == 103 && !waiting.IsCompleted,
                         "The new chain was not active alongside the displaced stream.");
                     await InterruptAsync();
@@ -123,6 +134,9 @@ public sealed partial class NodeV5Tests
                 else CheckSingleRelease(receipt);
             }
 
+            journal.Stamp("settled", node.InterceptorRevisionStamp);
+            journal.Step("attempts", new { a = candidate.Enumerations, b = rival.Enumerations,
+                caller.IsCancellationRequested, node.State });
             Check(caller.IsCancellationRequested == (race == "cancel"), "The caller saw the wrong cancellation.");
             CheckInterceptorHistory(node, owner, history);
             if (!stopped)
@@ -136,6 +150,7 @@ public sealed partial class NodeV5Tests
             {
                 CheckInterceptorStream(displaced);
                 await CancelChangeObserversAsync(displaced.Retirement, ct);
+                journal.Receipt("observersCancelled", displaced);
                 CheckInterceptorStream(displaced);
                 Check(stop?.IsCompleted != true && waiting?.IsCompleted != true,
                     "An observer cancelled the physical drain.");
@@ -144,6 +159,7 @@ public sealed partial class NodeV5Tests
         }
         finally
         {
+            if (stream != null) journal.Step("releaseStream", new { counter.Disposals });
             counter.Release.TrySetResult();
             if (stream != null) await stream.WaitAsync(ct);
         }
@@ -152,6 +168,7 @@ public sealed partial class NodeV5Tests
         if (displaced != null)
         {
             await displaced.Retirement.WaitAsync(ct);
+            journal.Receipt("released", displaced);
             Check(await displaced.Retirement.DrainAsync(TimeSpan.Zero, ct), "A second observer missed release.");
         }
         if (stop != null) await stop;
@@ -160,5 +177,7 @@ public sealed partial class NodeV5Tests
             "Interceptor shutdown lost or duplicated stream cleanup.");
         CheckInterceptorHistory(node, owner, history);
         foreach (var receipt in history) CheckSingleRelease(receipt);
+        journal.Step("cleanup", new { counter.Disposals, node.State, history.Count });
+        journal.Stamp("after", node.InterceptorRevisionStamp);
     }
 }

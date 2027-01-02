@@ -7,6 +7,7 @@ public sealed partial class NodeV5Tests
         [Matrix(false, true)] bool responses, [Matrix("stop", "compete", "cancel")] string race,
         [Matrix(false, true)] bool published)
     {
+        using var journal = new ChangeJournal();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var ct = guard.Token;
         var pipe = "n5-compression-change-" + Guid.NewGuid().ToString("N");
@@ -52,7 +53,11 @@ public sealed partial class NodeV5Tests
                 await EchoAsync(large, !published);
             }
         }
-        finally { resume.TrySetResult(); }
+        finally
+        {
+            journal.Step("resume");
+            resume.TrySetResult();
+        }
 
         Check(await stream.MoveNextAsync() && stream.Current.SequenceEqual(small) && !await stream.MoveNextAsync(),
             "The original attempt lost its final item or terminal.");
@@ -64,6 +69,8 @@ public sealed partial class NodeV5Tests
         Check(peer.ReservedStreamBytes == 0 && server.AdmissionSnapshot == default,
             "Duplex completion retained stream credit or a business lease.");
         verify();
+        journal.Step("after", new { peer.ReservedStreamBytes, server.AdmissionSnapshot.Active,
+            client = client.State, server = server.State });
 
         async Task EchoAsync(byte[] payload, bool compressed)
         {
@@ -78,6 +85,9 @@ public sealed partial class NodeV5Tests
         {
             var sent = client.CompressionSnapshot;
             var returned = server.CompressionSnapshot;
+            journal.Step("duplex", new { sent.CompressedRequests, returned.CompressedResponses,
+                clientDecoders = sent.ActiveDecoders, serverDecoders = returned.ActiveDecoders,
+                clientBytes = sent.CompressedBytes, serverBytes = returned.CompressedBytes });
             Check(sent.CompressedRequests == requests && sent.CompressedResponses == 0 &&
                 returned.CompressedRequests == 0 && returned.CompressedResponses == replies,
                 "The old attempt changed compression or a new attempt took the wrong directional policy.");
