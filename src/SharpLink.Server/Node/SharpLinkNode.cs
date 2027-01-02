@@ -251,6 +251,10 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
                 finally { lock (_gate) _connecting.Remove(name); }
             });
             _connecting.Add(name, pending);
+            // Every waiter can cancel before the dial fails and leaves the shutdown snapshot.
+            _ = pending.ContinueWith(static t => { _ = t.Exception; },
+                CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
         }
         return pending.WaitAsync(cancellationToken);
     }
