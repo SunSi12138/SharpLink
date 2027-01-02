@@ -5,8 +5,16 @@ namespace SharpLink.IntegrationTests;
 public sealed partial class NodeV5Tests
 {
     [Test, MatrixDataSource, NotInParallel]
-    public async Task APausedReaderObservesCancellationBeforeReturningCredit(
+    public Task APausedReaderObservesCancellationBeforeReturningCredit(
         [Matrix("empty", "unmatched", "matched")] string chain, [Matrix(false, true)] bool cancelConsumer)
+        => CheckPausedCancellationAsync(chain, cancelConsumer, inBatch: false);
+
+    [Test, MatrixDataSource, NotInParallel]
+    public Task APausedReaderObservesCancellationInsideAPartialBatch(
+        [Matrix("empty", "unmatched", "matched")] string chain, [Matrix(false, true)] bool cancelConsumer)
+        => CheckPausedCancellationAsync(chain, cancelConsumer, inBatch: true);
+
+    private static async Task CheckPausedCancellationAsync(string chain, bool cancelConsumer, bool inBatch)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
@@ -37,6 +45,15 @@ public sealed partial class NodeV5Tests
         await wire.WriteAsync(7, 0, 1, [0, 0, .. I32(42)]);
         Check(await first.WaitAsync(ct) && reader.Current == 42, "The first response was not delivered.");
 
+        if (inBatch)
+        {
+            var second = reader.MoveNextAsync().AsTask();
+            (await wire.ReadAsync(9, 0, 1)).End([0, 0, 16, 0]);
+            await wire.WriteAsync(7, 0, 1, [0, 0, .. I32(43)]);
+            Check(await second.WaitAsync(ct) && reader.Current == 43 && peer.ReservedStreamBytes > 0,
+                "The second item did not leave a partial batch.");
+        }
+
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var release = new ManualResetEventSlim();
         await using var registration = signal.Token.Register(() =>
@@ -51,7 +68,9 @@ public sealed partial class NodeV5Tests
             await entered.Task.WaitAsync(ct);
             next = reader.MoveNextAsync().AsTask();
             // Neither another item nor an application callback is needed to reach Cancel.
-            (await wire.ReadAsync(6, 0, 1)).End([]);
+            using var receipt = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            receipt.CancelAfter(TimeSpan.FromSeconds(5));
+            (await new WirePeer(remote, receipt.Token).ReadAsync(6, 0, 1)).End([]);
             await ExpectAsync<OperationCanceledException>(() => next.WaitAsync(ct),
                 error => error.CancellationToken == signal.Token);
             Check(!cancellation.IsCompleted, "The reader waited for a blocked application callback.");
