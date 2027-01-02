@@ -152,7 +152,12 @@ public sealed partial class PeerSession
         {
             if (output == null) request.Interceptor?.ForgetAttempt(call);
             Interlocked.Decrement(ref _pendingCalls);
-            call.Finish();
+            // OpenCall failed before the caller could use FinishAsync. Keep
+            // custom timer disposal from detaching the retry's activity
+            // across the backoff await.
+            if (ExecutionContext.Capture() is { } context)
+                ExecutionContext.Run(context, static state => ((WireCall)state!).Finish(), call);
+            else call.Finish();
             throw;
         }
     }
