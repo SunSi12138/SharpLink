@@ -1,0 +1,171 @@
+namespace SharpLink.Schema
+{
+    public readonly struct SchemaEnumDescriptor : System.IEquatable<SharpLink.Schema.SchemaEnumDescriptor>
+    {
+        public SchemaEnumDescriptor(int TypeIndex, System.Collections.Generic.IReadOnlyList<SharpLink.Schema.SchemaEnumMember> Members) { }
+        public System.Collections.Generic.IReadOnlyList<SharpLink.Schema.SchemaEnumMember> Members { get; init; }
+        public int TypeIndex { get; init; }
+    }
+    public readonly struct SchemaEnumMember : System.IEquatable<SharpLink.Schema.SchemaEnumMember>
+    {
+        public SchemaEnumMember(string Name, string Value) { }
+        public string Name { get; init; }
+        public string Value { get; init; }
+    }
+    public readonly struct SchemaFieldDescriptor : System.IEquatable<SharpLink.Schema.SchemaFieldDescriptor>
+    {
+        public SchemaFieldDescriptor(int Slot, string Name, int TypeIndex, uint FieldId = 0, bool IsNullable = false, bool IsLengthDelimited = false, bool IsRequired = false) { }
+        public uint FieldId { get; init; }
+        public bool IsLengthDelimited { get; init; }
+        public bool IsNullable { get; init; }
+        public bool IsRequired { get; init; }
+        public string Name { get; init; }
+        public int Slot { get; init; }
+        public int TypeIndex { get; init; }
+    }
+    public readonly struct SchemaMethodDescriptor : System.IEquatable<SharpLink.Schema.SchemaMethodDescriptor>
+    {
+        public SchemaMethodDescriptor(
+                    string Name,
+                    long MethodId,
+                    ulong SignatureHash,
+                    int RequestTypeIndex,
+                    int ResponseTypeIndex,
+                    bool IsOneWay = false,
+                    SharpLink.Schema.SchemaMethodKind Kind = 0,
+                    bool IsIdempotent = false,
+                    string? StreamParameterName = null,
+                    System.Collections.Generic.IReadOnlyList<SharpLink.Schema.SchemaFieldDescriptor>? Streams = null,
+                    bool ResponseNullable = false,
+                    bool HasCancellationToken = false,
+                    bool HasTimeoutAttribute = false,
+                    long? TimeoutTicks = default,
+                    string? ParameterLayout = null,
+                    bool HasStreamResponse = false) { }
+        public string? CodecIdentity { get; init; }
+        public bool HasCancellationToken { get; init; }
+        public bool HasStreamResponse { get; init; }
+        public bool HasTimeoutAttribute { get; init; }
+        public bool IsIdempotent { get; init; }
+        public bool IsOneWay { get; init; }
+        public SharpLink.Schema.SchemaMethodKind Kind { get; init; }
+        public long MethodId { get; init; }
+        public string Name { get; init; }
+        public string? ParameterLayout { get; init; }
+        public int RequestTypeIndex { get; init; }
+        public bool ResponseNullable { get; init; }
+        public int ResponseTypeIndex { get; init; }
+        public ulong SignatureHash { get; init; }
+        public string? StreamParameterName { get; init; }
+        public System.Collections.Generic.IReadOnlyList<SharpLink.Schema.SchemaFieldDescriptor>? Streams { get; init; }
+        public long? TimeoutTicks { get; init; }
+    }
+    public enum SchemaMethodKind : byte
+    {
+        Unary = 0,
+        OneWay = 1,
+        ClientStream = 2,
+        ServerStream = 3,
+        Duplex = 4,
+        NamedStream = 5,
+    }
+    public readonly struct SchemaTypeDescriptor : System.IEquatable<SharpLink.Schema.SchemaTypeDescriptor>
+    {
+        public SchemaTypeDescriptor(string Name, SharpLink.Schema.SchemaTypeKind Kind, bool IsPortable = true, int ElementTypeIndex = -1, System.Collections.Generic.IReadOnlyList<SharpLink.Schema.SchemaFieldDescriptor>? Fields = null, int KeyTypeIndex = -1, bool ElementNullable = false) { }
+        public bool ElementNullable { get; init; }
+        public int ElementTypeIndex { get; init; }
+        public System.Collections.Generic.IReadOnlyList<SharpLink.Schema.SchemaFieldDescriptor>? Fields { get; init; }
+        public bool IsPortable { get; init; }
+        public int KeyTypeIndex { get; init; }
+        public SharpLink.Schema.SchemaTypeKind Kind { get; init; }
+        public string Name { get; init; }
+    }
+    public enum SchemaTypeKind : byte
+    {
+        Unknown = 0,
+        Bool = 1,
+        Int32 = 2,
+        Int64 = 3,
+        Float64 = 4,
+        String = 5,
+        Bytes = 6,
+        Struct = 7,
+        Array = 8,
+        Nullable = 9,
+        Arguments = 10,
+        Int8 = 11,
+        UInt8 = 12,
+        Int16 = 13,
+        UInt16 = 14,
+        UInt32 = 15,
+        UInt64 = 16,
+        Float32 = 17,
+        Enum = 18,
+        Map = 19,
+        Timestamp = 20,
+        Uuid = 21,
+        GeneratedStruct = 22,
+        GeneratedClass = 23,
+        GeneratedString = 24,
+        GeneratedArray = 25,
+        GeneratedMap = 26,
+        GeneratedNullable = 27,
+        DotNetDateTime = 28,
+        DotNetGuid = 29,
+        BuiltInNullable = 30,
+    }
+    public sealed class SharpLinkContractSchema : System.IEquatable<SharpLink.Schema.SharpLinkContractSchema>
+    {
+        public SharpLinkContractSchema(string ContractName, string Version, long ContractId, System.Collections.Generic.IReadOnlyList<SharpLink.Schema.SchemaTypeDescriptor> Types, System.Collections.Generic.IReadOnlyList<SharpLink.Schema.SchemaMethodDescriptor> Methods, string Namespace = "", string AssemblyName = "") { }
+        public SharpLink.Abstractions.RpcHash128 AssemblyHash { get; init; }
+        public string AssemblyName { get; init; }
+        public long ContractId { get; init; }
+        public string ContractName { get; init; }
+        public System.Collections.Generic.IReadOnlyList<SharpLink.Schema.SchemaEnumDescriptor>? Enums { get; init; }
+        public System.Collections.Generic.IReadOnlyList<SharpLink.Schema.SchemaMethodDescriptor> Methods { get; init; }
+        public string Namespace { get; init; }
+        public System.Collections.Generic.IReadOnlyList<SharpLink.Schema.SchemaTypeDescriptor> Types { get; init; }
+        public string Version { get; init; }
+    }
+    public static class SharpLinkPortableWireProfile
+    {
+        public static void Validate(SharpLink.Schema.SharpLinkContractSchema schema, SharpLink.Schema.SharpLinkSchemaValidationOptions? options = null) { }
+        public static void ValidateMethod(SharpLink.Schema.SharpLinkContractSchema schema, long methodId, SharpLink.Schema.SharpLinkSchemaValidationOptions? options = null) { }
+    }
+    public static class SharpLinkSchemaCodec
+    {
+        public static SharpLink.Schema.SharpLinkContractSchema Decode(System.ReadOnlySpan<byte> utf8Json, SharpLink.Schema.SharpLinkSchemaValidationOptions? options = null) { }
+        public static byte[] Encode(SharpLink.Schema.SharpLinkContractSchema schema, SharpLink.Schema.SharpLinkSchemaValidationOptions? options = null) { }
+    }
+    public sealed class SharpLinkSchemaValidationOptions
+    {
+        public SharpLinkSchemaValidationOptions() { }
+        public int MaxMethods { get; init; }
+        public int MaxNestingDepth { get; init; }
+        public int MaxSchemaBytes { get; init; }
+        public int MaxTypes { get; init; }
+    }
+    public static class SharpLinkSchemaValidator
+    {
+        public static void Validate(SharpLink.Schema.SharpLinkContractSchema schema, SharpLink.Schema.SharpLinkSchemaValidationOptions? options = null, int? serializedByteLength = default) { }
+    }
+    public static class StreamingJsonSharpPackTranscoder
+    {
+        public static void TranscodeBinaryToJson(System.ReadOnlySpan<byte> binaryPayload, SharpLink.Schema.SharpLinkContractSchema schema, int rootTypeIndex, System.Text.Json.Utf8JsonWriter writer) { }
+        public static void TranscodeJsonToBinary(System.ReadOnlySpan<byte> utf8Json, SharpLink.Schema.SharpLinkContractSchema schema, int rootTypeIndex, System.Buffers.IBufferWriter<byte> output, int maxDepth = 32) { }
+    }
+    public readonly struct WireShape
+    {
+        public int AbsentPayloadBytes { get; }
+        public SharpLink.Schema.SchemaTypeDescriptor Descriptor { get; }
+        public bool FramesItems { get; }
+        public bool IsImmutableArray { get; }
+        public bool IsPortable { get; }
+        public bool IsTriStateBoolean { get; }
+        public int LayoutId { get; }
+        public int MarkerBytes { get; }
+        public int MinimumItemBytes { get; }
+        public int ScalarBytes { get; }
+        public static SharpLink.Schema.WireShape Get(SharpLink.Schema.SharpLinkContractSchema schema, int index) { }
+    }
+}

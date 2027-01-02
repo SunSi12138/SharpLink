@@ -8,7 +8,10 @@ public partial class RpcGenerator
         Dictionary<string, int> complexIndexes)
     {
         var returnType = model.IsReferenceType ? model.TypeName + "?" : model.TypeName;
-        sb.AppendLine($"    public {returnType} Deserialize(in ReadOnlySequence<byte> buffer)");
+        if (complexIndexes.Count != 0)
+            AppendCompositeReadSignature(sb, returnType);
+        else
+            sb.AppendLine($"    public {returnType} Deserialize(in ReadOnlySequence<byte> buffer)");
         sb.AppendLine("    {");
         sb.AppendLine("        var reader = new SequenceReader<byte>(buffer);");
         if (model.IsReferenceType)
@@ -43,7 +46,7 @@ public partial class RpcGenerator
         {
             sb.AppendLine($"        if (!seen_{member.Identifier})");
             sb.AppendLine($"            throw RpcGeneratedCodecWire.DataLoss(\"Missing required RPC member '{EscapeString(member.Name)}'.\");");
-            if (member.NonNullableReference)
+            if (member.GuardNull)
             {
                 sb.AppendLine($"        if (local_{member.Identifier} is null)");
                 sb.AppendLine($"            throw RpcGeneratedCodecWire.DataLoss(\"Required RPC member '{EscapeString(member.Name)}' cannot be null.\");");
@@ -116,8 +119,13 @@ public partial class RpcGenerator
             default:
                 var index = complexIndexes[member.Name];
                 sb.AppendLine("                    RpcGeneratedCodecWire.EnsureWireType(wireType, RpcGeneratedWireType.LengthDelimited);");
-                sb.AppendLine($"                    local_{member.Identifier} = __codec_{index}.Deserialize(RpcGeneratedCodecWire.ReadLengthDelimited(ref reader))!;");
+                sb.AppendLine($"                    local_{member.Identifier} = __codec_{index}.Deserialize(RpcGeneratedCodecWire.ReadLengthDelimited(ref reader), ref budget)!;");
                 break;
+        }
+        if (member.GuardNull && !member.Required)
+        {
+            sb.AppendLine($"                    if (__nullError_{member.FieldId}.HasValue && local_{member.Identifier} is null)");
+            sb.AppendLine($"                        throw RpcGeneratedCodecWire.DataLoss(\"RPC member '{EscapeString(member.Name)}' cannot be null.\");");
         }
         sb.AppendLine("                    break;");
     }

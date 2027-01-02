@@ -3,12 +3,13 @@
 
 import importlib.util
 from pathlib import Path
+import runpy
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-LINUX_UNIT_COUNT = 3533
-LINUX_INTEGRATION_COUNT = 1499
+LINUX_UNIT_COUNT = 3553
+LINUX_INTEGRATION_COUNT = 4832
 RUNNERS = (
     ("send-credit-lease-race", LINUX_UNIT_COUNT + 8, 8),
     ("generated-stream-snapshot-regression", LINUX_UNIT_COUNT, 2),
@@ -30,6 +31,14 @@ def summary(total, failed=0, skipped=0, succeeded=None):
 
 
 class ExactRegressionSuiteCensusTests(unittest.TestCase):
+    def test_regression_counts_match_the_reviewed_discovery_minus_explicit_probes(self):
+        rules = runpy.run_path(str(ROOT / "eng" / "release_tests.py"))
+        census = rules["read"](rules["INVENTORY"])
+        for suite, count in (("SharpLink.UnitTests", LINUX_UNIT_COUNT),
+                             ("SharpLink.IntegrationTests", LINUX_INTEGRATION_COUNT)):
+            with self.subTest(suite=suite):
+                self.assertEqual(census[suite]["total"] - len(rules["EXPLICIT"][suite]), count)
+
     def test_current_full_count_is_declared_and_exact(self):
         for name, count, _ in RUNNERS:
             with self.subTest(runner=name):

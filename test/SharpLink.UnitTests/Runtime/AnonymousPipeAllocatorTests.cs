@@ -35,10 +35,91 @@ public class AnonymousPipeAllocatorTests
             "completing or disposing a locally consumed offer must preserve both client handles");
         await ExpectException<InvalidOperationException>(factory.ConnectAsync().AsTask());
 
+        await factory.DisposeAsync();
+        Ensure(!inputHandle.IsClosed && !outputHandle.IsClosed,
+            "disposing the consumed factory must leave an established connection usable");
         await (serverFirst ? server : client).DisposeAsync();
         Ensure(inputHandle.IsClosed && outputHandle.IsClosed,
             "the first peer's disposal must close both shared client handles");
         await (serverFirst ? client : server).DisposeAsync();
+    }
+
+    [Test]
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task DisposingAnUnusedLocalFactoryReleasesBothHandlesAndSignalsEof(bool preCancelled)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await using var listener = new AnonymousPipeServerTransportListener(1);
+        var offer = await listener.AllocateAsync();
+        await using var server = await listener.AcceptAsync();
+        var input = (AnonymousPipeServerStream)GetStream(server, "_inputStream");
+        var output = (AnonymousPipeServerStream)GetStream(server, "_outputStream");
+        await using var factory = offer.CreateLocalClientTransportFactory();
+        offer.Dispose();
+        if (preCancelled)
+            await ExpectException<OperationCanceledException>(factory.ConnectAsync(new CancellationToken(true)).AsTask());
+
+        await factory.DisposeAsync();
+        await factory.DisposeAsync();
+        Ensure(input.ClientSafePipeHandle.IsClosed && output.ClientSafePipeHandle.IsClosed,
+            "abandoning the local factory must close its unclaimed client handles");
+        var result = await server.Input.ReadAsync(timeout.Token);
+        Ensure(!result.IsCanceled && result.IsCompleted && result.Buffer.IsEmpty, "the peer did not observe EOF");
+        server.Input.AdvanceTo(result.Buffer.End);
+        await ExpectException<ObjectDisposedException>(factory.ConnectAsync().AsTask());
+    }
+
+    [Test]
+    public async Task LocalFactoryDisposalCanRaceConnectionButCannotRevokeAHandedOffPair()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using var listener = new AnonymousPipeServerTransportListener(1);
+        for (var i = 0; i < 32; i++)
+        {
+            using var offer = await listener.AllocateAsync();
+            await using var server = await listener.AcceptAsync();
+            await using var factory = offer.CreateLocalClientTransportFactory();
+            var input = (AnonymousPipeServerStream)GetStream(server, "_inputStream");
+            var output = (AnonymousPipeServerStream)GetStream(server, "_outputStream");
+            var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var open = Task.Run(async () =>
+            {
+                await start.Task;
+                try { return await factory.ConnectAsync(timeout.Token); }
+                catch (ObjectDisposedException) { return null; }
+            });
+            var close = Task.Run(async () => { await start.Task; await factory.DisposeAsync(); });
+            start.SetResult();
+            await close.WaitAsync(timeout.Token);
+            await using var client = await open.WaitAsync(timeout.Token);
+            if (client == null)
+            {
+                Ensure(input.ClientSafePipeHandle.IsClosed && output.ClientSafePipeHandle.IsClosed,
+                    "factory won disposal without closing its pair");
+                continue;
+            }
+            await client.Output.WriteAsync(new byte[] { 8 }, timeout.Token);
+            var result = await server.Input.ReadAsync(timeout.Token);
+            Ensure(result.Buffer.Length == 1 && result.Buffer.FirstSpan[0] == 8, "handed-off connection was revoked");
+            server.Input.AdvanceTo(result.Buffer.End);
+        }
+    }
+
+    [Test]
+    public async Task FailedLocalClientConstructionReleasesTheOtherSideOfThePair()
+    {
+        await using var listener = new AnonymousPipeServerTransportListener(1);
+        using var offer = await listener.AllocateAsync();
+        await using var server = await listener.AcceptAsync();
+        await using var factory = offer.CreateLocalClientTransportFactory();
+        var input = (AnonymousPipeServerStream)GetStream(server, "_inputStream");
+        var output = (AnonymousPipeServerStream)GetStream(server, "_outputStream");
+        output.ClientSafePipeHandle.Dispose();
+        var failure = await CaptureFailureAsync(factory.ConnectAsync().AsTask());
+        Ensure(failure != null && input.ClientSafePipeHandle.IsClosed,
+            "failed initialization of the first stream must release the second handle");
+        await ExpectException<InvalidOperationException>(factory.ConnectAsync().AsTask());
     }
 
     [Test]

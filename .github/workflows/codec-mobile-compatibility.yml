@@ -202,7 +202,8 @@ jobs:
             experimental: false
     continue-on-error: ${{ matrix.experimental }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 50
+    # Two 27-minute probes, 12 minutes for boot/install/shutdown, 19 for build and other steps.
+    timeout-minutes: 85
     env:
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
       DOTNET_PROCESSOR_COUNT: '2'
@@ -216,21 +217,67 @@ jobs:
       - name: Setup .NET 11 GA
         uses: ./.github/actions/setup-dotnet11
 
-      - name: Require Xcode 27.2 for the GA iOS workload
+      - name: Inspect the installed Xcode version
+        id: xcode
         shell: bash
         run: |
-          if [[ -d /Applications/Xcode_27.2.app/Contents/Developer ]]; then
-            export DEVELOPER_DIR=/Applications/Xcode_27.2.app/Contents/Developer
-            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-          fi
-          xcode="$(xcodebuild -version)"
+          # The default developer directory can lag behind other installed Xcodes.
+          xcode="$(/usr/bin/xcodebuild -version)" || xcode=''
           echo "$xcode"
-          version="$(awk 'NR == 1 {print $2}' <<< "$xcode")"
-          python3 - "$version" <<'PY'
+          version="$(awk 'NR == 1 && $1 == "Xcode" {print $2}' <<< "$xcode")"
+          python3 -I - "$version" /Applications/Xcode*.app/Contents/Developer >> "$GITHUB_OUTPUT" <<'PY'
+          import os
+          import re
+          import subprocess
           import sys
-          if tuple(map(int, sys.argv[1].split('.'))) < (27, 2):
-              raise SystemExit('The .NET 11 GA iOS workload requires Xcode 27.2 or later; upgrade the runner image.')
+          from pathlib import Path
+
+          def parse(version):
+              if re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", version):
+                  return tuple(map(int, version.split(".")))
+
+          minimum = (27, 2)
+          default = parse(sys.argv[1])
+          unreadable = default is None
+          choices = []
+          seen = set()
+          for directory in map(Path, sys.argv[2:]):
+              if not directory.is_dir():
+                  continue
+              directory = directory.resolve()
+              if (directory in seen or directory.parent.parent.parent != Path("/Applications")
+                      or not directory.match("Xcode*.app/Contents/Developer")
+                      or any(c in str(directory) for c in "\r\n")):
+                  continue
+              seen.add(directory)
+              result = subprocess.run(["/usr/bin/xcodebuild", "-version"], text=True, capture_output=True,
+                                      env=dict(os.environ, DEVELOPER_DIR=str(directory)))
+              match = re.match(r"Xcode (\S+)", result.stdout)
+              version = parse(match[1]) if result.returncode == 0 and match else None
+              print(f"{directory}: {result.stdout or result.stderr}", file=sys.stderr)
+              if version is None:
+                  unreadable = True
+              elif version >= minimum:
+                  choices.append((version, directory))
+
+          supported = default is not None and default >= minimum
+          if choices:
+              version, directory = min(choices)
+              if not supported or version == minimum:
+                  print(f"Selected {directory}", file=sys.stderr)
+                  with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+                      print(f"DEVELOPER_DIR={directory}", file=env)
+                  supported = True
+          if not supported and unreadable:
+              raise SystemExit("Unable to read the installed Xcode version.")
+          print("supported=" + str(supported).lower())
           PY
+
+      - name: Require Xcode 27.2 for the GA iOS workload
+        if: steps.xcode.outputs.supported == 'false'
+        run: |
+          echo "::error::The .NET 11 GA iOS workload requires Xcode 27.2 or later. Upgrade the runner image."
+          exit 1
 
       - name: Install .NET 11 GA iOS workload set
         run: |
@@ -275,8 +322,10 @@ jobs:
           test -n "$app"
           node test/SharpLink.CodecCompatibility.iOS/run-ios.mjs install "$app" 2>&1 | tee -a "$IOS_SIMULATOR_LOG"
 
+      # Each probe can spend 360s finding its container, then 2 × (180s launch +
+      # 300s result + 60s diagnostics + 10s terminate) and 3s between attempts.
       - name: Run iOS CoreCLR producer
-        timeout-minutes: 16
+        timeout-minutes: 27
         shell: bash
         run: |
           set -o pipefail
@@ -293,7 +342,7 @@ jobs:
             artifacts/codec-compat/producers/codec-mobile-corpus-${{ matrix.id }}-coreclr/
 
       - name: Verify desktop and self edges on iOS CoreCLR
-        timeout-minutes: 16
+        timeout-minutes: 27
         shell: bash
         env:
           SHARPLINK_SKIP_BUILTIN_RAW: '1'
@@ -323,6 +372,14 @@ jobs:
           if (blocking !== 0) throw new Error(`iOS CoreCLR verification has ${blocking} blocking result(s).`);
           console.log(`Validated iOS CoreCLR cross-platform semantic report with ${report?.results?.length ?? 0} result(s) and no blockers.`);
           NODE
+
+      - name: Shut down the simulator booted by this job
+        if: ${{ always() && env.IOS_SIMULATOR_OWNED_UDID != '' }}
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          set -o pipefail
+          node test/SharpLink.CodecCompatibility.iOS/run-ios.mjs shutdown 2>&1 | tee -a "$IOS_SIMULATOR_LOG"
 
       - name: Upload iOS CoreCLR evidence
         if: always()

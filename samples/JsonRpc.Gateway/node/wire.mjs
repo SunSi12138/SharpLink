@@ -7,11 +7,11 @@ import { parseJson, stringifyJson } from './json.mjs';
 const host = '127.0.0.1';
 const port = Number(process.env.SHARPLINK_SAMPLE_PORT ?? 5088);
 const token = process.env.SHARPLINK_SAMPLE_TOKEN;
-assert(token, 'Set SHARPLINK_SAMPLE_TOKEN');
 const limit = 1024 * 1024;
 const timeout = 8000;
 
 export async function post(message, status = 200, authenticated = true) {
+  assert(token, 'Set SHARPLINK_SAMPLE_TOKEN');
   const headers = { 'Content-Type': 'application/json' };
   if (authenticated) headers.Authorization = 'Bearer ' + token;
   const response = await fetch('http://' + host + ':' + port + '/rpc', {
@@ -25,6 +25,7 @@ export async function post(message, status = 200, authenticated = true) {
 }
 
 export function websocket(path = '/rpc/ws') {
+  assert(token, 'Set SHARPLINK_SAMPLE_TOKEN');
   const key = randomBytes(16).toString('base64');
   const accept = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
   return new Promise((resolve, reject) => {
@@ -54,7 +55,7 @@ export function websocket(path = '/rpc/ws') {
   });
 }
 
-class Peer {
+export class Peer {
   constructor(socket, head) {
     this.socket = socket;
     this.reader = socket[Symbol.asyncIterator]();
@@ -73,6 +74,8 @@ class Peer {
   }
 
   frame(opcode, data) {
+    // A callback can finish after an unrelated RPC has returned and the caller has closed.
+    if (opcode === 1 && this.closing) throw new Error('WebSocket closing');
     const size = data.length;
     assert(size <= limit);
     const prefix = size < 126 ? 2 : size <= 65535 ? 4 : 10;
@@ -91,7 +94,20 @@ class Peer {
     this.frame(1, Buffer.from(stringifyJson(message)));
   }
 
-  async receive(closing = false) {
+  async receive() {
+    if (this.closing) throw new Error('WebSocket closing');
+    assert(!this.reading, 'Concurrent WebSocket reads');
+    this.reading = this.readMessage();
+    try {
+      const message = await this.reading;
+      if (this.closing) throw new Error('WebSocket closing');
+      return message;
+    } finally {
+      this.reading = undefined;
+    }
+  }
+
+  async readMessage() {
     const parts = [];
     let length = 0;
     while (true) {
@@ -106,27 +122,46 @@ class Peer {
         assert(final && size <= 125);
         const control = await this.read(size);
         if (opcode === 8) {
-          assert(closing && (!size || control.readUInt16BE() === 1000), 'Unexpected close');
+          assert(this.closing && (!size || control.readUInt16BE() === 1000), 'Unexpected close');
           return;
         }
         assert(opcode === 9 || opcode === 10);
         if (opcode === 9) this.frame(10, control);
         continue;
       }
-      assert(!closing && opcode === (parts.length ? 0 : 1), 'Expected a text message');
+      assert(opcode === (parts.length ? 0 : 1), 'Expected a text message');
       length += size;
       assert(length <= limit);
       parts.push(await this.read(size));
       if (final) {
         const message = parseJson(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(parts)));
-        assert.equal(message.jsonrpc, '2.0');
+        const frames = Array.isArray(message) ? message : [message];
+        assert(frames.length > 0);
+        for (const frame of frames) assert.equal(frame.jsonrpc, '2.0');
         return message;
       }
     }
   }
 
-  async close() {
+  close() {
+    return this.closing ??= this.finish();
+  }
+
+  async finish() {
     this.frame(8, Buffer.from([3, 232]));
-    await this.receive(true);
+    // A failed RPC may have stopped waiting without cancelling the socket read.
+    // Let that reader consume the close frame, draining any data already in flight.
+    if (this.reading) {
+      let message = await this.reading;
+      while (message !== undefined) message = await this.readMessage();
+    } else {
+      // Notifications can follow the last result before the peer sees our
+      // close. An idle connection still has no outstanding response.
+      for (let message; (message = await this.readMessage()) !== undefined;) {
+        const frames = Array.isArray(message) ? message : [message];
+        assert(frames.every(frame => typeof frame.method === 'string' && !('id' in frame)),
+          'Expected a notification or WebSocket close');
+      }
+    }
   }
 }

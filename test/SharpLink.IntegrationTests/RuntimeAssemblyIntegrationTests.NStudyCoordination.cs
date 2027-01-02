@@ -60,6 +60,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var aCid = manifest!.Contracts.Single(c => c.ContractType == contracts.ContractType).ContractId;
         await using var provider = new ServiceCollection().AddSingleton(TimeProvider.System).BuildServiceProvider();
         var builder = NewNStudyServer(source, provider);
+        var testExpiry = scenario is NStudyApprovalScenario.Expiry or NStudyApprovalScenario.ExpiryThenRefresh;
+        if (testExpiry && initiator == "server")
+            ConfigureNStudyServerClock(builder);
         using var approvalLog = new NStudyApprovalLogger();
         if (scenario == NStudyApprovalScenario.Fault && initiator == "server")
             builder.UseLoggerFactory(approvalLog);
@@ -71,6 +74,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var port = memoryName is null ? ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port : 0;
         await using var server = (SharpLinkServer)builder.Build();
         await using var client = NewNStudyClient(source, port, memoryName,
+            testExpiry && initiator == "client" ? ConfigureNStudyClientClock :
             scenario == NStudyApprovalScenario.Fault && initiator == "client" ? builder => builder.UseLoggerFactory(approvalLog) : null);
         server.VersionCoordinationMode = client.VersionCoordinationMode = VersionCoordinationPolicy.Manual;
         var path = Path.Combine(Path.GetDirectoryName(contracts.ContractAssembly.Location)!,
@@ -111,7 +115,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 "both selected authenticated peers negotiated Manual on their real Session");
             trace.Record("ManualCapabilityNegotiatedOnTheBoundPhysicalSession", a1, bBinding);
 
-            if (scenario is NStudyApprovalScenario.Expiry or NStudyApprovalScenario.ExpiryThenRefresh)
+            if (testExpiry)
             {
                 await VerifyNStudyApprovalDeadlineAsync(server, client, peer, session, choice, initiator,
                     oldAssembly, newAssembly, newType, b, a1, bBinding, trace,
@@ -238,7 +242,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var entered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
         var approval = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var callbackExited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var approvals = (waitingPolicy == "client" ? session : peer.Session).RuntimeContext.VersionApprovals;
+        var endpoint = waitingPolicy == "client" ? session : peer.Session;
+        var approvals = endpoint.RuntimeContext.VersionApprovals;
+        var clock = NStudyTimerClock(endpoint);
         var originalBindCount = session.ContractBindOperationForDiagnostics;
 
         async ValueTask<bool> WaitForApprovalAsync(VersionCoordinationChange _, CancellationToken decisionToken)
@@ -268,6 +274,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             Ensure(!decisionToken.IsCancellationRequested && !negotiating.IsCompleted && !replacing.IsCompleted &&
                    await b.TouchAsync(1, ct) == 101, "B is usable while the ordinary approval is pending");
             trace.Record("UnrelatedBServesWhileApplicationApprovalIsPending", a1, bBinding);
+            await AdvanceNStudyTimerAsync(clock, NStudyApprovalWindow, ct, () =>
+                !decisionToken.IsCancellationRequested && !negotiating.IsCompleted && !replacing.IsCompleted &&
+                !callbackExited.Task.IsCompleted && approvals.ActiveCount == 1);
             ClientVersionActivation? activation = null;
             Exception? error = null;
             try
@@ -284,6 +293,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                    !callbackExited.Task.IsCompleted && approvals.ActiveCount == 1 &&
                    activation is null && !outcome.Replacement.Succeeded,
                 "actual control deadline settles both peers before late application approval returns");
+            if (clock is not null)
+                Ensure(elapsed + NStudyApprovalWindow < TimeSpan.FromSeconds(15),
+                    "both peers settle within the original budget including the full approval window");
             trace.Record("BothTransitionOperationsEndBeforeLateApproval", a1, bBinding);
             Ensure(!session.LifetimeToken.IsCancellationRequested && await b.TouchAsync(2, ct) == 102,
                 "B serves on the original Session while the canceled callback still physically owns its slot");

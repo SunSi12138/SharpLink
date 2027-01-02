@@ -18,8 +18,8 @@ public interface IRpcContractChannel
         CancellationToken cancellationToken = default, SharpLinkParentDeadline parentDeadline = default);
 
     /// <summary>Invokes a Unary on this prepared channel under the supplied server call's remaining deadline.</summary>
-    /// <remarks>Only the deadline caps this individual call. Authentication, session identity and parent metadata
-    /// are not copied to the request. The normal method timeout and channel metadata still apply.</remarks>
+    /// <remarks>The local restrictions of <see cref="SharpLinkParentDeadline"/> apply alongside the
+    /// normal method timeout and channel metadata. The request uses its own authorization.</remarks>
     ValueTask<TResponse> InvokeChildUnaryAsync<TRequest, TResponse>(RpcMethodDescriptor method, in TRequest request,
         IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec, in SharpLinkCallContextValue parent,
         SharpLinkMetadata? metadata = null, CancellationToken cancellationToken = default)

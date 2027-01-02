@@ -305,6 +305,7 @@ public partial class RpcGenerator
         var parameters = GetPayloadParameters(method);
         var blittable = parameters.Where(static parameter => parameter.IsBlittable).ToArray();
         var complex = parameters.Where(static parameter => !parameter.IsBlittable).ToArray();
+        var budgetArgument = complex.Length > 1 ? ", ref budget" : "";
 
         if (automatic is null)
         {
@@ -359,6 +360,8 @@ public partial class RpcGenerator
         }
         if (complex.Length != 0)
             sb.AppendLine("        var rpcWriter = writer as IRpcByteBufferWriter ?? throw new InvalidOperationException(\"Generated request codecs require the SharpLink packet writer.\");");
+        if (complex.Length > 1)
+            sb.AppendLine("        var budget = new RpcGeneratedCollectionBudget();");
         for (var index = 0; index < complex.Length; index++)
         {
             var parameter = complex[index];
@@ -366,7 +369,7 @@ public partial class RpcGenerator
             sb.AppendLine("        writer.GetSpan(sizeof(int));");
             sb.AppendLine("        writer.Advance(sizeof(int));");
             sb.AppendLine($"        var start_{index} = rpcWriter.WrittenCount;");
-            sb.AppendLine($"        __codec_{parameter.Name}.Serialize(value.{WireMember(parameter)}!, writer);");
+            sb.AppendLine($"        __codec_{parameter.Name}.Serialize(value.{WireMember(parameter)}!, writer{budgetArgument});");
             sb.AppendLine($"        var length_{index} = rpcWriter.WrittenCount - start_{index};");
             sb.AppendLine($"        var written_{index} = rpcWriter.WrittenSpan;");
             sb.AppendLine($"        BinaryPrimitives.WriteInt32LittleEndian(written_{index}.Slice(lengthOffset_{index}, sizeof(int)), length_{index});");
@@ -398,6 +401,8 @@ public partial class RpcGenerator
             sb.AppendLine("        }");
             sb.AppendLine($"        reader.Advance({size});");
         }
+        if (complex.Length > 1)
+            sb.AppendLine("        var budget = new RpcGeneratedCollectionBudget();");
         foreach (var parameter in complex)
         {
             sb.AppendLine($"        if (!reader.TryReadLittleEndian(out int length_{parameter.Name}) || length_{parameter.Name} < 0 || reader.Remaining < length_{parameter.Name})");
@@ -406,7 +411,7 @@ public partial class RpcGenerator
             var nullGuard = parameter.IsValueType || parameter.IsNullableReference
                 ? ""
                 : $" ?? throw RpcGeneratedCodecWire.DataLoss(\"Request field '{parameter.Name}' is null.\")";
-            sb.AppendLine($"        var value_{parameter.Name} = __codec_{parameter.Name}.Deserialize(payload_{parameter.Name}){nullGuard};");
+            sb.AppendLine($"        var value_{parameter.Name} = __codec_{parameter.Name}.Deserialize(payload_{parameter.Name}{budgetArgument}){nullGuard};");
             sb.AppendLine($"        reader.Advance(length_{parameter.Name});");
         }
         sb.AppendLine("        if (reader.Remaining != 0) throw RpcGeneratedCodecWire.DataLoss(\"Request contains trailing data.\");");

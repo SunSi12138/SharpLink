@@ -365,7 +365,7 @@ public sealed partial class RpcGenerator : IIncrementalGenerator
             var serviceModels = GetServiceModels(services);
 
             var code = GenerateAssemblyManifest(
-                interfaces,
+                AttachSchemaShapes(interfaces, value.Right),
                 services,
                 codecs,
                 contractCodecs,

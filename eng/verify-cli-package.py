@@ -20,6 +20,18 @@ TFM = "net10.0"
 PREFIX = f"tools/{TFM}/any/"
 REPOSITORY = "https://github.com/SunSi12138/SharpLink"
 RUNTIME_LIBS = {"SharpLink." + name for name in ("Client", "Runtime", "DynamicClient", "Schema", "Abstractions")}
+def runtime_libraries(version):
+    if int(version.split(".")[0]) < 5:
+        return RUNTIME_LIBS
+    return RUNTIME_LIBS | {"SharpLink.Server", "SharpLink.Sdk"}
+
+
+def library_package(name, version):
+    if int(version.split(".")[0]) >= 5 and name in {"SharpLink.Server", "SharpLink.Client"}:
+        return "SharpLink.Core"
+    return name
+
+
 TOOL_LIBS = RUNTIME_LIBS | {TOOL}
 FRAMEWORK_LIBS = {"Microsoft.Extensions.DependencyInjection.Abstractions", "Microsoft.Extensions.Logging.Abstractions"}
 VERSION = ET.parse(ROOT / "Directory.Build.props").findtext(".//VersionPrefix")
@@ -105,17 +117,28 @@ def tool_payload(archive, files, version):
     target = data["runtimeTarget"]["name"]
     require(target == ".NETCoreApp,Version=v10.0", "Expected a portable net10.0 runtime target")
     assets = data["targets"][target]
-    required = {name + ".dll" for name in TOOL_LIBS | FRAMEWORK_LIBS}
+    tool_libs = runtime_libraries(version) | {TOOL}
+    required = {name + ".dll" for name in tool_libs | FRAMEWORK_LIBS}
     declared = set()
+    identities = set()
     for key, library in assets.items():
         package, _, resolved = key.partition("/")
-        if package.startswith("SharpLink."):
-            require(package in TOOL_LIBS and resolved == version, f"Unexpected SharpLink runtime identity {key}")
+        if package == "SharpLink" or package.startswith("SharpLink."):
+            if package == "SharpLink.Core" and "SharpLink.Server" in tool_libs:
+                package = "SharpLink.Server"
+            # The SDK may emit a reference for SharpLink.Server.dll under its
+            # AssemblyVersion in addition to the unified project's PackageId.
+            assembly = (key == f"SharpLink.Server/{version.partition('-')[0]}.0"
+                        and "SharpLink.Server" in tool_libs
+                        and set(library.get("runtime", {})) == {"SharpLink.Server.dll"})
+            require(package in tool_libs and (resolved == version or assembly),
+                    f"Unexpected SharpLink runtime identity {key}")
+            identities.add(package)
         for asset in library.get("runtime", {}):
             if asset.endswith(".dll"):
                 declared.add(asset.rsplit("/", 1)[-1])
-    require(all(f"{name}/{version}" in assets for name in TOOL_LIBS) and required <= declared,
-            "Missing required runtime dependencies in the tool manifest")
+    require(tool_libs <= identities and required <= declared,
+            f"Missing required runtime dependencies: identities {tool_libs - identities} or DLLs {required - declared} in the tool manifest")
     actual = set()
     for name in files:
         if name in {f"{TOOL}.nuspec", "_rels/.rels", "[Content_Types].xml", ".signature.p7s",
@@ -179,14 +202,16 @@ def verify_libraries(path, directory, version, commit, work):
     refs.mkdir()
     analyzers.mkdir()
     with ZipFile(path) as tool:
-        for name in sorted(RUNTIME_LIBS | {"SharpLink.Sdk"}):
-            package = directory / f"{name}.{version}.nupkg"
+        runtime = runtime_libraries(version)
+        for name in sorted(runtime | {"SharpLink.Sdk"}):
+            package_id = library_package(name, version)
+            package = directory / f"{package_id}.{version}.nupkg"
             require(package.is_file() and not package.is_symlink(), f"Missing library package {name}")
             with ZipFile(package) as library:
-                files, _ = identity(library, name, version, commit)
+                files, _ = identity(library, package_id, version, commit)
                 dll = name + ".dll"
                 data = library.read(f"lib/{TFM}/{dll}")
-                if name in RUNTIME_LIBS:
+                if name in runtime:
                     require(tool.read(PREFIX + dll) == data, f"Bundled {dll} differs from the library batch")
                 if name in {"SharpLink.Abstractions", "SharpLink.Sdk"}:
                     (refs / dll).write_bytes(data)
@@ -315,12 +340,16 @@ def offline_roundtrip(work, path, version):
     consumer = work / "consumer"
     consumer.mkdir()
 
-    def run(*args, expect=0):
+    def run(*args, expect=0, diagnostic=None):
         result = subprocess.run([str(arg) for arg in args], cwd=work, env=env, text=True, encoding="utf-8",
                                 errors="replace", capture_output=True, timeout=120, check=False)
         if result.returncode != expect:
             raise RuntimeError(f"{args[0]} {args[1]} returned {result.returncode}, expected {expect}\n"
                                f"{result.stdout}\n{result.stderr}")
+        if expect:
+            require(not result.stdout and result.stderr.strip(), "Expected an error on stderr alone")
+        if diagnostic:
+            require(diagnostic in result.stderr, f"Missing CLI diagnostic {diagnostic!r}: {result.stderr}")
         return result.stdout.strip()
 
     run("dotnet", "tool", "install", TOOL, "--tool-path", tools, "--configfile", config, "--version", version)
@@ -350,18 +379,50 @@ def offline_roundtrip(work, path, version):
     (producer / "Contract.cs").write_text(CONTRACT, encoding="utf-8")
     original = build(producer, schema)
     source = consumer / "Contract.cs"
-    run(cli, "pull", "--schema", schema, "--output", source)
+    pull = (cli, "pull", "--schema", schema, "--output", source)
+    require(not run(*pull), "File output unexpectedly wrote to stdout")
     text = source.read_text(encoding="utf-8")
     require("public interface IStore " in text and "public sealed class Product" in text, "No pulled declarations")
     require(all(token in text for token in ("class TinyDto", "class OrderDto", "class BulkDto", "enum State : ulong",
                                             "Complete = 18446744073709551615,")), "Incomplete generated DTOs or enum")
     require(build(consumer) == original, "Pulled contract changed the generated assembly identity")
-    run(cli, "pull", "--schema", schema, "--output", source, expect=1)
+    previous = b"// Existing user edits\r\n"
+    source.write_bytes(previous)
+    entries = set(consumer.iterdir())
+
+    def preserved():
+        require(source.read_bytes() == previous and set(consumer.iterdir()) == entries,
+                "A rejected pull replaced the old output or leaked its temporary file")
+
+    run(*pull, expect=5)
+    preserved()
+    require(not run(*pull, "--force") and source.read_text(encoding="utf-8") == text,
+            "An authorized replacement did not regenerate the expected source")
+    source.write_bytes(previous)
     invalid = json.loads(schema.read_bytes())
+    missing_enum = dict(invalid)
+    del missing_enum["enums"]
+    schema.write_text(json.dumps(missing_enum), encoding="utf-8")
+    run(*pull, "--force", expect=2, diagnostic="Check types[")
+    preserved()
+    schema.write_bytes(b" " * (256 * 1024 + 1))
+    run(*pull, "--force", expect=2, diagnostic="Check $.")
+    preserved()
+    malformed = json.loads(json.dumps(invalid))
+    index, owner = next((i, t) for i, t in enumerate(malformed["types"]) if len(t.get("fields", ())) >= 2)
+    owner["fields"][1]["name"] = owner["fields"][0]["name"]
+    schema.write_text(json.dumps(malformed), encoding="utf-8")
+    run(*pull, "--force", expect=2, diagnostic=f"Check types[{index}].fields[1].")
+    preserved()
+    stale = json.loads(json.dumps(invalid))
+    stale["methods"][0]["signatureHash"] ^= 1
+    schema.write_text(json.dumps(stale), encoding="utf-8")
+    run(*pull, "--force", expect=2, diagnostic="Check methods[0].")
+    preserved()
     invalid["assemblyName"] = "Offline.Contracts\n#error invalid"
     schema.write_text(json.dumps(invalid), encoding="utf-8")
-    run(cli, "pull", "--schema", schema, "--output", source, "--force", expect=1)
-    require(source.read_text(encoding="utf-8") == text, "A rejected pull modified the previous output")
+    run(*pull, "--force", expect=2)
+    preserved()
     return original
 
 

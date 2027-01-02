@@ -1,0 +1,9 @@
+{"jsonrpc":"2.0","id":17,"method":"IMath.Double","params":{},"_meta":{"streams":{"version":1,"call":"d:7","inputs":["x"],"outputCredit":1}}}
+{"jsonrpc":"2.0","method":"$/stream/accepted","params":{"call":"d:7","inputCredit":{"x":1}}}
+{"jsonrpc":"2.0","method":"$/stream/item","params":{"call":"d:7","slot":"x","seq":0,"data":3}}
+{"jsonrpc":"2.0","method":"$/stream/item","params":{"call":"d:7","slot":"$out","seq":0,"data":6}}
+{"jsonrpc":"2.0","method":"$/stream/credit","params":{"call":"d:7","slot":"$out","credit":1}}
+{"jsonrpc":"2.0","method":"$/stream/credit","params":{"call":"d:7","slot":"x","credit":1}}
+{"jsonrpc":"2.0","method":"$/stream/complete","params":{"call":"d:7","slot":"x","count":1}}
+{"jsonrpc":"2.0","method":"$/stream/complete","params":{"call":"d:7","slot":"$out","count":1}}
+{"jsonrpc":"2.0","id":17,"result":{"call":"d:7","count":1}}

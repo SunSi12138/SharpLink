@@ -106,7 +106,15 @@ internal static class JsonRpcWire
             OperationCanceledException => SharpLinkErrorCode.Cancelled,
             _ => SharpLinkErrorCode.Internal
         };
-        var message = detailed && exception.Message.Length <= 1024 ? exception.Message : code.ToString();
-        return new SharpLinkException(code, (exception as SharpLinkException)?.DetailCode ?? 0, message);
+        string? message = null;
+        if (detailed)
+        {
+            // Message is virtual. Bound the value we actually send and keep
+            // the original failure if application code cannot describe it.
+            try { message = exception.Message; }
+            catch (Exception) { }
+        }
+        return new SharpLinkException(code, (exception as SharpLinkException)?.DetailCode ?? 0,
+            message is { Length: <= 1024 } ? message : code.ToString());
     }
 }

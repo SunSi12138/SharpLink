@@ -39,7 +39,7 @@ namespace SharpLink.Abstractions.Generated
             int apiVersion,
             int protocolVersion,
             string generatorVersion,
-            string abiIdentity) { }
+            string abiIdentity, int schemaVersion) { }
     }
 }
 """);
@@ -52,10 +52,10 @@ using SharpLink.Sdk;
 [assembly: SharpLinkGeneratedCodecIdentityAttribute(typeof(ReferencedUnion.IValue), 11UL, 12UL)]
 [assembly: SharpLinkGeneratedAssemblyManifestAttribute(
     typeof(ReferencedUnion.Manifest),
-    6,
-    3,
+    7,
+    4,
     "2.0.0",
-    "sharplink-4.0-api6-route64-schema-v1")]
+    "sharplink-5.0-api7-protocol4-schema-v1", 1)]
 
 namespace ReferencedUnion
 {

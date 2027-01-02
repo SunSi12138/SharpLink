@@ -283,7 +283,7 @@ class PublishedApiEvidenceTests(unittest.TestCase):
 
 
 class RemovalInventoryTests(unittest.TestCase):
-    def test_published_floor_covers_all_twelve_libraries_without_exceptions(self):
+    def test_published_floor_covers_all_twelve_libraries_and_exact_major_migration(self):
         self.assertEqual(COMPARE.BASELINE, "4.1.0")
         release = json.loads((COMPARE.ROOT / "eng/release-versions.json").read_bytes())["release"]
         self.assertEqual(COMPARE.release_boundary(release),
@@ -294,10 +294,8 @@ class RemovalInventoryTests(unittest.TestCase):
         root = COMPARE.ROOT / "eng/public-api"
         old = COMPARE.reviewed["read_inventory"](root / COMPARE.BASELINE, COMPARE.PUBLISHED_PACKAGES)
         new = COMPARE.reviewed["read_inventory"](root / release)
-        for package in COMPARE.PUBLISHED_PACKAGES:
-            name = f"{package}.api.txt"
-            with self.subTest(package=package):
-                self.assertEqual(COMPARE.removal_groups(old[name], new[name]), {})
+        migration = json.loads((root / "4.1.0-to-5.0.0.removals.json").read_bytes())
+        self.assertEqual(COMPARE.major_migration(old, new), migration)
         self.assertEqual(old["SharpLink.Sdk.forwarders.txt"], new["SharpLink.Sdk.forwarders.txt"])
 
     def test_exact_owner_overload_base_attributes_constraints_and_multiline_parameters(self):

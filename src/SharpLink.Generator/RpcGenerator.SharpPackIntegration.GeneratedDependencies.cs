@@ -24,7 +24,7 @@ public partial class RpcGenerator
         if (HasAttribute(type, "SharpPack", "SharpPackUnionAttribute"))
             return true;
 
-        if (!TryGetCurrentCompilationSharpPackGenerateType(
+        if (!TryGetSharpPackGenerateType(
                 type,
                 out var generateType))
         {
@@ -41,13 +41,10 @@ public partial class RpcGenerator
     }
 
     private static ImmutableArray<SharpPackGeneratedDependency>
-        GetCurrentCompilationSharpPackGeneratedDependencies(
+        GetSharpPackGeneratedDependencies(
             Compilation compilation,
             INamedTypeSymbol type)
     {
-        if (!IsCurrentCompilationSharpPackGeneratedSupport(compilation, type))
-            return ImmutableArray<SharpPackGeneratedDependency>.Empty;
-
         var builder = ImmutableArray.CreateBuilder<SharpPackGeneratedDependency>();
         var seen = new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default);
 
@@ -83,7 +80,7 @@ public partial class RpcGenerator
         if (hasUnion)
             return builder.ToImmutable();
 
-        if (TryGetCurrentCompilationSharpPackGenerateType(type, out var generateType) &&
+        if (TryGetSharpPackGenerateType(type, out var generateType) &&
             generateType == SharpPackGenerateTypeCollection)
         {
             var collectionContract = SelectSharpPackCollectionContract(type);
@@ -401,7 +398,7 @@ public partial class RpcGenerator
         return dictionary ?? set ?? collection;
     }
 
-    private static bool TryGetCurrentCompilationSharpPackGenerateType(
+    private static bool TryGetSharpPackGenerateType(
         INamedTypeSymbol type,
         out int generateType)
     {

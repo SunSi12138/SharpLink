@@ -10,6 +10,8 @@ public partial class RpcGenerator
         private readonly INamedTypeSymbol? _contextFormatterFactory;
         private readonly Dictionary<string, int> _states = new(StringComparer.Ordinal);
         private readonly Dictionary<string, SharpPackSidecarModel> _sidecars = new(StringComparer.Ordinal);
+        private readonly List<SharpPackCollectionModel> _collections = [];
+        private readonly HashSet<ITypeSymbol> _imported = new(SymbolEqualityComparer.Default);
         private readonly List<SharpPackIntegrationDiagnosticModel> _diagnostics = [];
         private readonly HashSet<string> _diagnosticKeys = new(StringComparer.Ordinal);
 
@@ -38,10 +40,11 @@ public partial class RpcGenerator
                 _sidecars.Values
                     .OrderBy(static item => item.TypeName, StringComparer.Ordinal)
                     .ToImmutableArray(),
+                _collections.ToImmutableArray(),
                 _diagnostics.ToImmutableArray(),
                 HasBindings: true);
 
-        private bool AnalyzeType(ITypeSymbol type, string path, Location? location)
+        private bool AnalyzeType(ITypeSymbol type, string path, Location? location, INamedTypeSymbol? owner = null)
         {
             var typeName = GetTypeName(type);
             if (_states.TryGetValue(typeName, out var existingState))
@@ -52,12 +55,14 @@ public partial class RpcGenerator
             if (type.TypeKind is TypeKind.Pointer or TypeKind.FunctionPointer || type.IsRefLikeType)
                 return Fail(typeName, path, "pointer, function-pointer, and ref-like shapes are not supported", location);
 
+            RecordCollection(type, owner);
+
             if (type is IArrayTypeSymbol array)
             {
                 if (array.Rank is < 1 or > 4)
                     return Fail(typeName, path, $"SharpPack does not provide an array formatter for rank {array.Rank}", location);
                 _states[typeName] = 1;
-                var ok = AnalyzeType(array.ElementType, path + " -> element", location);
+                var ok = AnalyzeType(array.ElementType, path + " -> element", location, owner);
                 _states[typeName] = ok ? 2 : 3;
                 return ok;
             }
@@ -76,7 +81,7 @@ public partial class RpcGenerator
                 _states[typeName] = 1;
                 var ok = true;
                 foreach (var dependency in
-                         GetCurrentCompilationSharpPackGeneratedDependencies(
+                         GetSharpPackGeneratedDependencies(
                              _compilation,
                              named))
                 {
@@ -87,7 +92,8 @@ public partial class RpcGenerator
                     ok &= AnalyzeType(
                         dependency.Type,
                         path + " -> " + dependency.PathSegment,
-                        dependency.Location ?? location);
+                        dependency.Location ?? location,
+                        _compilation.IsSymbolAccessibleWithin(named, _compilation.Assembly) ? named : owner);
                 }
 
                 _states[typeName] = ok ? 2 : 3;
@@ -96,6 +102,7 @@ public partial class RpcGenerator
 
             if (HasExistingSharpPackSupport(named))
             {
+                CollectImportedCollections(named, 0);
                 _states[typeName] = 2;
                 return true;
             }
@@ -115,7 +122,7 @@ public partial class RpcGenerator
                     ok &= AnalyzeType(
                         named.TypeArguments[index],
                         path + $" -> type argument {index + 1}",
-                        location);
+                        location, owner);
                 }
                 _states[typeName] = ok ? 2 : 3;
                 return ok;
@@ -175,6 +182,85 @@ public partial class RpcGenerator
             _sidecars[typeName] = sidecar;
             _states[typeName] = 2;
             return true;
+        }
+
+        private void RecordCollection(ITypeSymbol type, INamedTypeSymbol? owner = null)
+        {
+            // Use the same closed collection shapes as SchemaBuilder. Byte sequences
+            // are scalar Bytes, and Nullable is a presence marker, not an entry.
+            if (!DtoAnalysisState.TryGetCollection(type, out var kind, out var element, out _, out _) ||
+                kind == GeneratedCodecKind.Nullable || element?.SpecialType == SpecialType.System_Byte)
+                return;
+
+            SharpPackCollectionBridge? bridge = null;
+            if (!_compilation.IsSymbolAccessibleWithin(type, _compilation.Assembly))
+            {
+                if (owner is null || !_compilation.IsSymbolAccessibleWithin(type, owner))
+                    return;
+                bridge = GetCollectionBridge(owner);
+                if (bridge is null)
+                    return;
+            }
+            _collections.Add(new SharpPackCollectionModel(GetTypeName(type), kind, bridge));
+        }
+
+        // SharpPackInclude permits a private member such as an array of a nested
+        // private enum. Only its partial owner can name that closed collection.
+        private static SharpPackCollectionBridge? GetCollectionBridge(INamedTypeSymbol owner)
+        {
+            var scopes = new Stack<string>();
+            for (var current = owner; current is not null; current = current.ContainingType)
+            {
+                if (current.IsFileLocal ||
+                    current.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is not TypeDeclarationSyntax declaration ||
+                    !declaration.Modifiers.Any(static modifier => modifier.ValueText == "partial"))
+                    return null;
+
+                var kind = declaration is RecordDeclarationSyntax record
+                    ? "record " + record.ClassOrStructKeyword.ValueText
+                    : declaration.Keyword.ValueText;
+                var parameters = declaration.TypeParameterList is { } list
+                    ? "<" + string.Join(", ", list.Parameters.Select(static p =>
+                        (p.VarianceKeyword.ValueText.Length == 0 ? "" : p.VarianceKeyword.ValueText + " ") + p.Identifier.Text)) + ">"
+                    : "";
+                scopes.Push($"partial {kind} {declaration.Identifier.Text}{parameters} {{");
+            }
+            if (!owner.ContainingNamespace.IsGlobalNamespace)
+                scopes.Push($"namespace {owner.ContainingNamespace.ToDisplayString()} {{");
+            return new SharpPackCollectionBridge(GetTypeName(owner), string.Join("\n", scopes), new string('}', scopes.Count));
+        }
+
+        // A referenced SharpPack-generated object supplies its own formatter, but
+        // its nested collections still resolve against the calling manifest's context.
+        // Keep this walk separate from sidecar selection and wire identity analysis.
+        private void CollectImportedCollections(ITypeSymbol type, int depth)
+        {
+            if (depth > DtoAnalysisState.MaximumDepth || type.IsUnmanagedType ||
+                type.TypeKind == TypeKind.Error || ContainsTypeParameter(type) || !_imported.Add(type))
+                return;
+
+            RecordCollection(type);
+            if (type is IArrayTypeSymbol array)
+            {
+                CollectImportedCollections(array.ElementType, depth + 1);
+                return;
+            }
+            if (type is not INamedTypeSymbol named)
+                return;
+            if (IsSharpPackKnownGenericType(named))
+            {
+                foreach (var argument in named.TypeArguments)
+                    CollectImportedCollections(argument, depth + 1);
+                return;
+            }
+
+            // A hand-written factory has no inferred member contract.
+            if (!HasAttribute(named, "SharpPack", "SharpPackUnionAttribute") &&
+                (!TryGetSharpPackGenerateType(named, out var generation) ||
+                 generation == SharpPackGenerateTypeNoGenerate))
+                return;
+            foreach (var dependency in GetSharpPackGeneratedDependencies(_compilation, named))
+                CollectImportedCollections(dependency.Type, depth + 1);
         }
 
         private bool TryBuildSidecar(

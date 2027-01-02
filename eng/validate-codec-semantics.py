@@ -31,6 +31,7 @@ def worker(name, method, directory, zone="Etc/UTC", kind="Local", source=None, d
     command = ["dotnet", "run", "-c", "Release", "--no-build", "--no-launch-profile",
                "--project", "test/SharpLink.UnitTests", "--", "--treenode-filter",
                f"/*/*/CodecValidationProbe/{method}", "--maximum-parallel-tests", "1"]
+    command += ["--fail-on-unobserved-task-exceptions", "--results-directory", str(directory / name)]
     with (directory / (name + ".log")).open("w", encoding="utf-8") as log:
         process = subprocess.Popen(command, cwd=ROOT, env=environment, stdout=log,
                                    stderr=subprocess.STDOUT, start_new_session=True)

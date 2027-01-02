@@ -30,7 +30,25 @@ internal sealed class UnsafeBlitCodec<T> : IRpcCodec<T>
         => CodecHelpers.ReadUnmanaged<T>(buffer);
 }
 
-internal sealed class BlitArrayCodec<T> : IRpcCodec<T[]?> where T : unmanaged
+internal abstract class BuiltInCollectionCodec<T> : IRpcGeneratedCompositeCodec<T>
+{
+    public void Serialize(in T value, IBufferWriter<byte> writer)
+    {
+        var budget = new RpcGeneratedCollectionBudget();
+        Serialize(value, writer, ref budget);
+    }
+
+    public T? Deserialize(in ReadOnlySequence<byte> buffer)
+    {
+        var budget = new RpcGeneratedCollectionBudget();
+        return Deserialize(buffer, ref budget);
+    }
+
+    public abstract void Serialize(in T value, IBufferWriter<byte> writer, ref RpcGeneratedCollectionBudget budget);
+    public abstract T? Deserialize(in ReadOnlySequence<byte> buffer, ref RpcGeneratedCollectionBudget budget);
+}
+
+internal sealed class BlitArrayCodec<T> : BuiltInCollectionCodec<T[]?> where T : unmanaged
 {
     internal static readonly BlitArrayCodec<T> Instance = new();
 
@@ -44,7 +62,7 @@ internal sealed class BlitArrayCodec<T> : IRpcCodec<T[]?> where T : unmanaged
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void Serialize(in T[]? value, IBufferWriter<byte> writer)
+    public override void Serialize(in T[]? value, IBufferWriter<byte> writer, ref RpcGeneratedCollectionBudget budget)
     {
         if (value is null)
         {
@@ -53,6 +71,7 @@ internal sealed class BlitArrayCodec<T> : IRpcCodec<T[]?> where T : unmanaged
             return;
         }
 
+        if (typeof(T) != typeof(byte)) budget.Charge(value.Length);
         var span = writer.GetSpan(4); // 先拿4字节
         Unsafe.WriteUnaligned(ref MemoryMarshal.GetReference(span), value.Length);
         writer.Advance(4);
@@ -67,12 +86,12 @@ internal sealed class BlitArrayCodec<T> : IRpcCodec<T[]?> where T : unmanaged
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public T[]? Deserialize(in ReadOnlySequence<byte> buffer)
+    public override T[]? Deserialize(in ReadOnlySequence<byte> buffer, ref RpcGeneratedCollectionBudget budget)
     {
-        if (buffer.FirstSpan.Length < 4) return ReadSlow(buffer);
+        if (buffer.FirstSpan.Length < 4) return ReadSlow(buffer, ref budget);
 
         var length = CodecHelpers.ReadInt32(buffer);
-        var byteCount = CodecHelpers.GetValidatedCollectionByteCount<T>(buffer, length);
+        var byteCount = CodecHelpers.GetValidatedCollectionByteCount<T>(buffer, length, ref budget);
         switch (length)
         {
             case -1:
@@ -108,10 +127,10 @@ internal sealed class BlitArrayCodec<T> : IRpcCodec<T[]?> where T : unmanaged
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static T[]? ReadSlow(ReadOnlySequence<byte> buffer)
+    private static T[]? ReadSlow(ReadOnlySequence<byte> buffer, ref RpcGeneratedCollectionBudget budget)
     {
         var length = CodecHelpers.ReadInt32(buffer);
-        var byteCount = CodecHelpers.GetValidatedCollectionByteCount<T>(buffer, length);
+        var byteCount = CodecHelpers.GetValidatedCollectionByteCount<T>(buffer, length, ref budget);
         if (length == -1) return null;
         if (length == 0) return [];
 
@@ -145,8 +164,8 @@ internal sealed class BlitArrayCodec<T> : IRpcCodec<T[]?> where T : unmanaged
         return array;
     }
 
-    internal static T[] DeserializeRequired(in ReadOnlySequence<byte> buffer)
-        => Instance.Deserialize(buffer) ?? throw new SharpLinkException(
+    internal static T[] DeserializeRequired(in ReadOnlySequence<byte> buffer, ref RpcGeneratedCollectionBudget budget)
+        => Instance.Deserialize(buffer, ref budget) ?? throw new SharpLinkException(
             SharpLinkErrorCode.DataLoss,
             "A non-nullable memory payload used the reserved null collection marker.");
 
@@ -156,7 +175,7 @@ internal sealed class BlitArrayCodec<T> : IRpcCodec<T[]?> where T : unmanaged
            typeof(T) == typeof(DateOnly) || typeof(T) == typeof(DateTime) || typeof(T) == typeof(TimeOnly);
 }
 
-internal sealed class BlitListCodec<T> : IRpcCodec<List<T>?> where T : unmanaged
+internal sealed class BlitListCodec<T> : BuiltInCollectionCodec<List<T>?> where T : unmanaged
 {
     internal static readonly BlitListCodec<T> Instance = new();
 
@@ -167,7 +186,7 @@ internal sealed class BlitListCodec<T> : IRpcCodec<List<T>?> where T : unmanaged
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void Serialize(in List<T>? value, IBufferWriter<byte> writer)
+    public override void Serialize(in List<T>? value, IBufferWriter<byte> writer, ref RpcGeneratedCollectionBudget budget)
     {
         if (value is null)
         {
@@ -178,6 +197,7 @@ internal sealed class BlitListCodec<T> : IRpcCodec<List<T>?> where T : unmanaged
 
         // 零开销获取 List 内部的 Span
         ReadOnlySpan<T> span = CollectionsMarshal.AsSpan(value);
+        if (typeof(T) != typeof(byte)) budget.Charge(span.Length);
 
         // 写入长度
         var headerSpan = writer.GetSpan(4);
@@ -193,10 +213,10 @@ internal sealed class BlitListCodec<T> : IRpcCodec<List<T>?> where T : unmanaged
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public List<T>? Deserialize(in ReadOnlySequence<byte> buffer)
+    public override List<T>? Deserialize(in ReadOnlySequence<byte> buffer, ref RpcGeneratedCollectionBudget budget)
     {
         var length = CodecHelpers.ReadInt32(buffer);
-        var byteCount = CodecHelpers.GetValidatedCollectionByteCount<T>(buffer, length);
+        var byteCount = CodecHelpers.GetValidatedCollectionByteCount<T>(buffer, length, ref budget);
         if (length == -1)
             return null;
         if (length == 0)
@@ -217,7 +237,7 @@ internal sealed class BlitListCodec<T> : IRpcCodec<List<T>?> where T : unmanaged
            typeof(T) == typeof(DateOnly) || typeof(T) == typeof(DateTime) || typeof(T) == typeof(TimeOnly);
 }
 
-internal sealed class BlitMemoryCodec<T> : IRpcCodec<Memory<T>> where T : unmanaged
+internal sealed class BlitMemoryCodec<T> : BuiltInCollectionCodec<Memory<T>> where T : unmanaged
 {
     internal static readonly BlitMemoryCodec<T> Instance = new();
 
@@ -228,9 +248,10 @@ internal sealed class BlitMemoryCodec<T> : IRpcCodec<Memory<T>> where T : unmana
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void Serialize(in Memory<T> value, IBufferWriter<byte> writer)
+    public override void Serialize(in Memory<T> value, IBufferWriter<byte> writer, ref RpcGeneratedCollectionBudget budget)
     {
         ReadOnlySpan<T> span = value.Span;
+        if (typeof(T) != typeof(byte)) budget.Charge(span.Length);
 
         // 写入长度
         var header = writer.GetSpan(4);
@@ -246,11 +267,11 @@ internal sealed class BlitMemoryCodec<T> : IRpcCodec<Memory<T>> where T : unmana
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public Memory<T> Deserialize(in ReadOnlySequence<byte> buffer)
-        => BlitArrayCodec<T>.DeserializeRequired(buffer).AsMemory();
+    public override Memory<T> Deserialize(in ReadOnlySequence<byte> buffer, ref RpcGeneratedCollectionBudget budget)
+        => BlitArrayCodec<T>.DeserializeRequired(buffer, ref budget).AsMemory();
 }
 
-internal sealed class BlitReadOnlyMemoryCodec<T> : IRpcCodec<ReadOnlyMemory<T>> where T : unmanaged
+internal sealed class BlitReadOnlyMemoryCodec<T> : BuiltInCollectionCodec<ReadOnlyMemory<T>> where T : unmanaged
 {
     internal static readonly BlitReadOnlyMemoryCodec<T> Instance = new();
     static BlitReadOnlyMemoryCodec()
@@ -260,9 +281,10 @@ internal sealed class BlitReadOnlyMemoryCodec<T> : IRpcCodec<ReadOnlyMemory<T>> 
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void Serialize(in ReadOnlyMemory<T> value, IBufferWriter<byte> writer)
+    public override void Serialize(in ReadOnlyMemory<T> value, IBufferWriter<byte> writer, ref RpcGeneratedCollectionBudget budget)
     {
         var span = value.Span;
+        if (typeof(T) != typeof(byte)) budget.Charge(span.Length);
 
         Unsafe.WriteUnaligned(ref MemoryMarshal.GetReference(writer.GetSpan(4)), span.Length);
         writer.Advance(4);
@@ -276,11 +298,11 @@ internal sealed class BlitReadOnlyMemoryCodec<T> : IRpcCodec<ReadOnlyMemory<T>> 
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public ReadOnlyMemory<T> Deserialize(in ReadOnlySequence<byte> buffer)
-        => new(BlitArrayCodec<T>.DeserializeRequired(buffer));
+    public override ReadOnlyMemory<T> Deserialize(in ReadOnlySequence<byte> buffer, ref RpcGeneratedCollectionBudget budget)
+        => new(BlitArrayCodec<T>.DeserializeRequired(buffer, ref budget));
 }
 
-internal sealed class BlitImmutableArrayCodec<T> : IRpcCodec<ImmutableArray<T>> where T : unmanaged
+internal sealed class BlitImmutableArrayCodec<T> : BuiltInCollectionCodec<ImmutableArray<T>> where T : unmanaged
 {
     internal static readonly BlitImmutableArrayCodec<T> Instance = new();
 
@@ -291,7 +313,7 @@ internal sealed class BlitImmutableArrayCodec<T> : IRpcCodec<ImmutableArray<T>> 
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void Serialize(in ImmutableArray<T> value, IBufferWriter<byte> writer)
+    public override void Serialize(in ImmutableArray<T> value, IBufferWriter<byte> writer, ref RpcGeneratedCollectionBudget budget)
     {
         if (value.IsDefault)
         {
@@ -301,6 +323,7 @@ internal sealed class BlitImmutableArrayCodec<T> : IRpcCodec<ImmutableArray<T>> 
         }
 
         var span = value.AsSpan();
+        if (typeof(T) != typeof(byte)) budget.Charge(span.Length);
 
         // Header
         Unsafe.WriteUnaligned(ref MemoryMarshal.GetReference(writer.GetSpan(4)), span.Length);
@@ -315,85 +338,90 @@ internal sealed class BlitImmutableArrayCodec<T> : IRpcCodec<ImmutableArray<T>> 
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public ImmutableArray<T> Deserialize(in ReadOnlySequence<byte> buffer)
+    public override ImmutableArray<T> Deserialize(in ReadOnlySequence<byte> buffer, ref RpcGeneratedCollectionBudget budget)
     {
-        var array = BlitArrayCodec<T>.Instance.Deserialize(buffer);
+        var array = BlitArrayCodec<T>.Instance.Deserialize(buffer, ref budget);
         return array is null ? default : Unsafe.As<T[], ImmutableArray<T>>(ref array);
     }
 }
 
-internal sealed class DateTimeOffsetArrayCodec : IRpcCodec<DateTimeOffset[]?>
+internal sealed class DateTimeOffsetArrayCodec : BuiltInCollectionCodec<DateTimeOffset[]?>
 {
     internal static readonly DateTimeOffsetArrayCodec Instance = new();
 
-    public void Serialize(in DateTimeOffset[]? value, IBufferWriter<byte> writer)
+    public override void Serialize(in DateTimeOffset[]? value, IBufferWriter<byte> writer, ref RpcGeneratedCollectionBudget budget)
     {
+        budget.Charge(value?.Length ?? 0);
         CodecHelpers.WriteInt32(writer, value?.Length ?? -1);
         if (value is not null)
             CodecHelpers.WriteDateTimeOffsetBlitPayload(value, writer);
     }
 
-    public DateTimeOffset[]? Deserialize(in ReadOnlySequence<byte> buffer)
-        => CodecHelpers.ReadDateTimeOffsetCollection(buffer);
+    public override DateTimeOffset[]? Deserialize(in ReadOnlySequence<byte> buffer, ref RpcGeneratedCollectionBudget budget)
+        => CodecHelpers.ReadDateTimeOffsetCollection(buffer, ref budget);
 }
 
-internal sealed class DateTimeOffsetListCodec : IRpcCodec<List<DateTimeOffset>?>
+internal sealed class DateTimeOffsetListCodec : BuiltInCollectionCodec<List<DateTimeOffset>?>
 {
     internal static readonly DateTimeOffsetListCodec Instance = new();
 
-    public void Serialize(in List<DateTimeOffset>? value, IBufferWriter<byte> writer)
+    public override void Serialize(in List<DateTimeOffset>? value, IBufferWriter<byte> writer, ref RpcGeneratedCollectionBudget budget)
     {
+        budget.Charge(value?.Count ?? 0);
         CodecHelpers.WriteInt32(writer, value?.Count ?? -1);
         if (value is not null)
             CodecHelpers.WriteDateTimeOffsetBlitPayload(CollectionsMarshal.AsSpan(value), writer);
     }
 
-    public List<DateTimeOffset>? Deserialize(in ReadOnlySequence<byte> buffer)
-        => CodecHelpers.ReadDateTimeOffsetList(buffer);
+    public override List<DateTimeOffset>? Deserialize(in ReadOnlySequence<byte> buffer, ref RpcGeneratedCollectionBudget budget)
+        => CodecHelpers.ReadDateTimeOffsetList(buffer, ref budget);
 }
 
-internal sealed class DateTimeOffsetMemoryCodec : IRpcCodec<Memory<DateTimeOffset>>
+internal sealed class DateTimeOffsetMemoryCodec : BuiltInCollectionCodec<Memory<DateTimeOffset>>
 {
     internal static readonly DateTimeOffsetMemoryCodec Instance = new();
 
-    public void Serialize(in Memory<DateTimeOffset> value, IBufferWriter<byte> writer)
+    public override void Serialize(in Memory<DateTimeOffset> value, IBufferWriter<byte> writer, ref RpcGeneratedCollectionBudget budget)
     {
+        budget.Charge(value.Length);
         CodecHelpers.WriteInt32(writer, value.Length);
         CodecHelpers.WriteDateTimeOffsetBlitPayload(value.Span, writer);
     }
 
-    public Memory<DateTimeOffset> Deserialize(in ReadOnlySequence<byte> buffer)
-        => CodecHelpers.ReadRequiredDateTimeOffsetCollection(buffer).AsMemory();
+    public override Memory<DateTimeOffset> Deserialize(in ReadOnlySequence<byte> buffer, ref RpcGeneratedCollectionBudget budget)
+        => CodecHelpers.ReadRequiredDateTimeOffsetCollection(buffer, ref budget).AsMemory();
 }
 
-internal sealed class DateTimeOffsetReadOnlyMemoryCodec : IRpcCodec<ReadOnlyMemory<DateTimeOffset>>
+internal sealed class DateTimeOffsetReadOnlyMemoryCodec : BuiltInCollectionCodec<ReadOnlyMemory<DateTimeOffset>>
 {
     internal static readonly DateTimeOffsetReadOnlyMemoryCodec Instance = new();
 
-    public void Serialize(in ReadOnlyMemory<DateTimeOffset> value, IBufferWriter<byte> writer)
+    public override void Serialize(in ReadOnlyMemory<DateTimeOffset> value, IBufferWriter<byte> writer, ref RpcGeneratedCollectionBudget budget)
     {
+        budget.Charge(value.Length);
         CodecHelpers.WriteInt32(writer, value.Length);
         CodecHelpers.WriteDateTimeOffsetBlitPayload(value.Span, writer);
     }
 
-    public ReadOnlyMemory<DateTimeOffset> Deserialize(in ReadOnlySequence<byte> buffer)
-        => CodecHelpers.ReadRequiredDateTimeOffsetCollection(buffer);
+    public override ReadOnlyMemory<DateTimeOffset> Deserialize(in ReadOnlySequence<byte> buffer, ref RpcGeneratedCollectionBudget budget)
+        => CodecHelpers.ReadRequiredDateTimeOffsetCollection(buffer, ref budget);
 }
 
-internal sealed class DateTimeOffsetImmutableArrayCodec : IRpcCodec<ImmutableArray<DateTimeOffset>>
+internal sealed class DateTimeOffsetImmutableArrayCodec : BuiltInCollectionCodec<ImmutableArray<DateTimeOffset>>
 {
     internal static readonly DateTimeOffsetImmutableArrayCodec Instance = new();
 
-    public void Serialize(in ImmutableArray<DateTimeOffset> value, IBufferWriter<byte> writer)
+    public override void Serialize(in ImmutableArray<DateTimeOffset> value, IBufferWriter<byte> writer, ref RpcGeneratedCollectionBudget budget)
     {
+        budget.Charge(value.IsDefault ? 0 : value.Length);
         CodecHelpers.WriteInt32(writer, value.IsDefault ? -1 : value.Length);
         if (!value.IsDefault)
             CodecHelpers.WriteDateTimeOffsetBlitPayload(value.AsSpan(), writer);
     }
 
-    public ImmutableArray<DateTimeOffset> Deserialize(in ReadOnlySequence<byte> buffer)
+    public override ImmutableArray<DateTimeOffset> Deserialize(in ReadOnlySequence<byte> buffer, ref RpcGeneratedCollectionBudget budget)
     {
-        var array = CodecHelpers.ReadDateTimeOffsetCollection(buffer);
+        var array = CodecHelpers.ReadDateTimeOffsetCollection(buffer, ref budget);
         // This freshly decoded array has no mutable owner outside this call.
         return ImmutableCollectionsMarshal.AsImmutableArray(array);
     }

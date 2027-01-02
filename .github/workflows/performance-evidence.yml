@@ -1,26 +1,76 @@
 name: Performance Matrix Smoke
 
 on:
+  pull_request:
+    types: [ready_for_review]
   workflow_dispatch:
     inputs:
       mode:
         description: Select a performance or transport workload
         type: choice
-        options: [smoke, allocation, tcp-first-call, tcp-mixed, tls13, tls13-bulk, quic, quic-loopback, quic-lanes, quic-controls, quic-windows, quic-compare, quic-mapping, quic-fanout, quic-workers, quic-cohort, quic-dedicated, quic-shards, quic-density, quic-initial, quic-batching]
+        options: [smoke, v5-paired, allocation, tcp-first-call, tcp-mixed, tls13, tls13-bulk, quic, quic-loopback, quic-lanes, quic-controls, quic-windows, quic-compare, quic-mapping, quic-fanout, quic-workers, quic-cohort, quic-dedicated, quic-shards, quic-density, quic-initial, quic-batching]
         default: smoke
         required: true
       repetitions:
-        description: Repetitions (allocation, tcp-first-call and quic-loopback 1, paired TLS 2–5, bulk 2/4, QUIC density/initial/batching 8, shards 4/8, compare/cohort 2/4/6, dedicated 2/4/6/8, mapping/fanout/workers 1/6, lanes 1/2/4/6, controls/windows 1–6, otherwise 1–5)
+        description: Repetitions (v5-paired 5–30, allocation, tcp-first-call and quic-loopback 1, paired TLS 2–5, bulk 2/4, QUIC density/initial/batching 8, shards 4/8, compare/cohort 2/4/6, dedicated 2/4/6/8, mapping/fanout/workers 1/6, lanes 1/2/4/6, controls/windows 1–6, otherwise 1–5)
         required: true
         default: '1'
+      profile:
+        description: v5-paired workload set (full includes 10000 idle sessions and requires sufficient host capacity)
+        type: choice
+        options: [smoke, standard, full]
+        default: standard
       source_sha:
-        description: Allocation source, optional TLS or quic-initial baseline, required quic-compare/cohort/dedicated baseline (full first-parent commit on dev or main)
+        description: For paired TLS and QUIC use the pinned v3.3.0 SHA. For allocation leave empty or use the workflow commit.
         type: string
 
 permissions:
   contents: read
 
 jobs:
+  v5-paired:
+    if: github.event_name == 'pull_request' || inputs.mode == 'v5-paired'
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-dotnet
+      - name: Check baseline and regression controls
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          test -z "$SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -B eng/perf/baseline.py "$GITHUB_SHA"
+          python3 -B -m unittest discover -s eng/tests -p 'test_v5_performance.py'
+      - name: Run interleaved same-host workers and replay the report
+        env:
+          PROFILE: ${{ github.event_name == 'pull_request' && 'smoke' || inputs.profile }}
+          ROUNDS: ${{ github.event_name == 'pull_request' && '5' || inputs.repetitions }}
+        run: |
+          root=artifacts/performance/v5
+          status=0
+          python3 -B eng/perf/v5/compare.py run --profile "$PROFILE" --rounds "$ROUNDS" --output "$root" || status=$?
+          if [[ "$status" != 0 && "$status" != 2 ]]; then exit "$status"; fi
+          replay=0
+          python3 -B eng/perf/v5/compare.py check --output "$root" || replay=$?
+          if [[ "$status" == 2 && "$replay" == 2 && "$PROFILE" == smoke && -f "$root/summary.json" ]]; then
+            echo "::warning::Smoke samples crossed the review threshold. Repeat with the standard profile."
+          else
+            test "$status" = 0 && test "$replay" = 0
+          fi
+      - name: Retain raw observations even when a workload failed
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sharplink-v5-paired-${{ github.sha }}-${{ github.run_attempt }}
+          path: artifacts/performance/v5
+          if-no-files-found: error
+          retention-days: 30
+
   quic-loopback:
     if: inputs.mode == 'quic-loopback'
     runs-on: ${{ matrix.os }}
@@ -91,7 +141,7 @@ jobs:
           test "$REPETITIONS" = 1
           test -z "$SOURCE_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          git rev-parse --verify 'refs/tags/v3.3.0^{commit}'
+          python3 -B eng/perf/baseline.py "$GITHUB_SHA"
 
       - name: Setup .NET CI environment
         uses: ./.github/actions/setup-dotnet
@@ -112,7 +162,7 @@ jobs:
           retention-days: 30
 
   performance-smoke:
-    if: inputs.mode != 'quic-loopback' && inputs.mode != 'tcp-first-call'
+    if: github.event_name == 'workflow_dispatch' && inputs.mode != 'quic-loopback' && inputs.mode != 'tcp-first-call' && inputs.mode != 'v5-paired'
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.mode == 'allocation' && 95 || 45 }}
     env:
@@ -135,7 +185,11 @@ jobs:
           if [[ -n "$SOURCE_SHA" ]]; then
             [[ "$MODE" == allocation || "$MODE" == tls13 || "$MODE" == tls13-bulk || "$MODE" == quic-compare || "$MODE" == quic-cohort || "$MODE" == quic-dedicated || "$MODE" == quic-initial ]]
             [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
-            git rev-list --first-parent refs/remotes/origin/dev refs/remotes/origin/main | grep -Fx "$SOURCE_SHA"
+            if [[ "$MODE" == allocation ]]; then
+              test "$SOURCE_SHA" = "$GITHUB_SHA"
+            else
+              test "$SOURCE_SHA" = "$(python3 -B eng/perf/baseline.py "$GITHUB_SHA")"
+            fi
           fi
           if [[ "$MODE" == allocation ]]; then
             test "$SHARPLINK_MATRIX_REPETITIONS" = 1

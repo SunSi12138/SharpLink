@@ -11,6 +11,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\SharpLink.ReferenceRooting.PackageServices\SharpLink.ReferenceRooting.PackageServices.csproj" />
-    <PackageReference Include="SharpLink.Server" Version="$(SharpLinkPackageVersion)" />
+    <PackageReference Include="SharpLink.Core" Version="$(SharpLinkPackageVersion)" />
   </ItemGroup>
 </Project>

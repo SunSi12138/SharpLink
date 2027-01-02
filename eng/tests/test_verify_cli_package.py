@@ -1,10 +1,13 @@
-"""Offline ZIP-only tests for the SharpLink dotnet tool release gate. No .NET invocation."""
+"""Offline archive and stream evidence checks for the CLI gate. No .NET invocation."""
 
 import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import shlex
+import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
@@ -96,6 +99,28 @@ class CliPackageTests(unittest.TestCase):
                 if not omit_analyzer:
                     files[prefix + "SharpLink.Generator.dll"] = "generator"
             zip_files(self.libraries / f"{name}.{VERSION}.nupkg", files)
+
+    def test_unified_package_and_server_assembly_versions_are_checked_separately(self):
+        version = "5.0.0-rc.1"
+        self.path = self.directory / f"{TOOL}.{version}.nupkg"
+        self.files[f"{TOOL}.nuspec"] = metadata(TOOL, version=version)
+        self.assets = {key.replace(VERSION, version): value for key, value in self.assets.items()}
+        self.assets[f"SharpLink.Core/{version}"] = {}
+        self.assets[f"SharpLink.Sdk/{version}"] = {"runtime": {"SharpLink.Sdk.dll": {}}}
+        for name in ("SharpLink.Sdk", "SharpLink.Server"):
+            self.files[PREFIX + name + ".dll"] = name
+        self.assets["SharpLink.Server/5.0.0.0"] = {"runtime": {"SharpLink.Server.dll": {}}}
+        self.flush()
+        VERIFY.verify_package(self.path, version, COMMIT)
+        for original, invalid in (("SharpLink.Server/5.0.0.0", "SharpLink.Server/5.0.0.1"),
+                                  (f"SharpLink.Core/{version}", "SharpLink.Core/5.0.0.0"),
+                                  (f"SharpLink.Sdk/{version}", "SharpLink.Sdk/5.0.0.0")):
+            with self.subTest(invalid=invalid):
+                self.assets[invalid] = self.assets.pop(original)
+                self.flush()
+                with self.assertRaisesRegex(ValueError, "runtime identity"):
+                    VERIFY.verify_package(self.path, version, COMMIT)
+                self.assets[original] = self.assets.pop(invalid)
 
     def test_packed_readmes_preserve_code_and_resolve_release_links(self):
         (self.root / "samples").mkdir()
@@ -218,6 +243,68 @@ class CliPackageTests(unittest.TestCase):
         self.assertEqual([item.get("value") for item in sources], [str(self.root / "feed")])
         self.assertEqual(env["NUGET_PACKAGES"], str(self.root / "packages"))
         self.assertNotIn("NUGET_FALLBACK_PACKAGES", env)
+
+
+class CliStreamEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        sample = VERIFY.ROOT / "samples/SchemaModes/run.py"
+        spec = importlib.util.spec_from_file_location("schema_modes", sample)
+        modes = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(modes)
+        self.modes = modes
+
+    def test_action_installs_one_candidate_in_two_clean_sample_environments(self):
+        action = (VERIFY.ROOT / ".github/actions/verify-cli/action.yml").read_text()
+        self.assertEqual(action.count("dotnet pack "), 1)
+        self.assertEqual(action.count("samples/SchemaModes/run.py"), 1)
+        before, loop = action.split("for framework in net10.0 net11.0; do")
+        command, after = loop.split("done")
+        self.assertIn("set -euo pipefail", before)
+        self.assertIn("sha256sum artifacts/cli/SharpLink.Cli.*.nupkg", before)
+        self.assertIn('echo "sha256=$digest" >> "$GITHUB_OUTPUT"', after)
+        args = shlex.split(command.replace("\\\n", " "))
+        self.assertEqual(args[:3], ["python3", "-B", "samples/SchemaModes/run.py"])
+        workspaces = []
+        digest = "e" * 64
+
+        def observe(work, options):
+            self.assertEqual(options.framework, framework)
+            self.assertEqual(options.libraries, Path("artifacts/nuget"))
+            self.assertEqual(options.tools, Path("artifacts/cli"))
+            self.assertEqual(options.sha256, digest)
+            self.assertFalse(any(work.iterdir()))
+            env = self.modes.isolate(work)
+            self.assertEqual(Path(env["NUGET_PACKAGES"]), work / "packages")
+            workspaces.append(work)
+
+        with patch.object(self.modes, "exercise", observe):
+            for framework in ("net10.0", "net11.0"):
+                argv = [{"$framework": framework, "$digest": digest}.get(arg, arg) for arg in args[2:]]
+                with patch.object(sys, "argv", argv):
+                    self.modes.main()
+        self.assertEqual(len(workspaces), 2)
+        self.assertNotEqual(*workspaces)
+        self.assertFalse(any(work.exists() for work in workspaces))
+
+    def test_rejects_wrong_prefix_terminal_or_producer_exits(self):
+        prefix = '{"type":"item","seq":0,"data":19}\n{"type":"item","seq":1,"data":17}\n'
+        terminal = '{"type":"terminal","count":2,"status":"cancelled"}\n'
+        output = prefix + terminal
+        uploads = ("Upload slot 1 exited count=1 status=cancelled\n"
+                   "Upload slot 0 exited count=1 status=cancelled\n")
+
+        def check(stdout, stderr):
+            self.modes.check_stream(SimpleNamespace(stdout=stdout, stderr=stderr), [19, 17], "cancelled")
+
+        check(output, uploads)
+        for stdout in (prefix, output + terminal, terminal + prefix, output.replace("19", "20"),
+                       output.replace('"count":2', '"count":1'), output.replace("cancelled", "ok")):
+            with self.subTest(stdout=stdout), self.assertRaises(ValueError):
+                check(stdout, uploads)
+        for stderr in ("", uploads + uploads, uploads.replace("slot 0", "slot 1"),
+                       uploads.replace("count=1", "count=2"), uploads.replace("cancelled", "completed")):
+            with self.subTest(stderr=stderr), self.assertRaises(ValueError):
+                check(output, stderr)
 
 
 if __name__ == "__main__":

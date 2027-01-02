@@ -15,6 +15,11 @@ on:
         type: boolean
         required: false
         default: false
+      release_node_soak_1h:
+        description: Also run one continuous 60-minute Node process on a dedicated Linux runner on protected main
+        type: boolean
+        required: false
+        default: false
       release_soak_1h:
         description: Extend TCP, SharedMemory and dynamic ABI soaks to one hour (requires release_soak)
         type: boolean
@@ -98,22 +103,91 @@ jobs:
         if: runner.os == 'Linux'
         run: ./eng/verify-generated-assembly-dependencies.sh
 
+      - name: Discover all Release tests in the built assemblies
+        id: discovery
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -B eng/release_tests.py discover artifacts/test-results
+
       - name: Unit Tests
-        run: dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release --no-build
+        run: >-
+          dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release --no-build
+          --results-directory "${{ github.workspace }}/artifacts/test-results/unit"
 
       - name: Generator Tests
-        run: dotnet test --project test/SharpLink.Generator.Tests/SharpLink.Generator.Tests.csproj -c Release --no-build
+        if: "!cancelled() && steps.discovery.outcome == 'success'"
+        run: >-
+          dotnet test --project test/SharpLink.Generator.Tests/SharpLink.Generator.Tests.csproj -c Release --no-build
+          --results-directory "${{ github.workspace }}/artifacts/test-results/generator"
 
       - name: Load Test Tests
-        run: dotnet test --project test/SharpLink.LoadTest.Tests/SharpLink.LoadTest.Tests.csproj -c Release --no-build
+        if: "!cancelled() && steps.discovery.outcome == 'success'"
+        run: >-
+          dotnet test --project test/SharpLink.LoadTest.Tests/SharpLink.LoadTest.Tests.csproj -c Release --no-build
+          --results-directory "${{ github.workspace }}/artifacts/test-results/load"
+
+      - name: Stream Load Test Tests
+        if: "!cancelled() && steps.discovery.outcome == 'success'"
+        run: >-
+          dotnet test --project test/SharpLink.StreamLoadTest.Tests/SharpLink.StreamLoadTest.Tests.csproj -c Release --no-build
+          --results-directory "${{ github.workspace }}/artifacts/test-results/stream-load"
 
       - name: Integration Tests
+        if: "!cancelled() && steps.discovery.outcome == 'success'"
+        env:
+          SHARPLINK_PORTABLE_PYTHON: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
+        # TUnit's timeout caps the entire serial session, not each test.
         run: >-
           dotnet run -c Release --no-build
           --project test/SharpLink.IntegrationTests
           --
           --maximum-parallel-tests 1
           --timeout 360s
+          --results-directory "${{ github.workspace }}/artifacts/test-results/integration-${{ runner.os }}"
+
+      - name: Replay integration tests with system timers
+        if: "!cancelled() && steps.discovery.outcome == 'success'"
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -B eng/release_tests.py timers artifacts/test-results/timer-control
+
+      - name: Reconcile native TUnit executions and reviewed discovery
+        if: "!cancelled() && steps.discovery.outcome == 'success'"
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -B eng/release_tests.py check artifacts/test-results
+
+      - name: Run isolated Release probes
+        if: "!cancelled() && steps.discovery.outcome == 'success' && runner.os == 'Linux'"
+        run: python3 -B eng/release_isolated.py artifacts/isolated artifacts/test-results
+
+      - name: Preserve isolated probe results
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tunit-isolated-Linux-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            artifacts/isolated/**/*.json
+            artifacts/isolated/**/*.log
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Measure node telemetry on Linux
+        if: runner.os == 'Linux'
+        run: bash eng/perf/v5/telemetry/run.sh artifacts/telemetry
+
+      - name: Preserve the raw observer measurements and replay
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: telemetry-Linux-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/telemetry/*.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Preserve test discovery and raw results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tunit-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            artifacts/test-results/**/*.json
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Pack
         run: dotnet pack Sharplink.slnx --no-build --no-restore -c Release -o artifacts/nuget -v minimal
@@ -224,10 +298,14 @@ jobs:
           --project test/SharpLink.ChaosTests
           --
           --duration-seconds 7200
+          --require-full-workload true
           --transport sharedmemory
           --concurrency 32
           --restart-interval-seconds 30
           --json-output artifacts/chaos/nightly-2h.json
+
+      - name: Reconcile retained bytes with each full GC
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -B eng/check_chaos_memory.py artifacts/chaos/nightly-2h.json
 
       - name: Upload Chaos Report
         if: always()
@@ -262,7 +340,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: generated-abi-dynamic-module-soak
+          name: generated-abi-dynamic-module-soak-${{ github.run_id }}-${{ github.run_attempt }}
           path: artifacts/p3-generated-abi/dynamic-module-soak
           if-no-files-found: warn
           retention-days: 14
@@ -295,7 +373,31 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-soak-${{ env.SHARPLINK_SOAK_DURATION }}-${{ matrix.transport }}-${{ github.sha }}
+          name: release-soak-${{ env.SHARPLINK_SOAK_DURATION }}-${{ matrix.transport }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: artifacts/chaos
+          if-no-files-found: error
+          retention-days: 30
+
+  node-1h:
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.release_node_soak_1h &&
+      github.repository == 'SunSi12138/SharpLink' && github.ref == 'refs/heads/main' &&
+      github.ref_protected && github.workflow_sha == github.sha
+    runs-on: [self-hosted, linux, sharplink-release-soak]
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-dotnet
+      - name: Run a single process across one hour of plugin and session rotation
+        run: dotnet run -c Release --project eng/soak -- 3600 artifacts/node-1h
+      - name: Verify all checkpoints before accepting the long-running job
+        run: python3 -B eng/release_promotion.py check-soak --root artifacts/node-1h
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: node-1h-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/node-1h
           if-no-files-found: error
           retention-days: 30

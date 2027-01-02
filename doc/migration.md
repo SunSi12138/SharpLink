@@ -1,5 +1,13 @@
 # SharpLink 迁移指南
 
+## 从 4.x 升级到 5.0
+
+1. 删除应用项目中的 `SharpLink.Client`、`SharpLink.Server` 包引用，改用 `SharpLink.Core` 5.0.0。两个实现程序集随同一应用包分发。纯契约项目继续只安装同版 `SharpLink.Sdk`。选择性加入 Hosting、Schema、Emit、JSON-RPC 或 QUIC。
+2. 清理旧的生成输出，以 Generated API 7 重新编译全部契约、服务、动态模块和宿主。核对[候选 API 变更清单](../eng/public-api/4.1.0-to-5.0.0.removals.json)。
+3. 按[快速开始](getting-started.md)创建 `SharpLinkNode`，为每个端点配置身份策略。调用 `CreateServiceAsync` 显式发布实例，保留句柄，用会话代理访问远端。发现还需显式开放 `AllowDiscovery`。
+4. 使用新端口和独立路由发布 Protocol v4 节点。验证业务调用、流、认证和排空后再迁移流量。4.x 端点和生成物不能加入 5.0 节点。回退时按归档摘要恢复整套应用、契约、插件和配置。重新建立连接并核对认证主体、租户和新会话，再切回流量并排空退出另一组。参见[独立端点与整组回退演练](../eng/rollout/README.md)。
+5. 使用 `await session.InitiateGoAwayAsync(ct)` 排空节点会话。[Protocol v4](rfc/5.0/RFC-507-wire.md) 的两个方向各自从 1 编号，`GoAway` 只携带本方向最后接收的请求编号。删除自定义关闭原因和消息参数。通过共享的 `IPeerSession` 接口调用节点时保留默认原因和空值消息，否则节点拒绝启动排空。传入已取消的令牌不会启动排空。排空开始后取消令牌只会结束当前等待，再次调用可继续等待。
+
 ## 从 4.0 升级到 4.1
 
 **4.x 的兼容基线是 4.1.0。** 4.0 不在后续版本的兼容承诺内。以下混跑说明只适用于已发布的 4.0.0 与 4.1.0 之间的过渡。

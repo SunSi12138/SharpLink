@@ -23,8 +23,8 @@ DEPS = {"3.0.0": "11.0.0", "2.0.3": "10.0.12", "3.1.0": "11.0.1", "3.2.0": "11.0
 def package(name, version, commit=COMMIT, dependency="Microsoft.Example"):
     buffer = io.BytesIO()
     deps = ""
-    if version in DEPS:
-        source = "candidate" if version == "4.1.0" and commit == COMMIT else version
+    if version in DEPS or version == "5.0.0":
+        source = "candidate" if version == "5.0.0" else version
         deps = (f'<dependencies><group targetFramework="net10.0">'
                 f'<dependency id="{dependency}" version="{DEPS[source]}"/></group>'
                 '<group targetFramework="net11.0"><dependency id="Other.Target" version="1.0.0"/>'
@@ -46,9 +46,9 @@ class ReleaseBoundaryTests(unittest.TestCase):
         eng.mkdir()
         (self.root / "global.json").write_text("{}", encoding="utf-8")
         (self.root / "Directory.Build.props").write_text(
-            "<Project><VersionPrefix>4.1.0</VersionPrefix></Project>", encoding="utf-8")
+            "<Project><VersionPrefix>5.0.0</VersionPrefix></Project>", encoding="utf-8")
         (eng / "release-versions.json").write_text(json.dumps({
-            "release": "4.1.0", "publishedBaseline": {"version": "4.1.0", "commit": pairs["PUBLISHED"]["4.1.0"]}
+            "release": "5.0.0", "publishedBaseline": {"version": "4.1.0", "commit": pairs["PUBLISHED"]["4.1.0"]}
         }), encoding="utf-8")
         self.hashes = eng / "package-hashes"
         self.hashes.mkdir()
@@ -62,10 +62,10 @@ class ReleaseBoundaryTests(unittest.TestCase):
                 hashes.append(f"{hashlib.sha256(data).hexdigest()}  {filename}\n")
             (self.hashes / f"{version}.sha256").write_text("".join(hashes), encoding="utf-8")
         hashes = []
-        for name in pairs["smoke"]["PACKAGES"]:
+        for name in pairs["smoke"]["packages_for_version"]("5.0.0"):
             for suffix in ("nupkg", "snupkg"):
-                filename = f"{name}.4.1.0.{suffix}"
-                data = package(name, "4.1.0")
+                filename = f"{name}.5.0.0.{suffix}"
+                data = package(name, "5.0.0")
                 (self.candidate / filename).write_bytes(data)
                 hashes.append(f"{hashlib.sha256(data).hexdigest()}  {filename}\n")
         self.pins = self.candidate / "SHA256SUMS"
@@ -129,7 +129,7 @@ class ReleaseBoundaryTests(unittest.TestCase):
 
         def build(folder, feed, version, manifest, deps, *, host=False):
             folder.mkdir()
-            for package in pairs["CORE"]:
+            for package in pairs["core_for"](version):
                 name = f"{package}.{version}.nupkg"
                 self.assertEqual(pairs["digest"](feed / name).hex(), manifest[name]["sha256"])
             builds[folder] = (feed, version, host)
@@ -142,21 +142,21 @@ class ReleaseBoundaryTests(unittest.TestCase):
             pairs["main"]()
         exercise.assert_called_once()
         current, host, peers, candidate = exercise.call_args.args
-        self.assertEqual(candidate, "4.1.0")
+        self.assertEqual(candidate, "5.0.0")
         self.assertEqual(set(peers), set(pairs["PUBLISHED"]))
         self.assertEqual(len({current, host, *peers.values()}), 8)
         self.assertEqual(builds[current], (self.candidate, candidate, False))
         self.assertEqual(builds[host], (self.candidate, candidate, True))
         baseline = command[command.index("--baseline") + 1]
         self.assertNotEqual(baseline, self.candidate)
-        self.assertEqual(builds[peers[candidate]], (baseline, candidate, False))
+        self.assertEqual(builds[peers["4.1.0"]], (baseline, "4.1.0", False))
         unsigned = self.args.unsigned_candidate
         signed = [c.args[0] for c in signatures.call_args_list]
         expected = [command[command.index(key) + 1] for key in ("--baseline", "--v33", "--v32", "--previous", "--compatible", "--legacy")]
         self.assertEqual(signed, expected if unsigned else [self.candidate, *expected])
         label = "PRECHECK (unsigned candidate)" if unsigned else "Signed-package boundary"
-        log.assert_any_call(f"{label}: candidate 4.1.0 self-pair passed")
-        log.assert_any_call(f"{label}: published 4.1.0 self-pair passed, both mixed directions and generated ABI accepted")
+        log.assert_any_call(f"{label}: candidate 5.0.0 self-pair passed")
+        log.assert_any_call(f"{label}: published 4.1.0 self-pair passed, both mixed directions and generated ABI rejected")
         for version in ("3.3.0", "3.2.0", "3.1.0", "3.0.0", "2.0.3"):
             log.assert_any_call(f"{label}: published {version} self-pair passed, both mixed directions and generated ABI rejected")
 
@@ -186,20 +186,20 @@ class ReleaseBoundaryTests(unittest.TestCase):
         self.download.assert_not_called()
         self.run.assert_not_called()
 
-    def test_signed_baseline_cannot_replace_a_same_version_candidate_package(self):
-        filename = "SharpLink.Client.4.1.0.nupkg"
+    def test_published_assembly_cannot_replace_a_candidate_package(self):
+        filename = "SharpLink.Runtime.4.1.0.nupkg"
         url = next(url for url in self.published if url.endswith("/" + filename.lower()))
-        (self.candidate / filename).write_bytes(self.published[url])
-        with self.assertRaisesRegex(ValueError, "nuspec repository commit"):
+        (self.candidate / "SharpLink.Runtime.5.0.0.nupkg").write_bytes(self.published[url])
+        with self.assertRaisesRegex(ValueError, "nuspec|version"):
             boundary["verify"](self.args)
         self.download.assert_not_called()
         self.run.assert_not_called()
 
     def test_candidate_cannot_replace_the_signed_baseline_even_with_matching_hashes(self):
-        filename = "SharpLink.Client.4.1.0.nupkg"
+        filename = "SharpLink.Runtime.4.1.0.nupkg"
         url = next(url for url in self.published if url.endswith("/" + filename.lower()))
         original = hashlib.sha256(self.published[url]).hexdigest()
-        changed = (self.candidate / filename).read_bytes()
+        changed = (self.candidate / "SharpLink.Runtime.5.0.0.nupkg").read_bytes()
         self.published[url] = changed
         pins = self.hashes / "4.1.0.sha256"
         pins.write_text(pins.read_text().replace(original, hashlib.sha256(changed).hexdigest()), encoding="utf-8")

@@ -80,7 +80,14 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         using var second = new CanarySchemaAssembly("SharpLink.CanarySchemaV2");
         var old = first.Manifest.Contracts.Single(c => c.ContractType.Name == contract);
         var next = second.Manifest.Contracts.Single(c => c.ContractId == old.ContractId);
-        Ensure(ServiceRegistration.PreservesMethods(old, next), "native signatures alone allow this evolution");
+        var before = old.Methods.Single();
+        var after = next.Methods.Single(m => m.MethodId == before.MethodId);
+        Ensure(before.SignatureHash != after.SignatureHash,
+            $"The discovery projection must retain each nullability edge: {contract}");
+        // Nested element checks now run in generated CLR codecs as well. A
+        // change to the tag list must fail even before inspecting discovery.
+        Ensure(ServiceRegistration.PreservesMethods(old, next) == (contract != "ITags"),
+            $"Only the tag list changes the native codec policy: {contract}");
         await using var provider = new ServiceCollection().AddSingleton(TimeProvider.System).BuildServiceProvider();
         await using var a = (SharpLinkServer)NewSchemaEvolutionServer(provider).Build();
         await using var b = (SharpLinkServer)NewSchemaEvolutionServer(provider).Build();
@@ -88,6 +95,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             "independent generated services");
         var primary = ServerRegistryTestAccessor.Services(a)[old.ContractId];
         var candidate = ServerRegistryTestAccessor.Services(b)[old.ContractId];
+        Ensure(candidate.PreservesSchemaOf(primary) == compatible,
+            $"Check the projection independently of native rejection: {contract}");
         Ensure(candidate.PreserveMethodsOf(primary) == compatible,
             $"R1 requests must be accepted by R2, and R2 results must be readable by R1: {contract}");
     }

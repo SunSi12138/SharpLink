@@ -157,10 +157,12 @@ internal sealed class ReadOwnershipPipeReader(PipeReader inner) : PipeReader
     private readonly Lock _gate = new();
     private TaskCompletionSource? _readReleased;
     private Task? _completionTask;
-    private bool _readActive;
-    private int _completionRequested;
+    // A normal read owns the reader from before the inner read through
+    // AdvanceTo (or a read failure). Only shutdown needs the gate.
+    private const int Idle = 0, Reading = 1, Completing = 2;
+    private int _state;
 
-    internal bool CompletionRequested => Volatile.Read(ref _completionRequested) != 0;
+    internal bool CompletionRequested => Volatile.Read(ref _state) == Completing;
 
     public override void AdvanceTo(SequencePosition consumed)
         => AdvanceTo(consumed, consumed);
@@ -177,7 +179,16 @@ internal sealed class ReadOwnershipPipeReader(PipeReader inner) : PipeReader
         }
     }
 
-    public override void CancelPendingRead() => inner.CancelPendingRead();
+    // Once any direct cancellation has been requested, always give the
+    // underlying reader the next opportunity to report it between frames.
+    private int _interrupted;
+    internal bool CanBatch => Volatile.Read(ref _interrupted) == 0 && !CompletionRequested;
+
+    public override void CancelPendingRead()
+    {
+        Volatile.Write(ref _interrupted, 1);
+        inner.CancelPendingRead();
+    }
 
     public override void Complete(Exception? exception = null)
         => _ = CompleteAsync(exception);
@@ -189,9 +200,11 @@ internal sealed class ReadOwnershipPipeReader(PipeReader inner) : PipeReader
             if (_completionTask is not null)
                 return new ValueTask(_completionTask);
 
-            Volatile.Write(ref _completionRequested, 1);
             Task? release = null;
-            if (_readActive)
+            // Seal admission and observe any outstanding owner atomically.
+            // An owner racing this exchange joins the gate below before
+            // signaling, so it cannot miss publication of _readReleased.
+            if (Interlocked.Exchange(ref _state, Completing) == Reading)
             {
                 _readReleased = new TaskCompletionSource(
                     TaskCreationOptions.RunContinuationsAsynchronously);
@@ -250,26 +263,21 @@ internal sealed class ReadOwnershipPipeReader(PipeReader inner) : PipeReader
     }
 
     private bool TryAcquireRead()
-    {
-        lock (_gate)
+        => Interlocked.CompareExchange(ref _state, Reading, Idle) switch
         {
-            if (_completionTask is not null)
-                return false;
-            if (_readActive)
-                throw new InvalidOperationException("Concurrent PipeReader reads are not supported.");
-            _readActive = true;
-            return true;
-        }
-    }
+            Idle => true,
+            Completing => false,
+            _ => throw new InvalidOperationException("Concurrent PipeReader reads are not supported.")
+        };
 
     private void ReleaseRead()
     {
+        if (Interlocked.CompareExchange(ref _state, Idle, Reading) != Completing)
+            return;
+
         TaskCompletionSource? released;
         lock (_gate)
         {
-            if (!_readActive)
-                return;
-            _readActive = false;
             released = _readReleased;
             _readReleased = null;
         }

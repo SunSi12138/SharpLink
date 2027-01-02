@@ -6,7 +6,7 @@ import sys
 from contextlib import closing
 
 from receipts import check_receipts, check_review
-from rpc import RpcClient, RpcError
+from rpc import RpcClient, RpcError, decode_message
 
 LIMIT = 1024 * 1024
 
@@ -17,8 +17,12 @@ class Stdio:
         self.writer = process.stdin
         self.framed = framed
 
+    @staticmethod
+    def encode_json(value):
+        return json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+
     def send(self, message):
-        data = json.dumps(message, ensure_ascii=False).encode("utf-8")
+        data = self.encode_json(message)
         if self.framed:
             self.writer.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii"))
         self.writer.write(data if self.framed else data + b"\n")
@@ -39,12 +43,40 @@ class Stdio:
             data = self.reader.readline(LIMIT + 1)
             if not data.endswith(b"\n"):
                 raise EOFError("Expected a complete NDJSON message")
-        return json.loads(data.decode("utf-8"))
+        return decode_message(data)
+
+
+def check_interleaved_duplex(peer):
+    def check_active(count):
+        if len(peer.streams) != count or len(peer.pending) != count:
+            raise RuntimeError(f"Expected {count} active streams, got {len(peer.streams)} streams and "
+                               f"{len(peer.pending)} pending calls")
+
+    method = "IMath.Subtract"
+    first = peer.stream(method, {}, {"x": [12, 23], "y": [2, 3]})
+    second = peer.stream(method, {}, {"y": [3, 2, 1], "x": [10, 8, 6]})
+    if next(first) != 10 or next(second) != 7:
+        raise RuntimeError("Unexpected first differences")
+    check_active(2)
+    if list(first) != [20]:
+        raise RuntimeError("Unexpected first stream tail")
+    check_active(1)
+    # Reuse the completed call's slot while the second consumer withholds credit.
+    third = peer.stream(method, {}, {"x": [5, 8, 11], "y": [8, 12, 16]})
+    if next(third) != -3:
+        raise RuntimeError("Unexpected replacement stream")
+    check_active(2)
+    second.close()  # Wait for cancellation before checking the surviving stream.
+    check_active(1)
+    if list(third) != [-4, -5]:
+        raise RuntimeError("Cancellation disrupted the replacement stream")
+    check_active(0)
 
 
 def exercise(peer):
     check_receipts(peer.call)
     check_review(peer)
+    check_interleaved_duplex(peer)
     peer.on("Client.Discount", lambda p: p["subtotal"] // 2)
     if peer.call("IQuotes.DiscountAsync", [750]) != 375:
         raise RuntimeError("Unexpected callback result")

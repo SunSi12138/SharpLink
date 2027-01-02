@@ -1,0 +1,56 @@
+namespace SharpLink.Hosting
+{
+    public static class HostExtensions
+    {
+        public static Microsoft.Extensions.DependencyInjection.IServiceCollection AddSharpLink(this Microsoft.Extensions.DependencyInjection.IServiceCollection services, System.Action<SharpLink.Runtime.SharpLinkRuntimeContextBuilder>? configure = null) { }
+        public static Microsoft.Extensions.DependencyInjection.IServiceCollection AddSharpLinkNode(this Microsoft.Extensions.DependencyInjection.IServiceCollection services, string name, System.Action<SharpLink.SharpLinkNodeBuilder> configure) { }
+        public static Microsoft.Extensions.DependencyInjection.IServiceCollection AddSharpLinkProbeHealthCheck<TContract>(this Microsoft.Extensions.DependencyInjection.IServiceCollection services, string name, string checkName, string target, System.TimeSpan timeout, System.Func<TContract, System.Threading.CancellationToken, System.Threading.Tasks.ValueTask<bool>> probe, [System.Runtime.CompilerServices.TupleElementNames(new string[] {
+                "Endpoint",
+                "Contract"})] System.Collections.Generic.IReadOnlyList<System.ValueTuple<string, System.Type?>>? local = null)
+            where TContract :  class, SharpLink.Sdk.IService { }
+        public static Microsoft.Extensions.DependencyInjection.IServiceCollection AddSharpLinkReadinessCheck(this Microsoft.Extensions.DependencyInjection.IServiceCollection services, string name, string checkName, [System.Runtime.CompilerServices.TupleElementNames(new string[] {
+                "Endpoint",
+                "Contract"})] System.Collections.Generic.IReadOnlyList<System.ValueTuple<string, System.Type?>>? local = null, string? target = null) { }
+        public static Microsoft.Extensions.DependencyInjection.IServiceCollection AddSharpLinkService<TContract, [System.Diagnostics.CodeAnalysis.DynamicallyAccessedMembers(System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes.PublicConstructors)]  TImplementation>(this Microsoft.Extensions.DependencyInjection.IServiceCollection services, string name, SharpLink.Expose expose, SharpLink.RpcLifetime lifetime = 0)
+            where TContract :  class, SharpLink.Sdk.IService
+            where TImplementation :  class, TContract { }
+        public static Microsoft.Extensions.DependencyInjection.IServiceCollection AddSharpLinkTargetHealthCheck(this Microsoft.Extensions.DependencyInjection.IServiceCollection services, string name, string target) { }
+        extension(Microsoft.Extensions.DependencyInjection.IServiceCollection services)
+        {
+            public SharpLink.Server.SharpLinkServerBuilder AddSharpLinkServer(System.Action<SharpLink.Server.SharpLinkServerBuilder>? configure = null) { }
+            public SharpLink.Client.SharpLinkClientBuilder AddSharpLinkClient(System.Action<SharpLink.Client.SharpLinkClientBuilder>? configure = null) { }
+            public SharpLink.Client.SharpLinkMultiClusterClientBuilder AddSharpLinkMultiClusterClient(System.Action<SharpLink.Client.SharpLinkMultiClusterClientBuilder>? configure = null) { }
+        }
+    }
+    public interface IAnonymousPipeAllocatorAccessor
+    {
+        SharpLink.Runtime.IAnonymousPipeAllocator? AnonymousPipeAllocator { get; }
+    }
+    public interface ISharpLinkClientAccessor
+    {
+        System.Threading.Tasks.ValueTask<SharpLink.Abstractions.ISharpLinkClient> GetClientAsync(System.Threading.CancellationToken cancellationToken = default);
+    }
+    public interface ISharpLinkMultiClusterClientAccessor
+    {
+        System.Threading.Tasks.ValueTask<SharpLink.Abstractions.ISharpLinkMultiClusterClient> GetClientAsync(System.Threading.CancellationToken cancellationToken = default);
+    }
+    public interface ISharpLinkNodeAccessor
+    {
+        SharpLink.SharpLinkNode GetNode(string name);
+        bool TryGetNode(string name, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out SharpLink.SharpLinkNode? node);
+    }
+    public interface ISharpLinkServerReadiness
+    {
+        SharpLink.Abstractions.SharpLinkHealthStatus Status { get; }
+    }
+    public sealed class SharpLinkRemoteHealthCheck : Microsoft.Extensions.Diagnostics.HealthChecks.IHealthCheck
+    {
+        public SharpLinkRemoteHealthCheck(SharpLink.Hosting.ISharpLinkClientAccessor clientAccessor) { }
+        public System.Threading.Tasks.Task<Microsoft.Extensions.Diagnostics.HealthChecks.HealthCheckResult> CheckHealthAsync(Microsoft.Extensions.Diagnostics.HealthChecks.HealthCheckContext context, System.Threading.CancellationToken cancellationToken = default) { }
+    }
+    public sealed class SharpLinkServerHealthCheck : Microsoft.Extensions.Diagnostics.HealthChecks.IHealthCheck
+    {
+        public SharpLinkServerHealthCheck(SharpLink.Hosting.ISharpLinkServerReadiness readiness) { }
+        public System.Threading.Tasks.Task<Microsoft.Extensions.Diagnostics.HealthChecks.HealthCheckResult> CheckHealthAsync(Microsoft.Extensions.Diagnostics.HealthChecks.HealthCheckContext context, System.Threading.CancellationToken cancellationToken = default) { }
+    }
+}

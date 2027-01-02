@@ -11,8 +11,8 @@ public class SharpLinkClientBuilderTests
     [Test]
     public async Task StaticClientSnapshotShouldRejectIncompatibleManifestVersions()
     {
-        Ensure(SharpLinkGeneratedManifestVersions.Api == 6,
-            "this runtime must require the 4.0 manifest API 6");
+        Ensure(SharpLinkGeneratedManifestVersions.Api == 7 && SharpLinkGeneratedManifestVersions.Protocol == 4,
+            "this runtime must require the 5.0 manifest API 7 and Protocol 4");
         await EnsureThrows<InvalidOperationException>(() =>
         {
             SharpLinkClient.ValidateStaticManifestCompatibility(new IncompatibleManifest());

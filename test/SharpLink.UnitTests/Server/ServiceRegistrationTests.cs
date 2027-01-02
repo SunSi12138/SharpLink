@@ -15,6 +15,29 @@ namespace SharpLink.UnitTests.Server;
 public partial class ServiceRegistrationTests
 {
     [Test]
+    public async Task StandaloneScopesAreIndependentAndCannotSatisfyUnregisteredDependencies()
+    {
+        await using var provider = new StandaloneServiceScope();
+        var factory = provider.GetRequiredService<IServiceScopeFactory>();
+        var availability = provider.GetRequiredService<IServiceProviderIsService>();
+        Ensure(!availability.IsService(typeof(TimeProvider)) && provider.GetService<TimeProvider>() == null,
+            "The standalone builder must reject missing constructor dependencies.");
+        using var first = factory.CreateScope();
+        using var second = factory.CreateScope();
+        Ensure(!ReferenceEquals(first.ServiceProvider, second.ServiceProvider) &&
+            !ReferenceEquals(first.ServiceProvider, provider), "Each activation requires a distinct scope.");
+        first.Dispose();
+        try
+        {
+            _ = first.ServiceProvider.GetService<IServiceProvider>();
+            throw new InvalidOperationException("Disposed scope was still usable.");
+        }
+        catch (ObjectDisposedException) { }
+        Ensure(ReferenceEquals(second.ServiceProvider.GetRequiredService<IServiceProvider>(), second.ServiceProvider),
+            "Closing one scope must leave sibling activations intact.");
+    }
+
+    [Test]
     public async Task ScopedRegistrationsShouldNotAllocateSingletonGates()
     {
         using var provider = new ServiceCollection().BuildServiceProvider();
@@ -582,7 +605,7 @@ public partial class ServiceRegistrationTests
             new AssemblyName($"SharpLink.UnitTests.{name}.{Guid.NewGuid():N}"),
             AssemblyBuilderAccess.Run);
         var locatorConstructor = typeof(SharpLinkGeneratedAssemblyManifestAttribute).GetConstructor(
-            [typeof(Type), typeof(int), typeof(int), typeof(string), typeof(string)]) ??
+            [typeof(Type), typeof(int), typeof(int), typeof(string), typeof(string), typeof(int)]) ??
             throw new Exception("cannot find current SharpLink manifest locator constructor");
         assembly.SetCustomAttribute(new CustomAttributeBuilder(
             locatorConstructor,
@@ -591,7 +614,8 @@ public partial class ServiceRegistrationTests
                 SharpLinkGeneratedManifestVersions.Api,
                 SharpLinkGeneratedManifestVersions.Protocol,
                 "test",
-                SharpLinkGeneratedManifestVersions.AbiIdentity
+                SharpLinkGeneratedManifestVersions.AbiIdentity,
+                SharpLinkGeneratedManifestVersions.Schema
             ]));
         var manifest = new EmptyManifest(assembly);
         var runtime = (SharpLinkRuntimeContext)GetPrivateField(server, "_runtimeContext");

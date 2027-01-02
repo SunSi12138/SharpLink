@@ -29,6 +29,7 @@ def run_probe(scenario, output_dir):
     command = ["dotnet", "run", "-c", "Release", "--no-build", "--no-launch-profile",
                "--project", "test/SharpLink.UnitTests", "--", "--treenode-filter",
                f"/*/*/{worker}/Run", "--maximum-parallel-tests", "1"]
+    command += ["--fail-on-unobserved-task-exceptions", "--results-directory", str(output_dir / scenario)]
     with log_path.open("w", encoding="utf-8") as log:
         process = subprocess.Popen(command, cwd=ROOT, env=environment, stdout=log,
                                    stderr=subprocess.STDOUT, start_new_session=True)
@@ -101,6 +102,32 @@ def baseline_matches(name, report):
     return report.get("watchdog") == "killed-after-15s-in-dispose" and not report["invariant"]
 
 
+def regression_matches(name, report):
+    """Check the measurements themselves, independently of the worker's verdict."""
+    if name not in SCENARIOS:
+        return False
+    expected = dict(scenario=name, phase="complete", exitCode=0, invariant=True)
+    if name.startswith("deadline-"):
+        first, second = report.get("firstId"), report.get("secondId")
+        if type(first) is not int or type(second) is not int or first <= 0 or second <= 0 or first == second:
+            return False
+        expected.update(sameReference=True, pendingAfterScan=True, futureBefore=True, futureAfter=True,
+                        firstError="DeadlineExceeded", oldReason="DeadlineExceeded", reasonAfterScan="DeadlineExceeded",
+                        secondError=None, count=0, active=0)
+    elif name.startswith("logger-"):
+        expected.update(policyAcquires=1, policyReports=1, loggerReports=1, completed=True, returned=True,
+                        escaped=None, countAfter=0, activeAfter=0, connectionsOpened=0, nextSucceeded=True)
+    elif name == "metric-plus":
+        expected.update(escaped=None, countBefore=1, activeBefore=1, registered=1, ownerRegistered=1,
+                        hits=1, positiveHits=1, negativeHits=0, operationError="ConnectionClosed", active=0, count=0)
+    else:
+        observed = 0 if name == "no-listener" else 1
+        expected.update(escaped=None, countBefore=0, activeBefore=0, active=0, count=0, operationError=None,
+                        hits=2 * observed, positiveHits=observed, negativeHits=observed,
+                        ownerRegisteredBeforeNext=1, nextSucceeded=True, nextError=None)
+    return all(k in report and type(report[k]) is type(v) and report[k] == v for k, v in expected.items())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("characterize", "regression"), default="regression")
@@ -119,7 +146,7 @@ def main():
         try:
             report = run_probe(scenario, args.output)
             matched = baseline_matches(scenario, report)
-            passed = matched if args.mode == "characterize" else report["invariant"]
+            passed = matched if args.mode == "characterize" else regression_matches(scenario, report)
             report.update(baselineMatched=matched, selectedModePassed=passed)
             reports.append(report)
             print(json.dumps(report), flush=True)

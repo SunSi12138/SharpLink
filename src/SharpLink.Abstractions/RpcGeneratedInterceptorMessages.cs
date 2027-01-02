@@ -32,20 +32,67 @@ public sealed partial class RpcGeneratedUnaryInterceptors
         SharpLinkUnaryCallContext context, UnaryInterceptorStage[] stages, bool response, bool payloadNullable,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        await foreach (var item in source.WithCancellation(cancellationToken).ConfigureAwait(false))
+        // An await-foreach reads Current immediately after a successful move.
+        // Both the enumerator factory and the move can outlive cancellation.
+        EnsureMessageProgress(context, cancellationToken);
+        var reader = source.GetAsyncEnumerator(cancellationToken);
+        var reading = false;
+        try
         {
-            // A message does not re-admit its call. Match the transport's lifetime
-            // checks without rejecting an accepted stream when its credential expires.
-            context.EnsureProgress(recheckAuthentication: false);
-            cancellationToken.ThrowIfCancellationRequested();
-            var value = item;
-            foreach (var stage in stages)
-                value = response ? stage.Transform(value, context) : stage.TransformRequest(value, context);
-            if (!payloadNullable && default(T) is null && value is null)
-                throw new SharpLinkException(response ? SharpLinkErrorCode.Internal : SharpLinkErrorCode.InvalidArgument,
-                    "A non-nullable intercepted stream item was null.");
-            yield return value;
+            while (true)
+            {
+                reading = true;
+                EnsureMessageProgress(context, cancellationToken);
+                var moved = await reader.MoveNextAsync().ConfigureAwait(false);
+                EnsureMessageProgress(context, cancellationToken);
+                if (!moved)
+                {
+                    reading = false;
+                    yield break;
+                }
+
+                var item = TransformMessage(reader.Current, context, stages, response, payloadNullable, cancellationToken);
+                reading = false;
+                yield return item;
+            }
         }
+        finally
+        {
+            try { await reader.DisposeAsync().ConfigureAwait(false); }
+            catch (Exception error) when (reading)
+            {
+                // Preserve the read failure. On EOF or abandonment the cleanup
+                // failure itself remains observable to the stream owner.
+                ThreadPool.UnsafeQueueUserWorkItem(static name =>
+                {
+                    try { Trace.TraceError("Intercepted message source disposal failed: {0}", name); }
+                    catch (Exception) { /* Diagnostics cannot replace the read failure. */ }
+                }, error.GetType().Name, preferLocal: false);
+            }
+        }
+    }
+
+    internal static T TransformMessage<T>(T value, in SharpLinkUnaryCallContext context,
+        ReadOnlySpan<UnaryInterceptorStage> stages, bool response, bool payloadNullable, CancellationToken cancellationToken)
+    {
+        EnsureMessageProgress(context, cancellationToken);
+        foreach (var stage in stages)
+        {
+            value = response ? stage.Transform(value, context) : stage.TransformRequest(value, context);
+            EnsureMessageProgress(context, cancellationToken);
+        }
+        if (!payloadNullable && default(T) is null && value is null)
+            throw new SharpLinkException(response ? SharpLinkErrorCode.Internal : SharpLinkErrorCode.InvalidArgument,
+                "A non-nullable intercepted stream item was null.");
+        return value;
+    }
+
+    private static void EnsureMessageProgress(in SharpLinkUnaryCallContext context, CancellationToken cancellationToken)
+    {
+        // A message does not re-admit its call. Preserve the original deadline
+        // and call token as well as the individual stream's cancellation.
+        context.EnsureProgress(recheckAuthentication: false);
+        cancellationToken.ThrowIfCancellationRequested();
     }
 
     private sealed class MessagePlan(UnaryInterceptorStage[] stages, bool response)

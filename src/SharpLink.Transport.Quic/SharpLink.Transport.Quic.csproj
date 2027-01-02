@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Description>Optional multiplexed QUIC session transport for SharpLink nodes.</Description>
+    <PackageTags>rpc;dotnet;quic;tls;streaming</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../SharpLink.Server/SharpLink.Server.csproj" />
+    <InternalsVisibleTo Include="SharpLink.QuicTests" />
+  </ItemGroup>
+</Project>

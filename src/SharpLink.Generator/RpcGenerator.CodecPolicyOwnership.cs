@@ -169,9 +169,11 @@ public partial class RpcGenerator
                     : hash)
                 .ToImmutableArray();
 
-        return new DtoGenerationResult(
-            globalCodecs,
-            contractCodecs,
+        var bindings = DtoAnalysisState.AnalyzeCollectionBindings(
+            standaloneState, contractPolicyState, globalCodecs, contractCodecs);
+        var result = new DtoGenerationResult(
+            bindings.Global,
+            bindings.Contract,
             finalCodecBoundTypes,
             diagnostics,
             enums)
@@ -182,6 +184,7 @@ public partial class RpcGenerator
             UnsafeBlitAutoLayoutDiagnostics = unsafeBlitAutoLayoutDiagnostics,
             AssemblyLogicalIdentity = compilation.Assembly.Identity.Name
         };
+        return result with { SchemaShapes = contractPolicyState.DescribeMethodShapes(result) };
     }
 
     private static ImmutableArray<GeneratedCodecModel> AttachCodecHashes(

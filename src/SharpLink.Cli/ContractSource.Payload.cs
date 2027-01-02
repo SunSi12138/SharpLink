@@ -1,5 +1,3 @@
-using System.Security.Cryptography;
-using System.Text;
 using SharpLink.Schema;
 using K = SharpLink.Schema.SchemaTypeKind;
 
@@ -23,6 +21,16 @@ internal sealed partial class ContractSource
     }
 
     private Payload Resolve(int index, bool taggedNullableFixed = false)
+    {
+        try { return ResolveCore(index, taggedNullableFixed); }
+        catch (InvalidDataException error)
+        {
+            error.Data["SchemaPath"] ??= $"types[{index}]";
+            throw;
+        }
+    }
+
+    private Payload ResolveCore(int index, bool taggedNullableFixed)
     {
         var type = schema.Types[index];
         // The native generator inlines a fixed enum member without selecting
@@ -165,28 +173,7 @@ internal sealed partial class ContractSource
         return new Payload("global::" + type.Name, type.Name, Hash(parts), Reference: reference, ManagedStruct: !reference);
     }
 
-    // Mirrors RpcGenerator.RpcIdentity, CodecIdentity and DtoModels. Verify from the
-    // proposed source model instead of trusting remote codec or method hash inputs.
-    private static List<string> MethodParts(SchemaMethodDescriptor method, bool inputStream, bool outputStream, int count)
-        => [
-            "method/v1", method.MethodId.ToString(Invariant),
-            outputStream ? inputStream ? "DuplexStreaming" : "ServerStreaming" :
-                method.IsOneWay ? "OneWay" : inputStream ? "ClientStreaming" : "Unary",
-            method.HasCancellationToken ? "cancellable" : "non-cancellable",
-            method.IsIdempotent ? "idempotent" : "non-idempotent",
-            method.HasTimeoutAttribute ? "timeout" : "no-timeout",
-            method.TimeoutTicks?.ToString(Invariant) ?? "",
-            count.ToString(Invariant)
-        ];
-
-    private static string Hash(IEnumerable<string> parts)
-    {
-        var canonical = new StringBuilder();
-        foreach (var part in parts)
-            canonical.Append(part.Length.ToString(Invariant)).Append(':').Append(part);
-        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(canonical.ToString()));
-        return Convert.ToHexStringLower(hash.AsSpan(0, 16));
-    }
+    private static string Hash(IEnumerable<string> parts) => RpcSchemaShape.Hash(parts);
 
     private static long Id(string identity)
     {

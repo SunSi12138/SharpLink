@@ -1,0 +1,87 @@
+namespace SharpLink.DynamicClient
+{
+    public enum DynamicBackend
+    {
+        Interpreted = 0,
+        Emit = 1,
+    }
+    public static class DynamicClientBuilderExtensions
+    {
+        public static SharpLink.Abstractions.ISharpLinkClient BuildSchemaOnlyClient(this SharpLink.Client.SharpLinkClientBuilder builder) { }
+    }
+    public sealed class DynamicExecutionPlan : System.IDisposable
+    {
+        public SharpLink.DynamicClient.DynamicMethodPlan BindMethod(string name) { }
+        public void Dispose() { }
+    }
+    public enum DynamicExecutionPolicy
+    {
+        Interpreted = 0,
+        EmitRequired = 1,
+        PreferEmit = 2,
+    }
+    public sealed class DynamicMethodPlan
+    {
+        public SharpLink.DynamicClient.DynamicBackend Backend { get; }
+        public string? Reason { get; }
+        public SharpLink.Schema.SchemaMethodDescriptor Schema { get; }
+        public SharpLink.DynamicClient.DynamicValueShape ValueShape { get; }
+        public System.Runtime.CompilerServices.ITuple Create(int typeIndex, [System.Runtime.CompilerServices.ParamCollection] [System.Runtime.CompilerServices.ScopedRef] System.ReadOnlySpan<object?> fields) { }
+        public System.Runtime.CompilerServices.ITuple CreateArguments([System.Runtime.CompilerServices.ParamCollection] [System.Runtime.CompilerServices.ScopedRef] System.ReadOnlySpan<object?> fields) { }
+        public System.Type GetValueType(int typeIndex) { }
+        public System.Threading.Tasks.ValueTask<object?> InvokeAsync(System.Runtime.CompilerServices.ITuple? arguments = null, System.Threading.CancellationToken cancellationToken = default, SharpLink.Sdk.SharpLinkMetadata? metadata = null) { }
+        public System.Threading.Tasks.ValueTask<object?> InvokeClientStreamingAsync(System.Runtime.CompilerServices.ITuple? arguments, System.Collections.Generic.IReadOnlyDictionary<string, System.Collections.Generic.IAsyncEnumerable<object?>> inputs, System.Threading.CancellationToken cancellationToken = default, SharpLink.Sdk.SharpLinkMetadata? metadata = null) { }
+        public System.Collections.Generic.IAsyncEnumerable<object?> InvokeDuplexAsync(System.Runtime.CompilerServices.ITuple? arguments, System.Collections.Generic.IReadOnlyDictionary<string, System.Collections.Generic.IAsyncEnumerable<object?>> inputs, System.Threading.CancellationToken cancellationToken = default, SharpLink.Sdk.SharpLinkMetadata? metadata = null) { }
+        public System.Threading.Tasks.ValueTask<System.Text.Json.Nodes.JsonNode?> InvokeNodeAsync(System.Text.Json.Nodes.JsonNode? arguments = null, System.Threading.CancellationToken cancellationToken = default, SharpLink.Sdk.SharpLinkMetadata? metadata = null) { }
+        public System.Threading.Tasks.ValueTask<System.Text.Json.Nodes.JsonNode?> InvokeNodeClientStreamingAsync(System.Text.Json.Nodes.JsonNode? arguments, System.Collections.Generic.IReadOnlyDictionary<string, System.Collections.Generic.IAsyncEnumerable<System.Text.Json.Nodes.JsonNode?>> inputs, System.Threading.CancellationToken cancellationToken = default, SharpLink.Sdk.SharpLinkMetadata? metadata = null) { }
+        public System.Collections.Generic.IAsyncEnumerable<System.Text.Json.Nodes.JsonNode?> InvokeNodeDuplexAsync(System.Text.Json.Nodes.JsonNode? arguments, System.Collections.Generic.IReadOnlyDictionary<string, System.Collections.Generic.IAsyncEnumerable<System.Text.Json.Nodes.JsonNode?>> inputs, System.Threading.CancellationToken cancellationToken = default, SharpLink.Sdk.SharpLinkMetadata? metadata = null) { }
+        public System.Collections.Generic.IAsyncEnumerable<System.Text.Json.Nodes.JsonNode?> InvokeNodeServerStreamingAsync(System.Text.Json.Nodes.JsonNode? arguments = null, System.Threading.CancellationToken cancellationToken = default, SharpLink.Sdk.SharpLinkMetadata? metadata = null) { }
+        public System.Collections.Generic.IAsyncEnumerable<object?> InvokeServerStreamingAsync(System.Runtime.CompilerServices.ITuple? arguments = null, System.Threading.CancellationToken cancellationToken = default, SharpLink.Sdk.SharpLinkMetadata? metadata = null) { }
+        public System.Threading.Tasks.ValueTask<byte[]> InvokeUtf8Async(System.ReadOnlyMemory<byte> arguments = default, System.Threading.CancellationToken cancellationToken = default, SharpLink.Sdk.SharpLinkMetadata? metadata = null) { }
+        public System.Threading.Tasks.ValueTask<byte[]> InvokeUtf8ClientStreamingAsync(System.ReadOnlyMemory<byte> arguments, System.Collections.Generic.IReadOnlyDictionary<string, System.Collections.Generic.IAsyncEnumerable<System.ReadOnlyMemory<byte>>> inputs, System.Threading.CancellationToken cancellationToken = default, SharpLink.Sdk.SharpLinkMetadata? metadata = null) { }
+        public System.Collections.Generic.IAsyncEnumerable<byte[]> InvokeUtf8DuplexAsync(System.ReadOnlyMemory<byte> arguments, System.Collections.Generic.IReadOnlyDictionary<string, System.Collections.Generic.IAsyncEnumerable<System.ReadOnlyMemory<byte>>> inputs, System.Threading.CancellationToken cancellationToken = default, SharpLink.Sdk.SharpLinkMetadata? metadata = null) { }
+        public System.Collections.Generic.IAsyncEnumerable<byte[]> InvokeUtf8ServerStreamingAsync(System.ReadOnlyMemory<byte> arguments = default, System.Threading.CancellationToken cancellationToken = default, SharpLink.Sdk.SharpLinkMetadata? metadata = null) { }
+    }
+    public enum DynamicValueShape
+    {
+        Utf8JsonOrNode = 0,
+        Clr = 1,
+    }
+    public interface IDynamicExecution : System.IDisposable
+    {
+        System.Runtime.CompilerServices.ITuple Create(int typeIndex, [System.Runtime.CompilerServices.ParamCollection] [System.Runtime.CompilerServices.ScopedRef] System.ReadOnlySpan<object?> fields);
+        System.Type GetValueType(int typeIndex);
+        System.Threading.Tasks.ValueTask<object?> InvokeAsync(string methodName, System.Runtime.CompilerServices.ITuple? arguments = null, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default);
+        System.Threading.Tasks.ValueTask<object?> InvokeClientStreamingAsync(string methodName, System.Collections.Generic.IReadOnlyDictionary<string, System.Collections.Generic.IAsyncEnumerable<object?>> streams, System.Runtime.CompilerServices.ITuple? arguments = null, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default);
+        System.Collections.Generic.IAsyncEnumerable<object?> InvokeDuplexStreamingAsync(string methodName, System.Collections.Generic.IReadOnlyDictionary<string, System.Collections.Generic.IAsyncEnumerable<object?>> streams, System.Runtime.CompilerServices.ITuple? arguments = null, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default);
+        System.Collections.Generic.IAsyncEnumerable<object?> InvokeServerStreamingAsync(string methodName, System.Runtime.CompilerServices.ITuple? arguments = null, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default);
+    }
+    public interface IDynamicExecutionProvider
+    {
+        SharpLink.DynamicClient.IDynamicExecution Compile(SharpLink.DynamicClient.SharpLinkDynamicClient client, System.ReadOnlySpan<string> methods);
+        string? UnsupportedReason(SharpLink.DynamicClient.SharpLinkDynamicClient client, System.ReadOnlySpan<string> methods);
+    }
+    public sealed class SharpLinkDynamicClient
+    {
+        public SharpLink.Schema.SharpLinkContractSchema Schema { get; }
+        public SharpLink.DynamicClient.DynamicMethodPlan BindMethod(string name) { }
+        public SharpLink.DynamicClient.DynamicExecutionPlan CreatePlan(SharpLink.DynamicClient.DynamicExecutionPolicy policy = 0, SharpLink.DynamicClient.IDynamicExecutionProvider? provider = null, [System.Runtime.CompilerServices.ParamCollection] [System.Runtime.CompilerServices.ScopedRef] System.ReadOnlySpan<string> methods) { }
+        public System.Threading.Tasks.ValueTask<byte[]> InvokeAsync(string methodName, System.ReadOnlyMemory<byte> utf8Arguments = default, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Threading.Tasks.ValueTask<byte[]> InvokeClientStreamingAsync(string methodName, System.Collections.Generic.IReadOnlyDictionary<string, System.Collections.Generic.IAsyncEnumerable<System.ReadOnlyMemory<byte>>> streams, System.ReadOnlyMemory<byte> utf8Arguments = default, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Collections.Generic.IAsyncEnumerable<byte[]> InvokeDuplexStreamingAsync(string methodName, System.Collections.Generic.IReadOnlyDictionary<string, System.Collections.Generic.IAsyncEnumerable<System.ReadOnlyMemory<byte>>> streams, System.ReadOnlyMemory<byte> utf8Arguments = default, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Threading.Tasks.ValueTask<System.Text.Json.Nodes.JsonNode?> InvokeNamedAsync(string methodName, System.Collections.Generic.IReadOnlyDictionary<string, System.Text.Json.Nodes.JsonNode?> arguments, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Threading.Tasks.ValueTask<System.Text.Json.Nodes.JsonNode?> InvokeNodeAsync(string methodName, System.Text.Json.Nodes.JsonNode? arguments = null, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Threading.Tasks.ValueTask<System.Text.Json.Nodes.JsonNode?> InvokeNodeClientStreamingAsync(string methodName, System.Collections.Generic.IReadOnlyDictionary<string, System.Collections.Generic.IAsyncEnumerable<System.Text.Json.Nodes.JsonNode?>> streams, System.Text.Json.Nodes.JsonNode? arguments = null, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Collections.Generic.IAsyncEnumerable<System.Text.Json.Nodes.JsonNode?> InvokeNodeDuplexStreamingAsync(string methodName, System.Collections.Generic.IReadOnlyDictionary<string, System.Collections.Generic.IAsyncEnumerable<System.Text.Json.Nodes.JsonNode?>> streams, System.Text.Json.Nodes.JsonNode? arguments = null, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Collections.Generic.IAsyncEnumerable<System.Text.Json.Nodes.JsonNode?> InvokeNodeServerStreamingAsync(string methodName, System.Text.Json.Nodes.JsonNode? arguments = null, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Collections.Generic.IAsyncEnumerable<byte[]> InvokeServerStreamingAsync(string methodName, System.ReadOnlyMemory<byte> utf8Arguments = default, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Threading.Tasks.ValueTask PrepareAsync(System.TimeSpan timeout, System.Threading.CancellationToken cancellationToken = default) { }
+        public static SharpLink.DynamicClient.SharpLinkDynamicClient Create(SharpLink.Abstractions.ISharpLinkClient client, SharpLink.Abstractions.SharpLinkSchemaDocument document) { }
+        public static SharpLink.DynamicClient.SharpLinkDynamicClient Create(SharpLink.Abstractions.ISharpLinkSchemaPeer client, SharpLink.Abstractions.SharpLinkSchemaDocument document) { }
+        public static System.Threading.Tasks.ValueTask<SharpLink.DynamicClient.SharpLinkDynamicClient> CreateAsync(SharpLink.Abstractions.ISharpLinkClient client, long contractId, System.Threading.CancellationToken cancellationToken = default) { }
+        public static System.Threading.Tasks.ValueTask<SharpLink.DynamicClient.SharpLinkDynamicClient> CreateAsync(SharpLink.Abstractions.ISharpLinkClient client, string contractName, System.Threading.CancellationToken cancellationToken = default) { }
+        public static System.Threading.Tasks.ValueTask<SharpLink.DynamicClient.SharpLinkDynamicClient> CreateAsync(SharpLink.Abstractions.ISharpLinkSchemaPeer client, long contractId, System.Threading.CancellationToken cancellationToken = default) { }
+        public static System.Threading.Tasks.ValueTask<SharpLink.DynamicClient.SharpLinkDynamicClient> CreateAsync(SharpLink.Abstractions.ISharpLinkSchemaPeer client, string contractName, System.Threading.CancellationToken cancellationToken = default) { }
+        public static SharpLink.Abstractions.SharpLinkSchemaEntry ResolveName(System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.SharpLinkSchemaEntry> entries, string contractName) { }
+    }
+}

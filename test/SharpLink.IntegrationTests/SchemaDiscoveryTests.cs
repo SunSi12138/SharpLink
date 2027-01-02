@@ -220,7 +220,17 @@ public sealed partial class SchemaDiscoveryTests
         try
         {
             Environment.SetEnvironmentVariable(variable, "reader");
-            var endpoint = $"127.0.0.1:{port}";
+            await using var node = SharpLinkNode.CreateBuilder()
+                .ListenTcp("cli", IPAddress.Loopback, 0)
+                .AllowDiscovery("cli")
+                .UseLimits(new NodeLimits { MaxSchemaListBytes = 1 })
+                .Authenticate("cli", SharpLinkAuthenticator.CreateServer(static (request, _) =>
+                    ValueTask.FromResult(request.Payload.Span.SequenceEqual("reader"u8)
+                        ? SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("reader"))
+                        : SharpLinkAuthenticationResult.Reject()))).Build();
+            await using var service = await node.CreateServiceAsync<ISchemaDiscoveryProbe>(new Probe(), Expose.On("cli"), ct);
+            await node.StartAsync(ct);
+            var endpoint = node.GetLocalEndPoint("cli")!.ToString()!;
             var contract = id.ToString(System.Globalization.CultureInfo.InvariantCulture);
             using var output = new StringWriter();
             using var errors = new StringWriter();

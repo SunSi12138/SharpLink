@@ -3,7 +3,7 @@
 
 python3 eng/run-tls13-matrix.py --dll path/to/SharpLink.Benchmarks.dll --output results --smoke
 
-For paired runs, build the two Release revisions in separate directories. Both must emit
+For paired runs, build the pinned v3.3.0 baseline and 5.0 candidate in separate directories. Both must emit
 schema 2. Supply each full lower-case git SHA from its build. The runner records DLL hashes
 and passes the supplied labels to the benchmark. Verify the source of each build separately.
 
@@ -40,6 +40,9 @@ import sys
 from uuid import UUID
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "eng/perf"))
+from baseline import COMMIT as BASELINE
+
 SCHEMA_VERSION = 2
 ADD_SHAPE = "prepared-generated-unary-int32-int32-to-int32"
 DEFAULT_CONCURRENCY = (1, 8, 32)
@@ -465,8 +468,8 @@ def main():
         args.baseline_dll = args.baseline_dll.resolve()
         if not args.baseline_dll.is_file() or args.baseline_dll.name != args.dll.name:
             parser.error("--baseline-dll must point to an existing SharpLink.Benchmarks.dll")
-        if not re.fullmatch("[0-9a-f]{40}", args.baseline_commit):
-            parser.error("--baseline-commit must be a full lower-case git SHA")
+        if args.baseline_commit != BASELINE:
+            parser.error("--baseline-commit must match the pinned v3.3.0 release")
         if args.baseline_dll.samefile(args.dll) or args.baseline_commit == args.commit:
             parser.error("Paired runs require distinct DLL paths and commits")
     if args.output.exists() and (not args.output.is_dir() or any(args.output.iterdir())):

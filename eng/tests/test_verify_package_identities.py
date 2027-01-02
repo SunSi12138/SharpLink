@@ -101,22 +101,27 @@ class PackageInventoryTests(unittest.TestCase):
         self.assertCountEqual(baseline, [*legacy, "SharpLink.Schema", "SharpLink.DynamicClient", "SharpLink.Interop.JsonRpc"])
         self.assertCountEqual(packages, [*baseline, "SharpLink.DynamicClient.Emit"])
         self.assertEqual(INVENTORY["DEPENDENCIES"]["SharpLink.DynamicClient.Emit"], ("SharpLink.DynamicClient",))
+        packages = INVENTORY["packages_for_version"]("5.0.0-rc.1")
+        self.assertEqual(set(packages), (set(baseline) - {"SharpLink.Client", "SharpLink.Server"}) |
+                         {"SharpLink.Core", "SharpLink.DynamicClient.Emit", "SharpLink.Transport.Quic"})
         published = set()
         for package_id in packages:
             with self.subTest(package=package_id):
-                project = MODULE_PATH.parents[1] / "src" / package_id / f"{package_id}.csproj"
+                assembly = INVENTORY["assemblies"](package_id)[0]
+                project = MODULE_PATH.parents[1] / "src" / assembly / f"{assembly}.csproj"
                 refs = [PureWindowsPath(item.get("Include")).stem
                         for item in ET.parse(project).findall(".//ProjectReference")
-                        if item.get("ReferenceOutputAssembly") != "false"]
+                        if item.get("ReferenceOutputAssembly") != "false" and item.get("PrivateAssets") != "all"]
+                refs = ["SharpLink.Core" if name == "SharpLink.Server" else name for name in refs]
                 self.assertCountEqual(refs, INVENTORY["DEPENDENCIES"][package_id])
                 self.assertTrue(set(refs).issubset(published), refs)
                 published.add(package_id)
 
-    def test_package_smoke_references_all_4_1_libraries_directly_or_transitively(self):
+    def test_package_smoke_references_all_5_0_libraries_directly_or_transitively(self):
         project = MODULE_PATH.parents[1] / "test/SharpLink.PackageSmoke/SharpLink.PackageSmoke.csproj"
         references = {item.get("Include"): item.get("Version")
                       for item in ET.parse(project).findall(".//PackageReference")
-                      if item.get("Include").startswith("SharpLink.")}
+                      if INVENTORY["is_product"](item.get("Include"))}
         self.assertEqual(set(references.values()), {"$(SharpLinkPackageVersion)"})
         self.assertTrue({"SharpLink.Schema", "SharpLink.DynamicClient", "SharpLink.Interop.JsonRpc",
                          "SharpLink.DynamicClient.Emit"} <= references.keys())
@@ -136,13 +141,38 @@ class PackageInventoryTests(unittest.TestCase):
                 with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                     check(name, invalid, symbols)
 
+    def test_historical_sdk_does_not_use_current_private_analyzer_list(self):
+        files = [f"lib/{tfm}/SharpLink.Sdk.{ext}" for tfm in INVENTORY["TARGETS"] for ext in ("dll", "xml")]
+        files += ["analyzers/dotnet/cs/SharpLink.Generator.dll"]
+        check = INVENTORY["verify_assets"]
+        check("SharpLink.Sdk", files, False, "4.1.0")
+        with self.assertRaisesRegex(ValueError, "System.Text.Json.dll"):
+            check("SharpLink.Sdk", files, False, "5.0.0")
+
+    def test_library_cannot_bundle_cli_or_undeclared_analyzers(self):
+        check = INVENTORY["verify_assets"]
+        name = "SharpLink.Core"
+        for symbols, extensions in ((True, ("pdb",)), (False, ("dll", "xml"))):
+            files = [f"lib/{tfm}/{assembly}.{ext}" for tfm in INVENTORY["TARGETS"]
+                     for assembly in INVENTORY["assemblies"](name) for ext in extensions]
+            check(name, files, symbols)
+            for extra in ("tools/net10.0/any/SharpLink.Cli.dll", "TOOLS/net10.0/any/DotnetToolSettings.xml",
+                          "analyzers/dotnet/cs/SharpLink.Cli.dll", "buildTransitive/SharpLink.Generator.dll"):
+                with self.subTest(extra=extra, symbols=symbols), self.assertRaises(ValueError):
+                    check(name, files + [extra], symbols)
+        metadata = self.metadata(name, "5.0.0")
+        types = ET.SubElement(metadata, "packageTypes")
+        ET.SubElement(types, "packageType", name="DotnetTool")
+        with self.assertRaisesRegex(ValueError, "DotnetTool"):
+            INVENTORY["verify_dependencies"](metadata, name, "5.0.0")
+
     def metadata(self, name, version):
         metadata = ET.Element("metadata")
         dependencies = ET.SubElement(metadata, "dependencies")
         references = ET.SubElement(metadata, "frameworkReferences")
         for tfm in ("net10.0", "net11.0"):
             group = ET.SubElement(dependencies, "group", targetFramework=tfm)
-            for dependency in INVENTORY["DEPENDENCIES"][name]:
+            for dependency in INVENTORY["dependencies_for_version"](version)[name]:
                 if version == "3.3.0" and dependency == "SharpLink.Client":
                     continue
                 ET.SubElement(group, "dependency", id=dependency, version=version)
@@ -150,6 +180,22 @@ class PackageInventoryTests(unittest.TestCase):
                 group = ET.SubElement(references, "group", targetFramework=tfm)
                 ET.SubElement(group, "frameworkReference", name="Microsoft.AspNetCore.App")
         return metadata
+
+    def test_application_allows_di_abstractions_but_not_the_container_in_either_target(self):
+        check = INVENTORY["verify_dependencies"]
+        for name in ("SharpLink.Core", "SharpLink.Runtime", "SharpLink.Sdk", "SharpLink.Hosting"):
+            for target in (0, 1):
+                data = self.metadata(name, "5.0.0")
+                group = data.findall("./dependencies/group")[target]
+                dependency = ET.SubElement(group, "dependency", version="11.0.1",
+                                           id="Microsoft.Extensions.DependencyInjection.Abstractions")
+                check(data, name, "5.0.0")
+                dependency.set("id", "Microsoft.Extensions.DependencyInjection")
+                if name == "SharpLink.Hosting":
+                    check(data, name, "5.0.0")
+                else:
+                    with self.subTest(name=name, target=target), self.assertRaisesRegex(ValueError, "DI container"):
+                        check(data, name, "5.0.0")
 
     def test_emit_requires_only_the_matching_dynamic_client_in_each_target(self):
         check = INVENTORY["verify_dependencies"]

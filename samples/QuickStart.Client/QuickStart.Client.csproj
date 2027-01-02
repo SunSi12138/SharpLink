@@ -6,7 +6,7 @@
     <Nullable>enable</Nullable>
     <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
     <UseSharpLinkPackages Condition="'$(UseSharpLinkPackages)' == ''">true</UseSharpLinkPackages>
-    <SharpLinkPackageVersion Condition="'$(SharpLinkPackageVersion)' == ''">4.1.0</SharpLinkPackageVersion>
+    <SharpLinkPackageVersion Condition="'$(SharpLinkPackageVersion)' == ''">5.0.0</SharpLinkPackageVersion>
   </PropertyGroup>
 
   <ItemGroup>
@@ -14,13 +14,12 @@
   </ItemGroup>
 
   <ItemGroup Condition="'$(UseSharpLinkPackages)' == 'true'">
-    <PackageReference Include="SharpLink.Sdk" Version="$(SharpLinkPackageVersion)" />
-    <PackageReference Include="SharpLink.Client" Version="$(SharpLinkPackageVersion)" />
+    <PackageReference Include="SharpLink.Core" Version="$(SharpLinkPackageVersion)" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(UseSharpLinkPackages)' != 'true'">
     <ProjectReference Include="..\..\src\SharpLink.Sdk\SharpLink.Sdk.csproj" />
-    <ProjectReference Include="..\..\src\SharpLink.Client\SharpLink.Client.csproj" />
+    <ProjectReference Include="..\..\src\SharpLink.Server\SharpLink.Server.csproj" />
     <ProjectReference Include="..\..\src\SharpLink.Generator\SharpLink.Generator.csproj"
                       OutputItemType="Analyzer"
                       ReferenceOutputAssembly="false" />

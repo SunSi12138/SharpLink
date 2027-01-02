@@ -16,7 +16,7 @@ public sealed partial class SharpLinkDynamicClient
         CancellationToken cancellationToken = default)
     {
         var method = Resolve(methodName, true, false, cancellationToken);
-        var inputs = Inputs(method, streams);
+        var inputs = NativeStreams<ReadOnlyMemory<byte>>.Bind(method.Schema, streams, method.Inputs);
         var request = Request(method, utf8Arguments);
         if (method.Invocation.Kind == RpcMethodKind.OneWay)
         {
@@ -41,63 +41,9 @@ public sealed partial class SharpLinkDynamicClient
         CancellationToken cancellationToken = default)
     {
         var method = Resolve(methodName, true, true, cancellationToken);
-        var inputs = Inputs(method, streams);
-        return _channel.InvokeDuplexStreamingAsync(method.Invocation, Request(method, utf8Arguments),
-            RequestCodec.Instance, method.Response, inputs, metadata, cancellationToken);
-    }
-
-    private InputWriter Inputs(Method method, IReadOnlyDictionary<string, IAsyncEnumerable<ReadOnlyMemory<byte>>> streams)
-    {
-        ArgumentNullException.ThrowIfNull(streams);
-        var fields = method.Schema.Streams!;
-        if (streams.Count != fields.Count)
-            throw Invalid($"Method '{method.Schema.Name}' expects exactly {fields.Count} input streams.");
-        // Use ordinal matching even when callers pass a case-insensitive dictionary.
-        var named = new Dictionary<string, IAsyncEnumerable<ReadOnlyMemory<byte>>>(streams, StringComparer.Ordinal);
-        var items = new Input[fields.Count];
-        foreach (var field in fields)
-        {
-            if (!named.TryGetValue(field.Name, out var source) || source is null)
-                throw Invalid($"Missing input stream '{field.Name}'.");
-            items[field.Slot] = new Input(source, new ValueCodec(Schema, field.TypeIndex, field.IsNullable));
-        }
-        return new(items);
-    }
-
-    private readonly record struct Input(IAsyncEnumerable<ReadOnlyMemory<byte>> Source, ValueCodec Codec);
-
-    private readonly struct InputWriter(Input[] items) : IRpcClientStreamWriter
-    {
-        public ValueTask WriteAsync(IRpcClientStreamSink sink, long requestId, CancellationToken cancellationToken)
-        {
-            if (items.Length == 1)
-                return new(sink.SendClientStreamAsync<ReadOnlyMemory<byte>>(requestId, 1, items[0].Source, items[0].Codec, cancellationToken));
-
-            // Each producer uses the connection's own flow-control and cancellation path. Stream
-            // IDs follow the declaration order and start at one, matching the generated stub.
-            var uploads = new Task[items.Length];
-            for (var i = 0; i < items.Length; i++)
-                uploads[i] = sink.SendClientStreamAsync<ReadOnlyMemory<byte>>(requestId, checked((ushort)(i + 1)),
-                    items[i].Source, items[i].Codec, cancellationToken);
-            return new(Task.WhenAll(uploads));
-        }
-
-        public TWriter WithRequestInterceptors<TWriter>(RpcGeneratedUnaryInterceptors interceptors,
-            SharpLinkUnaryCallContext context) where TWriter : struct, IRpcClientStreamWriter
-        {
-            if (typeof(TWriter) != typeof(InputWriter))
-                throw new InvalidOperationException("Incompatible dynamic stream writer.");
-            var wrapped = new Input[items.Length];
-            for (var i = 0; i < items.Length; i++)
-            {
-                var item = items[i];
-                wrapped[i] = item with
-                {
-                    Source = interceptors.InterceptRequestMessages(item.Source, context, item.Codec.Nullable)
-                };
-            }
-            return (TWriter)(object)new InputWriter(wrapped);
-        }
+        var inputs = NativeStreams<ReadOnlyMemory<byte>>.Bind(method.Schema, streams, method.Inputs);
+        return new SingleReader<byte[]>(_channel.InvokeDuplexStreamingAsync(method.Invocation, Request(method, utf8Arguments),
+            RequestCodec.Instance, method.Response, inputs, metadata, cancellationToken));
     }
 
     private readonly record struct EncodedRequest(ReadOnlyMemory<byte> Bytes);

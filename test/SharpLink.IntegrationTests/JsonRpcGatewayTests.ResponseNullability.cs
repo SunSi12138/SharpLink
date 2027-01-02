@@ -54,34 +54,40 @@ public sealed partial class JsonRpcGatewayTests
         await socket.ConnectAsync(PeerAddress(app), ct);
         var proxy = (await ConnectedAsync(gateway, ct)).GetProxy<IJsonResponses>();
 
+        await SendAsync(socket, FlowCapabilities.Replace("streams/1", "other/1", StringComparison.Ordinal), ct);
+        Check((await ReceiveAsync(socket, ct)).GetProperty("result").GetProperty("extensions").GetArrayLength() == 0);
+        await using (var unavailable = proxy.RequiredItemsAsync(ct).GetAsyncEnumerator(ct))
+            await PeerFailureAsync(unavailable.MoveNextAsync().AsTask(), SharpLinkErrorCode.Unimplemented, ct);
+        await NegotiateOutputAsync(socket, ct);
+        ReverseOutput rejected;
         await using (var invalid = proxy.RequiredItemsAsync(ct).GetAsyncEnumerator(ct))
         {
             var next = invalid.MoveNextAsync().AsTask();
-            await SendNullAsync();
+            rejected = await SendNullAsync();
             await PeerFailureAsync(next, SharpLinkErrorCode.DataLoss, ct);
         }
-        var cancel = await ReceiveAsync(socket, ct);
-        Check(cancel.GetProperty("method").ValueEquals("$/stream/cancel"));
-        Check(cancel.GetProperty("params").GetProperty("streamId").ValueEquals("r"));
+        rejected.CheckCancel(await ReceiveAsync(socket, ct));
 
-        // The same ID, callback slot and stream slot can be reused. Only a delivered item earns credit.
+        // Reuse the callback and stream budgets with a fresh ordinal. Only a delivered item earns credit.
         await using (var valid = proxy.OptionalItemsAsync(ct).GetAsyncEnumerator(ct))
         {
             var first = valid.MoveNextAsync().AsTask();
-            await SendNullAsync();
+            var output = await SendNullAsync();
+            Check(output.Id != rejected.Id && output.Call != rejected.Call);
             Check(await first.WaitAsync(ct) && valid.Current is null);
             var done = valid.MoveNextAsync().AsTask();
-            Check((await ReceiveAsync(socket, ct)).GetProperty("method").ValueEquals("$/stream/credit"));
-            await SendAsync(socket, """{"jsonrpc":"2.0","method":"$/stream/complete","params":{"streamId":"r","count":1}}""", ct);
+            output.CheckCredit(await ReceiveAsync(socket, ct));
+            await SendAsync(socket, rejected.Finish(0), ct);
+            await SendAsync(socket, output.Finish(1), ct);
             Check(!await done.WaitAsync(ct));
         }
         await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, ct);
 
-        async Task SendNullAsync()
+        async Task<ReverseOutput> SendNullAsync()
         {
-            var ack = StreamAck(CallbackId(await ReceiveAsync(socket, ct)));
-            const string item = """{"jsonrpc":"2.0","method":"$/stream/item","params":{"streamId":"r","seq":0,"data":null}}""";
-            await SendAsync(socket, "[" + ack + "," + item + "]", ct);
+            var output = ReadReverseOutput(await ReceiveAsync(socket, ct));
+            await SendAsync(socket, "[" + output.Accepted + "," + output.Item(0, "null") + "]", ct);
+            return output;
         }
     }
 
@@ -96,29 +102,35 @@ public sealed partial class JsonRpcGatewayTests
         using var socket = CreateSocket();
         await socket.ConnectAsync(PeerAddress(app), ct);
 
-        await SendAsync(socket, """{"jsonrpc":"2.0","id":1,"method":"IJsonResponses.RequiredItemsAsync"}""", ct);
-        var id = (await ReceiveAsync(socket, ct)).GetProperty("result").GetProperty("streamId").GetString();
-        var first = (await ReceiveAsync(socket, ct)).GetProperty("params");
+        const string open = """
+            {"jsonrpc":"2.0","id":1,"method":"IJsonResponses.RequiredItemsAsync",
+             "_meta":{"streams":{"version":1,"call":"d:1","inputs":[],"outputCredit":1}}}
+            """;
+        await SendAsync(socket, open, ct);
+        var unavailable = await ReceiveAsync(socket, ct);
+        Check(unavailable.GetProperty("id").GetInt32() == 1 && Error(unavailable) == -32601);
+        await NegotiateOutputAsync(socket, ct);
+        await SendAsync(socket, open, ct);
+        CheckAcceptedOutput(await ReceiveAsync(socket, ct), "d:1");
+        var first = OutputParams(await ReceiveAsync(socket, ct), "item", "d:1");
         Check(first.GetProperty("seq").GetInt32() == 0 && first.GetProperty("data").ValueEquals("null"));
-        // StreamWindow is one. The rejected second item must not wait for credit or consume a sequence number.
-        var failure = await CompleteAsync(id);
+        // The first item spent the sole credit. The rejected second item must immediately
+        // fail the original request, without another item or a successful half-close.
+        var failure = await ReceiveAsync(socket, ct);
+        Check(failure.GetProperty("id").GetInt32() == 1 && Error(failure) == -32603);
         Check(failure.GetProperty("error").GetProperty("data").GetProperty("code").ValueEquals("Internal"));
 
-        await SendAsync(socket, """{"jsonrpc":"2.0","id":2,"method":"IJsonResponses.OptionalItemsAsync"}""", ct);
-        var nextId = (await ReceiveAsync(socket, ct)).GetProperty("result").GetProperty("streamId").GetString();
-        var item = (await ReceiveAsync(socket, ct)).GetProperty("params");
-        Check(item.GetProperty("data").ValueKind == JsonValueKind.Null);
-        Check(!(await CompleteAsync(nextId)).TryGetProperty("error", out _));
+        await SendAsync(socket, """
+            {"jsonrpc":"2.0","id":2,"method":"IJsonResponses.OptionalItemsAsync",
+             "_meta":{"streams":{"version":1,"call":"d:2","inputs":[],"outputCredit":1}}}
+            """, ct);
+        CheckAcceptedOutput(await ReceiveAsync(socket, ct), "d:2");
+        var item = OutputParams(await ReceiveAsync(socket, ct), "item", "d:2");
+        Check(item.GetProperty("seq").GetInt32() == 0 && item.GetProperty("data").ValueKind == JsonValueKind.Null);
+        var complete = OutputParams(await ReceiveAsync(socket, ct), "complete", "d:2");
+        Check(complete.GetProperty("count").GetInt32() == 1 && !complete.TryGetProperty("error", out _));
+        CheckOutputResult(await ReceiveAsync(socket, ct), 2, "d:2", 1);
         await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, ct);
-
-        async Task<JsonElement> CompleteAsync(string? streamId)
-        {
-            var frame = await ReceiveAsync(socket, ct);
-            Check(frame.GetProperty("method").ValueEquals("$/stream/complete"));
-            var parameters = frame.GetProperty("params");
-            Check(parameters.GetProperty("streamId").GetString() == streamId && parameters.GetProperty("count").GetInt32() == 1);
-            return parameters;
-        }
     }
 
     [Test]
@@ -138,13 +150,13 @@ public sealed partial class JsonRpcGatewayTests
         Check(required.GetProperty("error").GetProperty("data").GetProperty("code").ValueEquals("DataLoss"));
         var optional = await CallAsync(gateway, """{"jsonrpc":"2.0","id":2,"method":"Values.Optional"}""");
         Check(optional.GetProperty("result").ValueKind == JsonValueKind.Null);
-        await CheckBinaryHandlerParametersAsync();
 
         static ValueTask<ReadOnlyMemory<byte>> Null(ReadOnlyMemory<byte> _, CancellationToken token)
             => ValueTask.FromResult<ReadOnlyMemory<byte>>(new byte[] { 255, 255, 255, 255 });
     }
 
-    private static async Task CheckBinaryHandlerParametersAsync()
+    [Test]
+    public async Task BinaryHandlerParametersRequireAnObjectOrArrayEvenForScalarRoots()
     {
         await using var gateway = new JsonRpcBridgeDispatcher();
         var schema = new SharpLinkContractSchema("Values", "1", 11,
@@ -175,10 +187,12 @@ public sealed partial class JsonRpcGatewayTests
         gateway.RegisterContract(schema, handlers);
 
         Check((await InvokeAsync("Echo", "[42]")).GetProperty("result").GetInt32() == 42);
-        Check((await InvokeAsync("Echo", "42")).GetProperty("result").GetInt32() == 42);
+        Check(Error(await InvokeAsync("Echo", "42")) == -32602);
+        Check(Error(await InvokeAsync("Text", "\"hello\"")) == -32602);
+        Check(Error(await InvokeAsync("Maybe", "null")) == -32602);
         foreach (var invalid in new[] { "[]", "[1,2]", "[\"42\"]", "[null]", "[[42]]", "{}" })
             Check(Error(await InvokeAsync("Echo", invalid)) == -32602);
-        Check(calls == 2);
+        Check(calls == 1);
         Check((await InvokeAsync("Text", "[\"hello\"]")).GetProperty("result").ValueEquals("hello"));
         Check((await InvokeAsync("Maybe", "[null]")).GetProperty("result").ValueKind == JsonValueKind.Null);
 

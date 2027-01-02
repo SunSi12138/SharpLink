@@ -1,3 +1,5 @@
+using SharpLink.UnitTests.Runtime;
+
 namespace SharpLink.IntegrationTests;
 
 public sealed partial class RuntimeAssemblyIntegrationTests
@@ -7,13 +9,21 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     [Arguments("tcp")]
     [Arguments("shared-memory")]
     public Task NStudyExpiredAuthenticatedCallDoesNotActivateTheService(string transport)
-        => WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
+    {
+        TimeProvider clock = UseRealTimerControl ? TimeProvider.System : new ManualTimeProvider();
+        return WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
             VerifyNStudyAuthenticationExpiryAsync,
-            configureServer: builder => builder.UseAuthenticator(SharpLinkAuthenticator.CreateServer((request, _) =>
-                ValueTask.FromResult(request.Payload.Span.SequenceEqual(NStudyAuthenticationPayload)
-                    ? SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext(
-                        "n-validation", expiresAt: DateTimeOffset.UtcNow.AddSeconds(3)))
-                    : SharpLinkAuthenticationResult.Reject()))));
+            configureServer: builder =>
+            {
+                if (!UseRealTimerControl)
+                    builder.UseTimeProvider(clock);
+                builder.UseAuthenticator(SharpLinkAuthenticator.CreateServer((request, _) =>
+                    ValueTask.FromResult(request.Payload.Span.SequenceEqual(NStudyAuthenticationPayload)
+                        ? SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext(
+                            "n-validation", expiresAt: clock.GetUtcNow().AddSeconds(3)))
+                        : SharpLinkAuthenticationResult.Reject())));
+            });
+    }
 
     private static async Task VerifyNStudyAuthenticationExpiryAsync(NStudyCoordinationFixture fixture,
         NStudyTrace trace, CancellationToken ct)
@@ -21,13 +31,21 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var (server, contracts, _, _, originalType, _, first, _, createClient) = fixture;
         var (client, session, peer, binding, b, receiver, _) = first;
         var identity = peer.AuthenticationContext ?? throw new InvalidOperationException("Expected an authenticated peer.");
-        Ensure(identity.ExpiresAt.HasValue && !identity.IsExpired() && NStudyCount(originalType, "Created") == 0,
+        var clock = NStudyTimerClock(peer.Session);
+        bool IsExpired() => clock is null ? identity.IsExpired() : identity.IsExpired(clock.GetUtcNow());
+        Ensure(identity.ExpiresAt.HasValue && !IsExpired() && NStudyCount(originalType, "Created") == 0,
             "ordinary Prepare succeeds with a valid credential and no business activation");
         var observe = new NStudyDelayedNoticeCounter(binding.Contract);
         server.TryReplaceInterceptors([observe]).RequirePublished();
         trace.Record("BoundWhileCredentialIsValidWithoutServiceActivation", binding, b);
 
-        await WaitForNStudyAsync(() => identity.IsExpired(), ct);
+        if (clock is not null)
+        {
+            clock.Advance(TimeSpan.FromSeconds(3) - TimeSpan.FromTicks(1));
+            Ensure(!IsExpired(), "the original credential is valid until its exact expiry");
+            clock.Advance(TimeSpan.FromTicks(1));
+        }
+        await WaitForNStudyAsync(IsExpired, ct);
         try
         {
             _ = await InvokeValueTaskAsync<int>(receiver.Service, contracts.ContractType, "UnaryAsync", 4, ct);

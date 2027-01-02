@@ -162,6 +162,8 @@ internal static partial class Program
             throw new InvalidOperationException($"No producer manifest.json files were found under {inputDirectory}.");
 
         var consumer = CreateRuntimeManifest();
+        VerifyOffsetComparisons(consumer);
+        VerifyByteDifferences(consumer);
         var report = new VerificationReport { SchemaVersion = 1, Consumer = consumer };
         var skipBuiltinRaw = string.Equals(
             Environment.GetEnvironmentVariable("SHARPLINK_SKIP_BUILTIN_RAW"),
@@ -235,6 +237,55 @@ internal static partial class Program
         var blocking = report.Results.Count(static result => result.Blocking);
         Console.WriteLine($"Verified {report.Results.Count} producer/fixture pairs on {consumer.PlatformTag}; blocking failures: {blocking}.");
         return blocking == 0 ? 0 : 1;
+    }
+
+    // Run on each desktop consumer. Keep these local controls out of the measured producer rows.
+    private static void VerifyOffsetComparisons(RuntimeManifest runtime)
+    {
+        var utc = AutoLayoutEvidenceFixtures.SampleTime.ToUniversalTime();
+        var normalized = AutoLayoutEvidenceFixtures.Create(utc).ToDictionary(static x => x.Id);
+        var accepted = new List<string>();
+        foreach (var id in new[] { "AutoMixed", "AutoNested", "AutoGenericDateTimeOffset",
+            "DateTimeOffsetContainer", "AutoDateTimeOffsetContainer" })
+        {
+            var bytes = normalized[id].Serialize();
+            var result = FixtureRegistry.ById[id].Verify(bytes,
+                new CaseManifest { Id = id, Size = bytes.Length, WireSha256 = Hash(bytes) }, runtime, runtime);
+            if (result.CrossDeserializeResult != true || result.LogicalEquality != false ||
+                !result.Blocking || result.Classification != "DESERIALIZED_VALUE_MISMATCH")
+                accepted.Add($"{id} ({result.Classification})");
+        }
+        if (accepted.Count != 0)
+            throw new InvalidOperationException($"Same instant with changed offset was not rejected as a value mismatch: {string.Join(", ", accepted)}.");
+    }
+
+    private static void VerifyByteDifferences(RuntimeManifest runtime)
+    {
+        var fixture = FixtureRegistry.ById["Int32"];
+        var bytes = fixture.Serialize();
+        Check(bytes, []);
+        bytes[0] ^= 1;
+        bytes[2] ^= 1;
+        var changed = Check(bytes, [0, 2]);
+        Check(bytes[..2], [0, 2, 3]);
+        Check([.. bytes, 0, 0], [0, 2, 4, 5]);
+
+        foreach (var invalid in new List<int>?[] { null, [], [1], [0, 0], [0, 2, 1], [0, 4] })
+        {
+            changed.DifferingByteOffsets = invalid;
+            if (DesktopRuntimePair.HasConsistentDifferences(changed))
+                throw new InvalidOperationException("Accepted invalid Int32 byte differences.");
+        }
+
+        VerificationEntry Check(byte[] wire, int[] expected)
+        {
+            var row = fixture.Verify(wire,
+                new CaseManifest { Id = fixture.Id, Size = wire.Length, WireSha256 = Hash(wire) }, runtime, runtime);
+            if (row.DifferingByteOffsets is null || !row.DifferingByteOffsets.SequenceEqual(expected)
+                || !DesktopRuntimePair.HasConsistentDifferences(row))
+                throw new InvalidOperationException($"Incorrect byte differences for {wire.Length}-byte Int32 control.");
+            return row;
+        }
     }
 
     private static int Self(string outputDirectory)

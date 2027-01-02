@@ -4,6 +4,7 @@ import { call, checkCancellation, checkHttp, checkStreamAndCallback, request } f
 import { supportsInt64 } from './json.mjs';
 import { checkReceipts, checkReview } from './receipts.mjs';
 import { httpCall, RpcClient } from './rpc.mjs';
+import { exercise as exerciseDuplex } from './streams.mjs';
 import { post, websocket } from './wire.mjs';
 
 const marker = randomInt(1, 1_000_000_000);
@@ -29,12 +30,31 @@ try {
   await checkReceipts((method, params) => call(ws, method, params, receiptId++));
   ws.send(request('IQuotes.MarkAsync', { marker: marker + 1 }));
   assert.equal(await call(ws, 'IQuotes.WaitForMarkAsync', [marker + 1], 7), marker + 1);
-  await checkStreamAndCallback(ws, subtotal => Math.floor(subtotal / 2));
-  await checkCancellation(ws);
-  await checkReview(new RpcClient(ws));
+  const peer = new RpcClient(ws);
+  await checkStreamAndCallback(peer, subtotal => Math.floor(subtotal / 2));
+  await checkCancellation(peer);
+  await checkReview(peer);
+
+  // Mutate the second input while the first result is visible to the consumer.
+  const x = [3, 4];
+  const items = peer.stream('IMath.Double', {}, { x });
+  assert.deepEqual(await items.next(), { value: 6, done: false });
+  x[1] = 'x'.repeat(peer.limits.maxItemBytes);
+  await assert.rejects(items.next(), /negotiated size/);
+  assert.equal(peer.pending.size, 0);
+  assert.equal(peer.streams.size, 0);
+  assert.equal(await peer.call('IQuotes.TotalAsync', [6, 7]), 42);
   await ws.close();
 } finally {
   ws.socket.destroy();
 }
 
-console.log('Node WebSocket passed (DTO callback and stream, notification, credit, admission, cancellation)');
+const duplex = await websocket();
+try {
+  await exerciseDuplex(duplex);
+  await duplex.close();
+} finally {
+  duplex.socket.destroy();
+}
+
+console.log('Node WebSocket passed (DTO callback and stream, notification, credit, admission, cancellation, duplex)');

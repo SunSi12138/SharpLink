@@ -1,0 +1,300 @@
+name: SharpLink 5 packages and sessions
+
+on:
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  sessions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-dotnet
+      - run: dotnet build Sharplink.slnx -c Release -v minimal
+        id: build
+      - name: Node, dynamic emission and JSON-RPC gateway
+        shell: bash
+        run: |
+          mkdir session-tests
+          dotnet test/SharpLink.IntegrationTests/bin/Release/net10.0/SharpLink.IntegrationTests.dll \
+            --list-tests json > session-tests/discovery.json
+          result=0
+          for selection in 'node:NodeV5*/*' 'emit:IntegrationBehaviorTests/EmitV5*' 'gateway:JsonRpcGatewayTests/*'; do
+            tests="${selection#*:}"
+            dotnet run -c Release --no-build --project test/SharpLink.IntegrationTests -- \
+              --results-directory "$GITHUB_WORKSPACE/session-tests/${selection%%:*}" \
+              --maximum-parallel-tests 1 --timeout 360s --fail-on-unobserved-task-exceptions --treenode-filter "/*/*/$tests" || result=1
+          done
+          exit "$result"
+      - name: Check native observer counts and retain all five rotations
+        if: always() && steps.build.outcome == 'success'
+        shell: bash
+        run: bash eng/perf/v5/telemetry/run.sh .
+      - name: Verify bidirectional Zstd decisions and transport bytes
+        if: always() && steps.build.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          test "$GITHUB_SHA" = "$sha"
+          test ! -e compression.json
+          test ! -e compression-replay.json
+          python3 -B -m unittest discover -s eng/tests -p test_v5_compression.py
+          dotnet run --project eng/perf/v5/compression -c Release -- compression.json
+          python3 -B eng/perf/v5/compression/replay.py compression.json --sha "$sha" > compression-replay.json
+      - name: Run the complete serial integration suite
+        if: always() && steps.build.outcome == 'success'
+        shell: bash
+        run: |
+          set -o pipefail
+          dotnet run -c Release --no-build --project test/SharpLink.IntegrationTests -- \
+            --results-directory "$GITHUB_WORKSPACE/session-tests/full" \
+            --maximum-parallel-tests 1 --timeout 360s 2>&1 | tee integration.log
+      - name: Exchange the same codec vectors with a NativeAOT child
+        if: always() && steps.build.outcome == 'success'
+        shell: bash
+        run: |
+          dotnet publish test/SharpLink.AotSmoke -c Release -r linux-x64 -o "$RUNNER_TEMP/layout-echo" \
+            -p:PublishAot=true -p:TreatWarningsAsErrors=true -p:ILLinkTreatWarningsAsErrors=true -p:IlcTreatWarningsAsErrors=true
+          export SHARPLINK_V5_NATIVE_LAYOUT_ECHO="$RUNNER_TEMP/layout-echo/SharpLink.AotSmoke"
+          test -x "$SHARPLINK_V5_NATIVE_LAYOUT_ECHO"
+          dotnet run -c Release --no-build --project test/SharpLink.IntegrationTests -- \
+            --results-directory "$GITHUB_WORKSPACE/session-tests/native" \
+            --maximum-parallel-tests 1 --timeout 120s --fail-on-unobserved-task-exceptions \
+            --treenode-filter '/*/*/IntegrationBehaviorTests/EmitV5AndInterpreterExchangeWireVectorsWithStaticProcess'
+      - name: Replay integration tests with system timers
+        if: always() && steps.build.outcome == 'success'
+        run: python3 -B eng/release_tests.py timers artifacts/test-results/timer-control
+      - name: Verify all five integration reports against discovery
+        if: always() && steps.build.outcome == 'success'
+        run: python3 -B eng/verify_session_reports.py session-tests "$GITHUB_SHA"
+      - name: Retain per-test reports and full output
+        if: always() && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: v5-integration-results
+          path: |
+            integration.log
+            telemetry.json
+            telemetry-replay.json
+            compression.json
+            compression-replay.json
+            session-tests/
+            artifacts/test-results/timer-control/
+          if-no-files-found: error
+
+  quic:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+        framework: [net10.0, net11.0]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Install the Microsoft MsQuic runtime
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libmsquic
+      - name: Require a live QUIC connection
+        shell: bash
+        timeout-minutes: 6
+        run: |
+          set -o pipefail
+          dotnet run -c Release -f ${{ matrix.framework }} --project test/SharpLink.QuicTests -- --require-quic 2>&1 | tee quic.log
+      - name: Measure TCP TLS and both QUIC mappings in isolated loopback namespaces
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        run: bash eng/perf/v5/run-transports.sh ${{ matrix.framework }} "$GITHUB_SHA" transport-measurements
+      - name: Preserve raw endpoint timings and kernel drop counters
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: v5-transports-${{ matrix.framework }}
+          path: transport-measurements
+          if-no-files-found: error
+      - name: Retain loopback diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quic-${{ matrix.os }}-${{ matrix.framework }}
+          path: quic.log
+          if-no-files-found: error
+
+  packages:
+    outputs:
+      nuget_id: ${{ steps.nuget.outputs.artifact-id }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-dotnet
+      - run: dotnet build Sharplink.slnx -c Release -m:1 -v minimal
+      - run: dotnet pack Sharplink.slnx --no-build --no-restore -c Release -o artifacts/nuget -v minimal
+      - run: dotnet build eng/SharpLink.PublicApi -c Release
+      - name: Compare target frameworks and save candidate APIs
+        run: python3 -B eng/verify-public-api.py artifacts/nuget --update --baseline artifacts/public-api/candidate
+      - name: Check the reviewed API, migration ledger and packaged assembly identities
+        shell: bash
+        run: |
+          python3 -B -m unittest eng.tests.test_compare_published_api.RemovalInventoryTests \
+            eng.tests.test_verify_public_api eng.tests.test_verify_v5_consumers
+          (cd artifacts/nuget && sha256sum *.nupkg *.snupkg) > artifacts/public-api/packages.sha256
+          python3 -B eng/verify-public-api.py artifacts/nuget --output artifacts/public-api/reviewed \
+            --audit-hashes artifacts/public-api/packages.sha256 --commit "$GITHUB_SHA"
+      - name: Upload package API candidates for review
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: v5-public-api
+          path: artifacts/public-api/
+          if-no-files-found: error
+      - name: Verify packages and symbols
+        if: success() || failure()
+        run: bash eng/verify-packages.sh artifacts/nuget
+      - name: Retain the verified packages for downstream consumers
+        id: nuget
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: v5-consumer-packages
+          path: |
+            artifacts/nuget/*.nupkg
+            artifacts/nuget/*.snupkg
+          if-no-files-found: error
+          retention-days: 7
+      - name: Install the Microsoft MsQuic runtime for the packaged consumer
+        if: success() || failure()
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libmsquic
+      - name: Verify clean application and contract consumers
+        if: success() || failure()
+        run: python3 -B eng/verify-v5-consumers.py artifacts/nuget
+      - name: Verify the installed CLI and live cross-process schema consumers
+        if: success() || failure()
+        id: cli
+        uses: ./.github/actions/verify-cli
+      - name: Rehearse the whole package batch without a registry
+        env:
+          CLI_SHA256: ${{ steps.cli.outputs.sha256 }}
+        run: >-
+          python3 -B eng/rehearse-package-batch.py --commit "$GITHUB_SHA"
+          --hashes artifacts/public-api/packages.sha256 --cli-sha256 "$CLI_SHA256"
+          --output artifacts/offline-rehearsal.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: v5-offline-rehearsal
+          path: artifacts/offline-rehearsal.json
+          if-no-files-found: error
+      - name: Rebuild both deployments and verify endpoint switch and rollback
+        id: rollout
+        run: |
+          python3 -B -m unittest eng.tests.test_rollout
+          python3 -B eng/rollout/run.py artifacts/nuget --output artifacts/rollout
+      - name: Retain the deployment archives and both process journals
+        if: always() && steps.rollout.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: v5-endpoint-rollout
+          path: artifacts/rollout/
+          if-no-files-found: error
+          retention-days: 7
+
+  packaged-quic-windows:
+    needs: packages
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-dotnet
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: v5-consumer-packages
+          path: artifacts/nuget
+      - name: Require packaged QUIC traffic on .NET 10 and .NET 11
+        run: python -B eng/verify-v5-consumers.py artifacts/nuget --quic-only
+
+  packaged-codecs:
+    needs: packages
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-dotnet
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: v5-consumer-packages
+          path: artifacts/nuget
+      - name: Exchange packaged codec vectors across .NET 10 and 11 with JIT and NativeAOT children
+        run: |
+          python3 -B -m unittest eng.tests.test_verify_v5_codecs
+          python3 -B eng/verify-v5-codecs.py artifacts/nuget --output artifacts/codecs.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: v5-codecs-${{ matrix.os }}
+          path: artifacts/codecs.json
+          if-no-files-found: error
+
+  packaged-node-footprint:
+    needs: packages
+    strategy:
+      fail-fast: false
+      matrix:
+        framework: [net10.0, net11.0]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Require the original package artifact
+        env:
+          NUGET_ID: ${{ needs.packages.outputs.nuget_id }}
+        run: '[[ "$NUGET_ID" =~ ^[1-9][0-9]*$ ]]'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.packages.outputs.nuget_id }}
+          merge-multiple: true
+          path: artifacts/nuget
+      - name: Check measurement replay controls
+        run: python3 -B -m unittest eng.tests.test_v5_compression eng.tests.test_release_measurements
+      - name: Measure packaged compression and Node footprint
+        run: >-
+          python3 -B eng/release_measurements.py artifacts/nuget --framework ${{ matrix.framework }}
+          --output artifacts/measurements
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: v5-node-footprint-${{ matrix.framework }}
+          path: artifacts/measurements/*.json
+          if-no-files-found: error
+      - name: Compare typed, emitted and contract-free NativeAOT pipe clients
+        run: >-
+          python3 -B eng/verify-v5-dynamic.py artifacts/nuget --framework ${{ matrix.framework }}
+          --output artifacts/dynamic.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: v5-dynamic-${{ matrix.framework }}
+          path: artifacts/dynamic.json
+          if-no-files-found: error
+
+      - name: Replay one-credit stream faults and retain five JIT measurement rotations
+        run: |
+          python3 -B -m unittest eng.tests.test_verify_v5_matrix
+          python3 -B eng/verify-v5-matrix.py artifacts/nuget --framework ${{ matrix.framework }} --output artifacts/dynamic-matrix.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: v5-stream-matrix-${{ matrix.framework }}
+          path: artifacts/dynamic-matrix.json
+          if-no-files-found: error

@@ -29,4 +29,8 @@ dotnet run -c Release --no-build \
   --stop-on-unexpected "$STOP_ON_UNEXPECTED" \
   --json-output "$OUTPUT"
 
+if [[ "${SHARPLINK_SOAK_REQUIRE_FULL_WORKLOAD:-false}" == "true" ]]; then
+  python3 -B eng/check_chaos_memory.py "$OUTPUT"
+fi
+
 echo "SharpLink release soak passed: $OUTPUT"

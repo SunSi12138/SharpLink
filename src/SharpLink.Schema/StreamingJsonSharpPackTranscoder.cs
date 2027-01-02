@@ -11,6 +11,35 @@ public static partial class StreamingJsonSharpPackTranscoder
     private static readonly UTF8Encoding Utf8 = new(false, true);
     private static readonly UnicodeEncoding Utf16 = new(false, false, true);
 
+    // A synchronous root operation owns one expansion counter across every
+    // nested object and framed slice. Restore the caller on writer re-entry.
+    [ThreadStatic] private static int _itemsRemaining;
+
+    private readonly struct ExpansionBudget : IDisposable
+    {
+        private readonly int _saved;
+        public ExpansionBudget()
+        {
+            _saved = _itemsRemaining;
+            _itemsRemaining = RpcGeneratedCodecWire.MaximumCollectionItems;
+        }
+
+        public void Dispose() => _itemsRemaining = _saved;
+    }
+
+    private static void Charge(int count)
+    {
+        if ((uint)count > (uint)_itemsRemaining)
+            throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Collection expansion budget exceeded.");
+        _itemsRemaining -= count;
+    }
+
+    private static void CheckLength(int length)
+    {
+        if (length > RpcGeneratedCodecWire.MaximumStringPayloadBytes)
+            throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Scalar or frame exceeds the payload limit.");
+    }
+
     /// <summary>Encodes UTF-8 JSON. Composite values accept named properties or a positional array.</summary>
     public static void TranscodeJsonToBinary(
         ReadOnlySpan<byte> utf8Json, SharpLinkContractSchema schema, int rootTypeIndex,
@@ -19,6 +48,7 @@ public static partial class StreamingJsonSharpPackTranscoder
         ArgumentNullException.ThrowIfNull(output);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxDepth);
         var types = Types(schema, rootTypeIndex);
+        using var budget = new ExpansionBudget();
         try
         {
             var reader = new Utf8JsonReader(utf8Json, new JsonReaderOptions { MaxDepth = maxDepth });
@@ -39,6 +69,7 @@ public static partial class StreamingJsonSharpPackTranscoder
     {
         ArgumentNullException.ThrowIfNull(writer);
         var types = Types(schema, rootTypeIndex);
+        using var budget = new ExpansionBudget();
         try
         {
             var input = new Input(binaryPayload);
@@ -112,6 +143,7 @@ public static partial class StreamingJsonSharpPackTranscoder
                 break;
             case K.String when r.TokenType is JsonTokenType.String or JsonTokenType.PropertyName && !r.ValueIsEscaped:
                 var utf8 = r.ValueSpan;
+                CheckLength(utf8.Length);
                 if (utf8.IsEmpty) Int32(output, 0);
                 else
                 {
@@ -123,25 +155,28 @@ public static partial class StreamingJsonSharpPackTranscoder
                 break;
             case K.String:
             case K.GeneratedString:
+                CheckLength(r.ValueSpan.Length);
                 WriteString(output, r.GetString(), t.Kind);
                 break;
             case K.Bytes:
                 if (isNull) { Int32(output, -1); break; }
+                if ((long)r.ValueSpan.Length > ((long)RpcGeneratedCodecWire.MaximumStringPayloadBytes + 2) / 3 * 4)
+                    throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Base64 value is too large.");
                 var bytes = r.GetBytesFromBase64();
+                CheckLength(bytes.Length);
                 Int32(output, bytes.Length);
                 output.Write(bytes);
                 break;
             case K.Nullable:
             case K.GeneratedNullable:
             case K.BuiltInNullable:
-                if (t.Kind == K.BuiltInNullable && types[t.ElementTypeIndex].Kind == K.Bool)
+                var shape = new WireShape(types, index);
+                if (shape.IsTriStateBoolean)
                 {
                     Byte(output, isNull ? byte.MaxValue : r.GetBoolean() ? (byte)1 : (byte)0);
                     break;
                 }
-                var size = SharpLinkSchemaValidator.FixedSize(types, t.ElementTypeIndex);
-                var markerSize = t.Kind == K.Nullable ? Alignment(size) : 1;
-                var width = markerSize + (isNull && t.Kind != K.GeneratedNullable ? size : 0);
+                var width = shape.MarkerBytes + (isNull ? shape.AbsentPayloadBytes : 0);
                 var header = output.GetSpan(width)[..width];
                 header.Clear();
                 if (!isNull) header[0] = 1;
@@ -240,7 +275,8 @@ public static partial class StreamingJsonSharpPackTranscoder
             case K.Nullable:
             case K.GeneratedNullable:
             case K.BuiltInNullable:
-                if (t.Kind == K.BuiltInNullable && types[t.ElementTypeIndex].Kind == K.Bool)
+                var shape = new WireShape(types, index);
+                if (shape.IsTriStateBoolean)
                 {
                     var value = input.Byte();
                     if (value == byte.MaxValue) w.WriteNullValue();
@@ -248,14 +284,14 @@ public static partial class StreamingJsonSharpPackTranscoder
                     else throw Violation("Invalid nullable Boolean.");
                     break;
                 }
-                var size = SharpLinkSchemaValidator.FixedSize(types, t.ElementTypeIndex);
                 var present = input.Marker();
-                if (t.Kind == K.Nullable) input.Take(Alignment(size) - 1);
-                if (present) Decode(ref input, types, t.ElementTypeIndex, w);
+                if (input.Take(shape.MarkerBytes - 1).IndexOfAnyExcept((byte)0) >= 0)
+                    throw Violation("Nonzero nullable alignment padding.");
+                // The outer marker owns null. A default immutable array remains a distinct value.
+                if (present) Decode(ref input, types, t.ElementTypeIndex, w, nullable: false);
                 else
                 {
-                    if (t.Kind == K.Nullable) input.Take(size);
-                    if (t.Kind == K.BuiltInNullable && input.Take(size).IndexOfAnyExcept((byte)0) >= 0)
+                    if (input.Take(shape.AbsentPayloadBytes).IndexOfAnyExcept((byte)0) >= 0)
                         throw Violation("Nonzero payload in a null scalar slot.");
                     w.WriteNullValue();
                 }
@@ -277,15 +313,13 @@ public static partial class StreamingJsonSharpPackTranscoder
         }
     }
 
-    // The SharpPack unmanaged nullable slot aligns its scalar after HasValue. Guid is aligned to four bytes.
-    private static int Alignment(int size) => size == 16 ? 4 : size;
-
     private static void WriteString(IBufferWriter<byte> output, string? value, K kind)
     {
         if (value is null) { Int32(output, -1); return; }
         if (value.Length == 0) { Int32(output, 0); return; }
         Encoding encoding = kind == K.String ? Utf8 : Utf16;
         var length = encoding.GetByteCount(value);
+        CheckLength(length);
         if (kind == K.String)
         {
             Int32(output, ~length);
@@ -307,9 +341,12 @@ public static partial class StreamingJsonSharpPackTranscoder
     {
         private ReadOnlySpan<byte> _data = bytes;
 
+        internal int Remaining => _data.Length;
+
         internal ReadOnlySpan<byte> Take(int count)
         {
             if ((uint)count > (uint)_data.Length) throw Violation("Invalid length or truncated wire value.");
+            CheckLength(count);
             var value = _data[..count];
             _data = _data[count..];
             return value;
@@ -336,9 +373,10 @@ public static partial class StreamingJsonSharpPackTranscoder
                 return Utf16.GetString(Take(length * 2));
             }
             var chars = Int32();
-            var text = Utf8.GetString(Take(~length));
-            if (chars != text.Length) throw Violation("Incorrect SharpPack string character count.");
-            return text;
+            var data = Take(~length);
+            if ((uint)chars > (uint)data.Length || chars != Utf8.GetCharCount(data))
+                throw Violation("Incorrect SharpPack string character count.");
+            return Utf8.GetString(data);
         }
 
         internal uint VarUInt32()

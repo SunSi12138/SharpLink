@@ -1,5 +1,5 @@
 name: Pack and verify the SharpLink tool
-description: Test an isolated installation, schema pull and regenerated contract against the current libraries.
+description: Install the same tool in isolated .NET 10 and 11 samples and verify regenerated contracts.
 outputs:
   sha256:
     description: Digest of the verified tool archive
@@ -18,5 +18,8 @@ runs:
         digest="$(sha256sum artifacts/cli/SharpLink.Cli.*.nupkg | cut -d' ' -f1)"
         python3 -B eng/verify-cli-package.py artifacts/cli --commit "$GITHUB_SHA" \
           --libraries artifacts/nuget --sha256 "$digest"
-        python3 -B samples/SchemaModes/run.py --libraries artifacts/nuget --tools artifacts/cli --sha256 "$digest"
+        for framework in net10.0 net11.0; do
+          python3 -B samples/SchemaModes/run.py --framework "$framework" \
+            --libraries artifacts/nuget --tools artifacts/cli --sha256 "$digest"
+        done
         echo "sha256=$digest" >> "$GITHUB_OUTPUT"

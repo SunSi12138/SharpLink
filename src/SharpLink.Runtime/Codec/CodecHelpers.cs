@@ -106,7 +106,8 @@ internal static class CodecHelpers
 
     public static int GetValidatedCollectionByteCount<T>(
         in ReadOnlySequence<byte> buffer,
-        int length)
+        int length,
+        ref RpcGeneratedCollectionBudget budget)
         where T : unmanaged
     {
         if (length < -1)
@@ -131,7 +132,16 @@ internal static class CodecHelpers
             throw new SharpLinkException(SharpLinkErrorCode.DataLoss, "Collection payload exceeds the protocol maximum.");
 
         EnsureExactSize(buffer, (long)sizeof(int) + byteCount);
+        if (typeof(T) != typeof(byte))
+            ChargeCollection(length, ref budget);
         return byteCount;
+    }
+
+    private static void ChargeCollection(int count, ref RpcGeneratedCollectionBudget budget)
+    {
+        if (count > RpcGeneratedCodecWire.MaximumCollectionItems)
+            throw RpcGeneratedCodecWire.DataLoss("Invalid collection count.");
+        budget.Charge(count);
     }
 
     public static void EnsureSerializablePayloadLength(int payloadBytes, string parameterName)
@@ -300,9 +310,9 @@ internal static class CodecHelpers
         writer.Advance(payloadBytes);
     }
 
-    public static DateTimeOffset[]? ReadDateTimeOffsetCollection(in ReadOnlySequence<byte> buffer)
+    public static DateTimeOffset[]? ReadDateTimeOffsetCollection(in ReadOnlySequence<byte> buffer, ref RpcGeneratedCollectionBudget budget)
     {
-        var length = GetValidatedDateTimeOffsetCollectionLength(buffer);
+        var length = GetValidatedDateTimeOffsetCollectionLength(buffer, ref budget);
         if (length == -1)
             return null;
         if (length == 0)
@@ -313,9 +323,9 @@ internal static class CodecHelpers
         return result;
     }
 
-    public static List<DateTimeOffset>? ReadDateTimeOffsetList(in ReadOnlySequence<byte> buffer)
+    public static List<DateTimeOffset>? ReadDateTimeOffsetList(in ReadOnlySequence<byte> buffer, ref RpcGeneratedCollectionBudget budget)
     {
-        var length = GetValidatedDateTimeOffsetCollectionLength(buffer);
+        var length = GetValidatedDateTimeOffsetCollectionLength(buffer, ref budget);
         if (length == -1)
             return null;
         if (length == 0)
@@ -329,7 +339,7 @@ internal static class CodecHelpers
         return result;
     }
 
-    private static int GetValidatedDateTimeOffsetCollectionLength(in ReadOnlySequence<byte> buffer)
+    private static int GetValidatedDateTimeOffsetCollectionLength(in ReadOnlySequence<byte> buffer, ref RpcGeneratedCollectionBudget budget)
     {
         var length = ReadInt32(buffer);
         if (length < -1)
@@ -352,6 +362,7 @@ internal static class CodecHelpers
         if (payloadBytes > SharpLinkProtocolOptions.MaxMaxFramePayloadBytes - sizeof(int))
             throw new SharpLinkException(SharpLinkErrorCode.DataLoss, "Collection payload exceeds the protocol maximum.");
         EnsureExactSize(buffer, (long)sizeof(int) + payloadBytes);
+        ChargeCollection(length, ref budget);
         return length;
     }
 
@@ -406,8 +417,8 @@ internal static class CodecHelpers
         return CreateDateTimeOffsetFromUtcTicks(utcTicks, offsetMinutes);
     }
 
-    public static DateTimeOffset[] ReadRequiredDateTimeOffsetCollection(in ReadOnlySequence<byte> buffer)
-        => ReadDateTimeOffsetCollection(buffer) ?? throw new SharpLinkException(
+    public static DateTimeOffset[] ReadRequiredDateTimeOffsetCollection(in ReadOnlySequence<byte> buffer, ref RpcGeneratedCollectionBudget budget)
+        => ReadDateTimeOffsetCollection(buffer, ref budget) ?? throw new SharpLinkException(
             SharpLinkErrorCode.DataLoss,
             "A non-nullable memory payload used the reserved null collection marker.");
 

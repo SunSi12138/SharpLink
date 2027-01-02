@@ -80,6 +80,66 @@ public partial class RpcAnalyzerTests
     }
 
     [Test]
+    public void Api6ProducerMustNotRegisterWithApi7()
+    {
+        var previous = CreateMetadataReference("Api6Plugin", """
+            using System;
+            [assembly: SharpLink.Abstractions.Generated.SharpLinkGeneratedAssemblyManifest(
+                typeof(Producer), 6, 3, "4.1.0", "sharplink-4.0-api6-route64-schema-v1")]
+            namespace SharpLink.Abstractions.Generated
+            {
+                [AttributeUsage(AttributeTargets.Assembly)]
+                public sealed class SharpLinkGeneratedAssemblyManifestAttribute : Attribute
+                {
+                    public SharpLinkGeneratedAssemblyManifestAttribute(
+                        Type owner, int api, int protocol, string generator, string abi) { }
+                }
+            }
+            public static class Producer { public static void Register() { } }
+            """);
+        var result = GeneratorTestHarness.Run("Application", "public sealed class Marker { }", [previous]);
+        Ensure(result.Diagnostics.Length == 1 && result.Diagnostics.Any(d => d.Id == "SHARPLINK068" && d.Severity == DiagnosticSeverity.Error &&
+                   d.GetMessage().Contains("Api6Plugin", StringComparison.Ordinal) &&
+                   d.GetMessage().Contains("API 7, Protocol 4", StringComparison.Ordinal)),
+            FormatDiagnostics(result.Diagnostics));
+        Ensure(!result.GeneratedTrees.Any(tree => tree.ToString().Contains("Producer.Register()", StringComparison.Ordinal)),
+            "An API 6 producer must be rejected before registration.");
+    }
+
+    [Test]
+    public void Api6PluginRetargetedToCurrentAbstractionsMustReportIncompatibleAbi()
+    {
+        // A 4.1 plug-in references the five-argument constructor in a separate
+        // Abstractions assembly. Only 5.0 Abstractions is present at consumption.
+        var previousSdk = CreateMetadataReference("SharpLink.Abstractions", """
+            using System;
+            [assembly: System.Reflection.AssemblyVersion("4.1.0.0")]
+            namespace SharpLink.Abstractions.Generated
+            {
+                [AttributeUsage(AttributeTargets.Assembly)]
+                public sealed class SharpLinkGeneratedAssemblyManifestAttribute : Attribute
+                {
+                    public SharpLinkGeneratedAssemblyManifestAttribute(
+                        Type owner, int api, int protocol, string generator, string abi) { }
+                }
+            }
+            """);
+        var previous = CreateMetadataReference("Api6Plugin", """
+            [assembly: SharpLink.Abstractions.Generated.SharpLinkGeneratedAssemblyManifest(
+                typeof(Producer), 6, 3, "4.1.0", "sharplink-4.0-api6-route64-schema-v1")]
+            public static class Producer { public static void Register() { } }
+            """, previousSdk);
+        var result = GeneratorTestHarness.Run("Application", "public sealed class Marker { }",
+            [RealAbstractionsCompilationReference.Create(), previous]);
+        Ensure(result.Diagnostics.Length == 1 && result.Diagnostics.Any(d => d.Id == "SHARPLINK068" && d.Severity == DiagnosticSeverity.Error &&
+                   d.GetMessage().Contains("Api6Plugin", StringComparison.Ordinal) &&
+                   d.GetMessage().Contains("API 7, Protocol 4", StringComparison.Ordinal)),
+            FormatDiagnostics(result.Diagnostics));
+        Ensure(!result.GeneratedTrees.Any(tree => tree.ToString().Contains("Producer.Register()", StringComparison.Ordinal)),
+            "An API 6 producer must be rejected before registration.");
+    }
+
+    [Test]
     public void LegacyLocatorShouldFailWithRebuildAdviceAndNeverProduceABootstrap()
     {
         var previous = CreateMetadataReference("Api5Plugin", """
@@ -103,6 +163,6 @@ public partial class RpcAnalyzerTests
                    d.GetMessage().Contains("Rebuild/regenerate", StringComparison.Ordinal)),
             FormatDiagnostics(result.Diagnostics));
         Ensure(!result.GeneratedTrees.Any(tree => tree.ToString().Contains("Producer.Register()", StringComparison.Ordinal)),
-            "The v6 bootstrap must not register an older producer.");
+            "The v7 bootstrap must not register an older producer.");
     }
 }

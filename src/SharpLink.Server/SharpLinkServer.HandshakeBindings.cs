@@ -4,18 +4,22 @@ internal sealed partial class ServiceRegistration
 {
     // Populated once under the registry gate on first handshake use. A normal
     // Bind without a method list still needs the registered fingerprint.
-    private Dictionary<long, ulong>? _methodSignatures;
+    private Dictionary<long, SharpLinkGeneratedMethodDescriptor>? _methodSignatures;
 
     internal bool IsHandshakeCompatible(ReadOnlySpan<HandshakeMethod> methods, bool sameFingerprint)
     {
         if (methods.IsEmpty)
             return sameFingerprint;
-        var signatures = _methodSignatures ??= _contractDescriptor.Methods.ToDictionary(
-            static method => method.MethodId, static method => method.SignatureHash);
+        var signatures = _methodSignatures ??= _contractDescriptor.Methods.ToDictionary(static method => method.MethodId);
         foreach (var method in methods)
         {
-            if (!signatures.TryGetValue(method.MethodId, out var hash) ||
-                hash != method.SignatureHash || hash == 0 && !sameFingerprint)
+            if (!signatures.TryGetValue(method.MethodId, out var offered) ||
+                method.SignatureHash == 0 && !sameFingerprint)
+                return false;
+            // Typed declarations use the actual static codec policy. The richer
+            // discovery projection is admissible only on the declared owner.
+            if (method.SignatureHash != offered.NativeBinding &&
+                (!sameFingerprint || method.SignatureHash != offered.SignatureHash))
                 return false;
         }
         return true;

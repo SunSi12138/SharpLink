@@ -26,6 +26,12 @@ public static class Program
 {
     public static async Task<int> Main(string[] args)
     {
+        if (args is ["--layout-echo"] or ["--require-nativeaot", "--layout-echo"])
+        {
+            if (args.Length == 2 && (RuntimeFeature.IsDynamicCodeSupported || RuntimeFeature.IsDynamicCodeCompiled))
+                throw new InvalidOperationException("The layout echo requires a NativeAOT child.");
+            return LayoutEcho.Run();
+        }
         if (args.Length > 0 && args[0].Equals("--concrete-codec-evidence", StringComparison.Ordinal))
             return await ConcreteCodecDispatchEvidence.RunAsync(args[1..]).ConfigureAwait(false);
 

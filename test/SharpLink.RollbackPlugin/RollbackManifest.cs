@@ -12,7 +12,7 @@ using SharpLink.Abstractions.Generated;
     SharpLinkGeneratedManifestVersions.Api,
     SharpLinkGeneratedManifestVersions.Protocol,
     "rollback-test",
-    SharpLinkGeneratedManifestVersions.AbiIdentity)]
+    SharpLinkGeneratedManifestVersions.AbiIdentity, SharpLinkGeneratedManifestVersions.Schema)]
 
 namespace SharpLink.RollbackPlugin;
 

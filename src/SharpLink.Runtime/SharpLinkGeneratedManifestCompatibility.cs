@@ -73,9 +73,11 @@ internal static class SharpLinkGeneratedManifestCompatibility
                 var arguments = attribute.ConstructorArguments;
                 var locatorApi = arguments.Count >= 2 && arguments[1].Value is int declaredApi ? declaredApi : 0;
                 var locatorProtocol = arguments.Count >= 3 && arguments[2].Value is int declaredProtocol ? declaredProtocol : 0;
-                var actualIdentity = arguments.Count == 5 ? arguments[4].Value as string : null;
+                var actualIdentity = arguments.Count >= 5 ? arguments[4].Value as string : null;
+                var schema = arguments.Count == 6 && arguments[5].Value is int declaredSchema ? declaredSchema : 0;
                 if (locatorApi != SharpLinkGeneratedManifestVersions.Api ||
                     locatorProtocol != SharpLinkGeneratedManifestVersions.Protocol ||
+                    schema != SharpLinkGeneratedManifestVersions.Schema ||
                     !string.Equals(actualIdentity, SharpLinkGeneratedManifestVersions.AbiIdentity, StringComparison.Ordinal))
                 {
                     return Error(
@@ -84,7 +86,7 @@ internal static class SharpLinkGeneratedManifestCompatibility
                             locatorApi,
                             locatorProtocol,
                             TryGetGeneratorVersion(manifest),
-                            actualIdentity ?? "<missing: pre-current ABI locator>"),
+                            actualIdentity ?? "<missing: pre-current ABI locator>", schema),
                         owner,
                         "Manifest");
                 }
@@ -127,12 +129,14 @@ internal static class SharpLinkGeneratedManifestCompatibility
         int actualApiVersion,
         int actualProtocolVersion,
         string? generatorVersion,
-        string? actualAbiIdentity = null)
+        string? actualAbiIdentity = null,
+        int? schemaVersion = null)
         => $"Manifest compatibility mismatch: " +
            $"API {actualApiVersion}/{SharpLinkGeneratedManifestVersions.Api}, " +
            $"Protocol {actualProtocolVersion}/{SharpLinkGeneratedManifestVersions.Protocol}, " +
            $"ABI '{(string.IsNullOrWhiteSpace(actualAbiIdentity) ? "<unknown>" : actualAbiIdentity)}'/{SharpLinkGeneratedManifestVersions.AbiIdentity}, " +
            $"Generator '{(string.IsNullOrWhiteSpace(generatorVersion) ? "<unknown>" : generatorVersion)}'. " +
+           (schemaVersion is null ? "" : $"Schema {schemaVersion}/{SharpLinkGeneratedManifestVersions.Schema}. ") +
            "Action: delete stale generated outputs, then regenerate and rebuild this assembly " +
            "with the SharpLink SDK version that matches the current Runtime.";
 

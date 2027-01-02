@@ -16,6 +16,14 @@ class ReleaseVersionsTests(unittest.TestCase):
             {"Protocol minor": 5},
         )
 
+    def test_generated_version_bindings_reject_stamp_drift(self):
+        root = Path(__file__).resolve().parents[2]
+        stamps = {"Generated ABI": 7, "Protocol major": 4, "Generated schema format": 1}
+        versions.verify_generated_bindings(root, "5.0.0", stamps)
+        for key in stamps:
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "ABI identity"):
+                versions.verify_generated_bindings(root, "5.0.0", {**stamps, key: stamps[key] + 1})
+
     def test_check_only_install_commands_and_package_references(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "example.md"
@@ -26,6 +34,17 @@ class ReleaseVersionsTests(unittest.TestCase):
                 '<PackageReference Include="SharpLink.Sdk" Version="4.1.0" />\n'
                 '|`dotnet tool install --global SharpLink.Cli --version 4.1.0`|\n', encoding="utf-8")
             versions.verify_install_examples(path, "4.1.0")
+
+    def test_v5_rejects_unrelated_package_even_with_correct_pin(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "example.md"
+            path.write_text("dotnet add package SharpLink.Core --version 5.0.0", encoding="utf-8")
+            versions.verify_install_examples(path, "5.0.0")
+            for line in ('<PackageReference Include="SharpLink" Version="5.0.0" />',
+                         'dotnet add package sharplink --version 5.0.0'):
+                with self.subTest(line=line), self.assertRaisesRegex(ValueError, "Use SharpLink.Core"):
+                    path.write_text(line, encoding="utf-8")
+                    versions.verify_install_examples(path, "5.0.0")
 
     def test_stale_or_missing_install_version_is_rejected_even_after_a_correct_pin(self):
         with TemporaryDirectory() as directory:

@@ -1,60 +1,61 @@
 # SharpLink 文档
 
-本文档适用于 SharpLink `4.1.0`。从 4.0 升级需要调整接口并重新编译，从 3.x 升级还需要分组部署。请先阅读[迁移指南](migration.md)。公开 API 的精确参数、返回值和异常语义同时通过 NuGet 包内 XML 文档提供。
+**5.0 候选版尚未发布。** 应用引用 `SharpLink.Core`，纯契约项目引用 `SharpLink.Sdk`。使用同一批次的本地候选包，或直接运行仓库中的源码示例。升级时请按[迁移指南](migration.md)重新生成契约、重建应用与插件，将 5.0 和 4.x 部署到独立端点。
 
 ## 学习路径
 
-1. [快速开始](getting-started.md)：包引用、契约、服务、Client/Server 生命周期。
-2. [公开 RPC 语义](public-rpc-semantics.md)：面向 code review 的 deadline、readiness、OneWay、replacement 与 retry 边界。
-3. [Control-plane result 与异常契约](control-plane-results.md)：运行时配置更新、集群操作的结构化结果与异常边界。
-4. [Desired Session Configuration 与 Rolling Refresh](session-refresh.md)：new-session-only runtime publication、generation 与蓝绿 Session replacement。
-5. [契约与序列化](contracts-and-codecs.md)：五类 RPC、DTO 规则、原生 Codec、SharpPack 与 Adapter。
-6. [调用、流式与取消](calls-and-streaming.md)：deadline、metadata、背压、OneWay 和取消契约。
-7. [传输与部署](transports.md)：TCP/TLS、UDS、NamedPipe、AnonymousPipe、SharedMemory 与 NativeAOT。
-8. [安全](security.md)：认证、授权、TLS、原始结构体序列化边界和错误信息边界。
-9. [服务发现与韧性](resilience.md)：连接池、静态/动态端点、负载均衡、Retry、Circuit Breaker。
-10. [服务端接入控制](admission-control.md)：并发、速率、排队和分区限制。
-11. [Hosting 与服务生命周期](hosting-and-services.md)：Generic Host、DI、健康检查、排空与动态模块。
-12. [拦截器与可观测性](observability.md)：Interceptor、Activity、Meter 与日志事件。
-13. [多集群与动态模块](dynamic-modules-and-multicluster.md)：编译期路由、动态注册/替换/注销和 ALC 所有权。
-14. [在现有连接上协调服务换代](coordinated-version-change.md)：启用协调、选择参与者、确认恢复和排空。应用自定义清单见 [部署清单 RPC](generation-control.md)。
-15. [限制与调优](limits-and-tuning.md)：默认值、硬上限和性能 Profile。
-16. [故障排查](troubleshooting.md)：常见配置、协议、资源和生命周期错误。
-17. [双向 Peer RPC](peer-rpc.md)介绍身份、同连接回调和排空。
-18. [Schema 和动态客户端](schema-dynamic-client.md)介绍如何发现契约、绑定并调用。
-19. [JSON-RPC 网关](json-rpc.md)包含 Python 与 Node.js 的请求和流式示例。
-20. [SharpLink CLI](cli.md)介绍安装、检查契约和生成客户端接口。
-21. [迁移到 4.1](migration.md)涵盖 API 变更、重新生成和滚动升级。
-22. [共享运行时上下文](shared-runtime-context.md)说明多个客户端和服务端如何共用资源与安排释放顺序。
-23. [在 JIT 宿主中使用本地生成的 DTO](dynamic-client-emit.md)介绍可选的 Emit 扩展及其适用范围。
-
-深入资料：[架构总览](architecture.md)（[Generator](architecture-generator.md) / [Runtime](architecture-runtime.md) / [Client](architecture-client.md) / [Server](architecture-server.md)）、[生产项目引用边界](project-reference-boundaries.md)、[测试项目引用边界](test-project-reference-boundaries.md)、[构建计划与 Builder 单次使用](runtime-phase-11-build-plan.md)、[Protocol v3](protocol-v3.md)、[3.x 的 Protocol v2](protocol-v2.md)、[Desired Session Configuration 与 Rolling Refresh](session-refresh.md)、[UnsafeBlit 兼容性](codec-compatibility.md)、[UnsafeBlit padding 安全评估](unsafe-blit-padding-security.md)、[负载工具](loadtest.md)、[性能基线](performance.md)、[Issue #430 Zstd 可行性与性能证据](issue-430-zstd-evidence.md)、[发布流程](releasing.md)。
-
-工程与 CI 资料：[ADR 约定](adr/README.md)、[CI validation tiers](ci-validation-tiers.md)、[PR Fast gate](pr-fast.md)。
-
-## 历史设计记录
-
-[#775 N0：单一契约通道合同冻结](issue-775-n0-contract.md) 保留早期 API/ABI、wire、容量和排队边界的设计背景。当前调用与部署说明以上述用户文档为准。
+1. [快速开始](getting-started.md)在一个项目里使用 `SharpLinkNode` 调用加法服务，预期输出 `42`。要拆分契约、服务端与客户端，请按 [README](../README.md) 运行 Quick Start。
+2. [Hosting 与服务生命周期](hosting-and-services.md)介绍如何启动节点、发布服务、持有注册句柄和停止节点。
+3. [公开 RPC 语义](public-rpc-semantics.md)说明怎样选择会话或逻辑目标、准备代理和处理重试。[调用、流式与取消](calls-and-streaming.md)说明截止时间、OneWay 与流的结束条件。
+4. [Protocol v4](protocol-v4.md)记录 5.0 原生会话的握手、方向、绑定和帧格式。[传输与部署](transports.md)开头的「5.0 节点和 QUIC」介绍 TCP 和 QUIC 入口。
 
 ## 特性与可运行证据
 
-| 能力 | 文档 | Demo |
-|---|---|---|
-| 基本 Unary、DTO、SharpPack | 快速开始、契约与序列化 | `demo/HelloWorld` |
-| 五类调用与背压 | 调用、流式与取消 | `demo/Streaming`、`demo/Oneway` |
-| 取消与 deadline | 公开 RPC 语义、调用、流式与取消 | `demo/Cancel`、`demo/Timeout` |
-| Generic Host、健康检查 | Hosting 与服务生命周期 | `demo/HostApplication` |
-| 结构化日志 | 拦截器与可观测性 | `demo/Log` |
-| 认证、身份、scope/tenant | 安全 | `demo/Security` |
-| 协商压缩 | 契约与序列化、限制与调优 | `demo/Compression` |
-| 并发接入控制 | 服务端接入控制 | `demo/AdmissionControl` |
-| Interceptor 与 ActivitySource | 拦截器与可观测性 | `demo/InterceptorsTelemetry` |
-| 静态端点、负载均衡、Retry、Breaker | 公开 RPC 语义、服务发现与韧性 | `demo/Resilience` |
-| 五种内置传输 | 传输与部署 | `demo/TransportMatrix` |
-| 编译期多集群路由 | 公开 RPC 语义、多集群与动态模块 | `demo/MultiCluster` |
-| 分离契约/服务/客户端部署 | 快速开始 | `demo/SeparatedContracts`、`SeparatedServer`、`SeparatedClient` |
+| 目标 | 5.0 文档或 API | 示例或集成测试 |
+| --- | --- | --- |
+| 分离部署并完成首次调用 | [包与消费者边界](nuget-package-boundaries.md) | [契约](../samples/QuickStart.Contracts/GreetingContracts.cs)、[服务端](../samples/QuickStart.Server/Program.cs)、[客户端](../samples/QuickStart.Client/Program.cs) |
+| 在同一会话上回调、上传多个输入流、双工通信 | [调用与流](calls-and-streaming.md) | [双向调用与换代](../test/SharpLink.IntegrationTests/NodeV5Tests.cs) |
+| 在 Generic Host 中管理节点和依赖作用域 | [Hosting](hosting-and-services.md) | [命名节点与作用域](../test/SharpLink.IntegrationTests/NodeV5HostingTests.cs) |
+| 设置连接池就绪条件并更新端点 | [NodeTargetOptions 与 RpcTarget](../src/SharpLink.Server/Node/NodeTargets.cs) | [等待就绪](../test/SharpLink.IntegrationTests/NodeV5TargetWaitTests.cs)、[变更回执](../test/SharpLink.IntegrationTests/NodeV5TargetChangeTests.cs) |
+| 在现有会话上协调服务换代 | [Protocol v4](protocol-v4.md) | [双方确认、切换与旧流排空](../test/SharpLink.IntegrationTests/NodeV5CoordinationTests.cs) |
+| 在一个 QUIC 连接上建立多个会话 | [传输与部署](transports.md) | [QUIC 回环](../samples/Quic/README.md) |
+| 从 Python 或 Node.js 发起调用 | [JSON-RPC 网关](json-rpc.md) | [报价服务与脚本](../samples/JsonRpc.Gateway/README.md) |
 
-动态程序集需要独立可卸载 `AssemblyLoadContext` 和外部插件文件，无法在单文件入门 Demo 中真实证明卸载。该能力由 `SharpLink.DynamicContracts`、`SharpLink.DynamicServices` 与 IntegrationTests 的注册、替换、排空、回滚和 collectible ALC 场景验证。
+没有预编译契约时，可用 [CLI](cli.md) 检查服务并拉取接口，或从 .NET 使用 [Schema 和动态客户端](schema-dynamic-client.md) 直接调用。在支持动态代码的 JIT 宿主中也可以[生成本地 DTO 与编解码器](dynamic-client-emit.md)。
+
+## 开发与验收
+
+[RFC-501 至 RFC-530](rfc/5.0/README.md)记录设计提案。核对已实现的签名时，请查阅[候选 API 清单](../eng/public-api/5.0.0/)及对应程序集的 XML 文档。各项验证的提交、范围与缺口见[验收进度](rfc/5.0/PROGRESS.md)、[证据索引](rfc/5.0/TEST-EVIDENCE.md)和[配置变更矩阵](rfc/5.0/CHANGE-MATRIX.md)。
+
+- [生产项目引用边界](project-reference-boundaries.md)、[测试项目引用边界](test-project-reference-boundaries.md)、[ADR 约定](adr/README.md)
+- [CI 分层](ci-validation-tiers.md)、[PR Fast](pr-fast.md)、[发布流程](releasing.md)
+- [5.0 性能验证](../eng/perf/v5/README.md)、[负载工具](loadtest.md)、[历史性能基线](performance.md)、[Zstd 可行性与性能证据](issue-430-zstd-evidence.md)
+
+## 旧版 Builder 与历史资料
+
+以下资料保留了 4.x 的 Client/Server Builder、Protocol v3 或更早版本的示例。维护旧代码时可按主题查阅。5.0 Node 的 API 和默认值请查阅上方学习路径和[节点配置](../src/SharpLink.Server/Node/SharpLinkNodeBuilder.cs)。
+
+- [契约与序列化](contracts-and-codecs.md)、[UnsafeBlit 兼容性](codec-compatibility.md)、[UnsafeBlit padding 安全评估](unsafe-blit-padding-security.md)
+- [共享运行时上下文](shared-runtime-context.md)、[双向 Peer RPC](peer-rpc.md)、[Protocol v3](protocol-v3.md)、[Protocol v2](protocol-v2.md)
+- [控制操作结果与异常](control-plane-results.md)、[会话配置与滚动更新](session-refresh.md)、[服务发现与韧性](resilience.md)、[接入控制](admission-control.md)
+- [安全](security.md)、[拦截器与可观测性](observability.md)、[运行时替换拦截器](runtime-interceptors.md)、[限制与调优](limits-and-tuning.md)、[故障排查](troubleshooting.md)
+- [多集群与动态模块](dynamic-modules-and-multicluster.md)、[协调服务换代](coordinated-version-change.md)、[部署清单 RPC](generation-control.md)
+- [架构总览](architecture.md)、[Generator](architecture-generator.md)、[Runtime](architecture-runtime.md)、[Client](architecture-client.md)、[Server](architecture-server.md)、[构建计划与 Builder 单次使用](runtime-phase-11-build-plan.md)
+
+### 旧版示例
+
+[demo 目录](../demo/)保留以下示例，便于维护旧版 Builder 和对照迁移前的行为。
+
+- [Unary 与 DTO](../demo/HelloWorld/)、[流式](../demo/Streaming/)、[OneWay](../demo/Oneway/)、[取消](../demo/Cancel/)、[超时](../demo/Timeout/)
+- [Host 与健康检查](../demo/HostApplication/)、[日志](../demo/Log/)、[拦截器与遥测](../demo/InterceptorsTelemetry/)、[身份与权限](../demo/Security/)
+- [压缩](../demo/Compression/)、[接入控制](../demo/AdmissionControl/)、[韧性](../demo/Resilience/)、[传输矩阵](../demo/TransportMatrix/)、[多集群](../demo/MultiCluster/)
+- 分离部署的[契约](../demo/SeparatedContracts/)、[服务端](../demo/SeparatedServer/)和[客户端](../demo/SeparatedClient/)
+
+动态程序集的加载、替换与卸载涉及独立的 `AssemblyLoadContext` 和外部插件文件。相关用例见 [IntegrationTests](../test/SharpLink.IntegrationTests/)、[动态契约](../test/SharpLink.DynamicContracts/)与[动态服务](../test/SharpLink.DynamicServices/)。
+
+## 历史设计记录
+
+[#775 N0 单一契约通道合同冻结](issue-775-n0-contract.md)保留早期 API、ABI、线协议、容量和排队边界的设计背景。
 
 ## 文档接受标准
 
@@ -63,4 +64,3 @@
 - 所有 Demo 必须在 Release 下构建并运行成功。
 - 文档链接、命令、默认值和限制必须可由当前代码或自动化测试验证。
 - 性能数字只在固定环境、精确提交和明确负载下发布，不把历史开发机结果当作当前版本承诺。
-- [Runtime interceptor replacement](runtime-interceptors.md)

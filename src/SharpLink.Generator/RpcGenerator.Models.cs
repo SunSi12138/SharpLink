@@ -22,6 +22,8 @@ internal sealed record RpcInterfaceModel(
     EquatableArray<string> AssemblyDependencies,
     Location? Location);
 
+internal sealed record MethodShape(long Contract, long Method, string Projection, string Wire);
+
 internal sealed record RpcMethodModel(
     string Name,
     string ReturnType,
@@ -48,6 +50,7 @@ internal sealed record RpcMethodModel(
     string? StreamItemEnumUnderlyingType,
     Location? Location)
 {
+    internal MethodShape? SchemaShape { get; init; }
     internal UnaryRequestProjectionModel? UnaryRequest { get; init; }
 
     internal bool ReturnsValueTask => ReturnType.StartsWith(
@@ -229,6 +232,7 @@ internal sealed record GeneratedCodecModel(
     Location? Location)
 {
     public GeneratedUnsafeBlitRequirementModel? UnsafeBlitRequirement { get; init; }
+    public EquatableArray<CollectionBinding> CollectionBindings { get; init; } = ImmutableArray<CollectionBinding>.Empty;
     public bool ElementIsString { get; init; }
     public bool CustomCodecSupportsConcreteDispatch { get; init; }
     public ulong CodecHashHigh { get; init; }

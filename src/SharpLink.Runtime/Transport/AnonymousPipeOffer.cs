@@ -24,8 +24,9 @@ public readonly record struct AnonymousPipeOffer(string InHandle, string OutHand
 
     /// <summary>Consumes an allocated offer to create a one-shot client factory in the server's process.</summary>
     /// <remarks>
-    /// The client and server share ownership of the local safe handles. Disposing this offer or calling
-    /// <see cref="CompleteHandleTransfer"/> afterward does not close those handles; connection cleanup does.
+    /// The factory takes ownership of the local client handles. Dispose the factory if the offer is unused.
+    /// Once a connection attempt starts, that attempt owns both handles. Disposing this offer or calling
+    /// <see cref="CompleteHandleTransfer"/> afterward leaves them with their new owner.
     /// Do not pass this offer's handle strings to a client in the same process.
     /// </remarks>
     /// <exception cref="InvalidOperationException">The offer was not allocated by a listener or was already consumed.</exception>

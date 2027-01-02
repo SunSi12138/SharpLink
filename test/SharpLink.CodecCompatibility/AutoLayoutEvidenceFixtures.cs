@@ -6,9 +6,17 @@ namespace SharpLink.CodecCompatibility;
 
 internal static class AutoLayoutEvidenceFixtures
 {
-    internal static IReadOnlyList<IFixture> Create()
+    internal static readonly DateTimeOffset SampleTime = new(2026, 8, 31, 13, 45, 12, TimeSpan.FromHours(5.5));
+
+    // Default struct equality checks the other fields but compares DateTimeOffset by instant.
+    private static Func<T, T, bool> WithExactTime<T>(Func<T, DateTimeOffset> time)
+        => (left, right) => EqualityComparer<T>.Default.Equals(left, right)
+            && FixtureRegistry.SameDateTimeOffset(time(left), time(right));
+
+    internal static IReadOnlyList<IFixture> Create() => Create(SampleTime);
+
+    internal static IReadOnlyList<IFixture> Create(DateTimeOffset offset)
     {
-        var offset = new DateTimeOffset(2026, 8, 31, 13, 45, 12, TimeSpan.FromHours(5.5));
         var guid = Guid.Parse("00112233-4455-6677-8899-aabbccddeeff");
         var mixed = new AutoMixed
         {
@@ -23,13 +31,14 @@ internal static class AutoLayoutEvidenceFixtures
 
         return
         [
-            new Fixture<AutoMixed>("AutoMixed", "auto-layout-release-scoped", mixed),
+            new Fixture<AutoMixed>("AutoMixed", "auto-layout-release-scoped", mixed,
+                WithExactTime(static (AutoMixed x) => x.G)),
             new Fixture<AutoNested>("AutoNested", "auto-layout-release-scoped", new AutoNested
             {
                 Prefix = 0x31,
                 Inner = mixed,
                 Tail = 0x1122334455667788
-            }),
+            }, WithExactTime(static (AutoNested x) => x.Inner.G)),
             new Fixture<AutoGeneric<byte>>("AutoGenericByte", "auto-layout-release-scoped", new AutoGeneric<byte>
             {
                 Prefix = 0x41,
@@ -53,7 +62,7 @@ internal static class AutoLayoutEvidenceFixtures
                 Prefix = 0x44,
                 Value = offset,
                 Tail = 0x3132333435363738
-            }),
+            }, WithExactTime(static (AutoGeneric<DateTimeOffset> x) => x.Value)),
             new Fixture<AutoPaddingHeavy>("AutoPaddingHeavy", "auto-layout-release-scoped", new AutoPaddingHeavy
             {
                 Prefix = 0x51,
@@ -65,13 +74,13 @@ internal static class AutoLayoutEvidenceFixtures
                 Prefix = 0x61,
                 Value = offset,
                 Tail = 0x5152535455565758
-            }),
+            }, WithExactTime(static (DateTimeOffsetContainer x) => x.Value)),
             new Fixture<AutoDateTimeOffsetContainer>("AutoDateTimeOffsetContainer", "auto-layout-release-scoped", new AutoDateTimeOffsetContainer
             {
                 Prefix = 0x62,
                 Value = offset,
                 Tail = 0x6162636465666768
-            })
+            }, WithExactTime(static (AutoDateTimeOffsetContainer x) => x.Value))
         ];
     }
 }

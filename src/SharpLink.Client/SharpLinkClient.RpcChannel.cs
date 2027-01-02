@@ -152,7 +152,10 @@ internal sealed partial class SharpLinkClient
 
     private async Task ReconnectLoopAsync(SemaphoreSlim signal)
     {
-        while (!_shutdownCts.IsCancellationRequested)
+        // Stop closes admission before it cancels the shutdown token. A
+        // graceful drain can keep that interval open for the entire grace
+        // period. Missing Ready slots in that interval are not dial demand.
+        while (Volatile.Read(ref _stopStarted) == 0)
         {
             try
             {
@@ -168,8 +171,8 @@ internal sealed partial class SharpLinkClient
             if (PendingInitialBatch is { } initial)
                 await initial.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
 
-            while (!_shutdownCts.IsCancellationRequested &&
-                   ReadyConnectionCount < _connectionPoolOptions.MinConnections)
+            while (ReadyConnectionCount < _connectionPoolOptions.MinConnections &&
+                   Volatile.Read(ref _stopStarted) == 0)
             {
                 var generation = CaptureReconnectPolicy();
                 var baseDelay = ResolveReconnectDelay(Volatile.Read(ref _reconnectDelayTicks), generation.Policy);
@@ -178,8 +181,12 @@ internal sealed partial class SharpLinkClient
                 {
                     if (!await WaitForReconnectDelayAsync(baseDelay, generation, _shutdownCts.Token).ConfigureAwait(false))
                         continue;
+                    if (Volatile.Read(ref _stopStarted) != 0)
+                        return;
                     SharpLinkTelemetry.ReconnectAttempt();
                     await ConnectOneAsync(_shutdownCts.Token, origin).ConfigureAwait(false);
+                    if (Volatile.Read(ref _stopStarted) != 0)
+                        return;
                     PublishReadyState();
                     var completionPolicy = generation.Policy;
                     if (IsCurrentReconnectPolicyGeneration(generation))
@@ -195,6 +202,8 @@ internal sealed partial class SharpLinkClient
                 }
                 catch (Exception ex)
                 {
+                    if (Volatile.Read(ref _stopStarted) != 0)
+                        return;
                     using var scope = BeginSessionLogScope(_logger, "reconnect");
                     LogDialFailure(_logger, nameof(ReconnectLoopAsync), ex, origin);
                     var completionPolicy = generation.Policy;

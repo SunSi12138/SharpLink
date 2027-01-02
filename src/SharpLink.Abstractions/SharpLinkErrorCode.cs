@@ -46,5 +46,9 @@ public enum SharpLinkErrorCode
     /// <summary>The requested operation is recognized but not implemented.</summary>
     Unimplemented = 20,
     /// <summary>The endpoint encountered an unexpected internal failure.</summary>
-    Internal = 21
+    Internal = 21,
+    /// <summary>The bound route generation no longer grants new calls.</summary>
+    RouteRetired = 22,
+    /// <summary>The proxy requires an explicit binding before use.</summary>
+    NotPrepared = 23
 }

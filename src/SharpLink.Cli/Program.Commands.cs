@@ -4,7 +4,6 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using SharpLink.Abstractions;
-using SharpLink.Client;
 using SharpLink.DynamicClient;
 using SharpLink.Schema;
 
@@ -13,10 +12,10 @@ namespace SharpLink.Cli;
 internal static partial class Program
 {
     private static async Task RunConnectedAsync(
-        ISharpLinkClient client, Options options, TextWriter output, CancellationToken ct)
+        ISharpLinkSchemaPeer client, Options options, TextWriter output, TextWriter error, CancellationToken ct, CancellationToken caller)
     {
-        if (!options.Assembly && long.TryParse(options.Contract, NumberStyles.AllowLeadingSign,
-            CultureInfo.InvariantCulture, out var id) && id != 0)
+        if (long.TryParse(options.Contract, NumberStyles.AllowLeadingSign,
+            CultureInfo.InvariantCulture, out var id) && id != 0 && !options.Assembly)
         {
             var direct = await client.GetSchemaAsync(id, ct);
             if (direct.Entry.ContractId != id)
@@ -46,18 +45,28 @@ internal static partial class Program
             return;
         }
 
-        var matches = entries.Where(e => e.ContractName == options.Contract ||
-            e.ContractId.ToString(CultureInfo.InvariantCulture) == options.Contract).ToArray();
-        if (matches.Length != 1)
-            throw new InvalidDataException("Expected exactly one visible contract matching the name or ID.");
-        var selected = matches[0];
+        var selected = id == 0
+            ? SharpLinkDynamicClient.ResolveName(entries, options.Contract!)
+            : entries.SingleOrDefault(e => e.ContractId == id)
+                ?? throw new SharpLinkException(SharpLinkErrorCode.NotFound, "No visible contract with this ID.");
         if (options.Assembly)
         {
+            if (options.Verbose)
+                await error.WriteLineAsync($"Contract {selected.ContractId} owner {selected.AssemblyHash}");
             var assembly = new ContractSource.AssemblySource(selected.AssemblyHash);
             foreach (var entry in entries.Where(e => e.AssemblyHash == selected.AssemblyHash).OrderBy(e => e.ContractId))
             {
-                var document = await FetchAsync(client, entry, ct);
-                assembly.Add(Decode(document));
+                try
+                {
+                    var document = await FetchAsync(client, entry, ct);
+                    assembly.Add(Decode(document));
+                }
+                catch (Exception failure) when (failure is InvalidDataException or SharpLinkException)
+                {
+                    // A missing or inconsistent document cannot identify itself. Use the requested entry.
+                    failure.Data["ContractId"] ??= entry.ContractId;
+                    throw;
+                }
             }
             await WriteAsync(assembly.Finish(), options, output, ct);
             return;
@@ -67,9 +76,11 @@ internal static partial class Program
 
         async Task ConsumeAsync(SharpLinkSchemaDocument document)
         {
+            if (options.Verbose)
+                await error.WriteLineAsync($"Contract {document.Entry.ContractId} owner {document.Entry.AssemblyHash}");
             if (options.Command == "call")
             {
-                await InvokeAsync(SharpLinkDynamicClient.Create(client, document), options, output, ct);
+                await InvokeAsync(SharpLinkDynamicClient.Create(client, document), options, output, error, ct, caller);
                 return;
             }
             var schema = Decode(document);
@@ -79,26 +90,42 @@ internal static partial class Program
     }
 
     private static async Task<SharpLinkSchemaDocument> FetchAsync(
-        ISharpLinkClient client, SharpLinkSchemaEntry entry, CancellationToken ct)
+        ISharpLinkSchemaPeer client, SharpLinkSchemaEntry entry, CancellationToken ct)
     {
         var document = await client.GetSchemaAsync(entry.ContractId, ct);
-        if (document.Entry != entry)
-            throw new InvalidDataException("Contract identity changed between list and get.");
-        return document;
+        var current = document.Entry;
+        if (current == entry) return document;
+
+        // Prefer the changed identity over a revision that advanced with it.
+        var path = current.ContractId != entry.ContractId ? "contractId" :
+            current.ContractName != entry.ContractName ? "contractName" :
+            current.AssemblyHash != entry.AssemblyHash ? "assemblyHash" :
+            current.PublisherEpoch != entry.PublisherEpoch ? "publisherEpoch" :
+            current.CatalogRevision != entry.CatalogRevision ? "catalogRevision" : "$";
+        throw new InvalidDataException("Contract identity changed between list and get.")
+        {
+            Data = { ["SchemaPath"] = path }
+        };
     }
 
     private static SharpLinkContractSchema Decode(SharpLinkSchemaDocument document)
     {
-        var schema = SharpLinkSchemaCodec.Decode(document.Utf8Json.Span);
+        var schema = DecodeSchema(document.Utf8Json.Span);
         var name = schema.Namespace.Length == 0 ? schema.ContractName : schema.Namespace + "." + schema.ContractName;
-        if (document.Entry.ContractId != schema.ContractId || document.Entry.ContractName != name ||
-            document.Entry.AssemblyHash.IsEmpty)
-            throw new InvalidDataException("The document does not match its discovery entry.");
+        if (document.Entry.ContractId != schema.ContractId)
+            throw Mismatch("contractId");
+        if (document.Entry.ContractName != name)
+            throw Mismatch("contractName");
+        if (document.Entry.AssemblyHash.IsEmpty || document.Entry.AssemblyHash != schema.AssemblyHash)
+            throw Mismatch("assemblyHash");
         return schema;
+
+        static InvalidDataException Mismatch(string path)
+            => new("The document does not match its discovery entry.") { Data = { ["SchemaPath"] = path } };
     }
 
     private static async Task InvokeAsync(
-        SharpLinkDynamicClient client, Options options, TextWriter output, CancellationToken ct)
+        SharpLinkDynamicClient client, Options options, TextWriter output, TextWriter error, CancellationToken ct, CancellationToken caller)
     {
         if (options.PortableOnly)
             SharpLinkPortableWireProfile.Validate(client.Schema);
@@ -107,28 +134,33 @@ internal static partial class Program
         if (candidates.Length != 1)
             throw new UsageException("Unknown method.");
         var method = candidates[0];
+        if (options.Verbose) await error.WriteLineAsync($"Method {method.MethodId} shape {method.Kind}");
         var input = method.Streams is { Count: > 0 };
         var streaming = method.Kind is SchemaMethodKind.ServerStream or SchemaMethodKind.Duplex ||
             method.HasStreamResponse;
         var arguments = options.Json is null ? ReadOnlyMemory<byte>.Empty : Encoding.UTF8.GetBytes(options.Json);
         if (input != (options.Streams is not null))
             throw new UsageException("Supply --streams only for methods with input streams.");
-        using var document = options.Streams is null ? null :
-            JsonDocument.Parse(options.Streams, new JsonDocumentOptions { AllowDuplicateProperties = false });
         var streams = new Dictionary<string, IAsyncEnumerable<ReadOnlyMemory<byte>>>(StringComparer.Ordinal);
-        if (document is not null)
+        if (options.Streams is not null)
         {
-            if (document.RootElement.ValueKind != JsonValueKind.Object)
+            // A terminal response can release the reader before the node has joined every
+            // upload. Let the iterators own their JSON instead of disposing it with this call.
+            var root = JsonElement.Parse(options.Streams, new JsonDocumentOptions { AllowDuplicateProperties = false });
+            if (root.ValueKind != JsonValueKind.Object)
                 throw new UsageException("Expected a JSON object containing named stream arrays.");
-            foreach (var property in document.RootElement.EnumerateObject())
-            {
-                if (property.Value.ValueKind != JsonValueKind.Array)
-                    throw new UsageException("Expected a JSON array for every input stream.");
-                streams.Add(property.Name, Values(property.Value, ct));
-            }
             var expected = method.Streams!;
-            if (expected.Count != streams.Count || expected.Any(f => !streams.ContainsKey(f.Name)))
+            if (root.GetPropertyCount() != expected.Count)
                 throw new UsageException("The supplied stream names do not match the method.");
+            var diagnostics = options.Verbose ? TextWriter.Synchronized(error) : null;
+            foreach (var field in expected)
+            {
+                if (!root.TryGetProperty(field.Name, out var array))
+                    throw new UsageException("The supplied stream names do not match the method.");
+                if (array.ValueKind != JsonValueKind.Array)
+                    throw new UsageException("Expected a JSON array for every input stream.");
+                streams.Add(field.Name, Values(array, field.Slot, diagnostics));
+            }
         }
         if (!streaming)
         {
@@ -139,21 +171,72 @@ internal static partial class Program
             return;
         }
 
-        var responses = input
-            ? client.InvokeDuplexStreamingAsync(name, streams, arguments, cancellationToken: ct)
-            : client.InvokeServerStreamingAsync(name, arguments, cancellationToken: ct);
-        await foreach (var bytes in responses.WithCancellation(ct))
-            await output.WriteLineAsync(Encoding.UTF8.GetString(bytes).AsMemory(), ct);
+        long count = 0;
+        var exit = 0;
+        try
+        {
+            var responses = input
+                ? client.InvokeDuplexStreamingAsync(name, streams, arguments, cancellationToken: ct)
+                : client.InvokeServerStreamingAsync(name, arguments, cancellationToken: ct);
+            await foreach (var bytes in responses.WithCancellation(ct))
+            {
+                var item = $$$"""{"type":"item","seq":{{{count.ToString(CultureInfo.InvariantCulture)}}},"data":{{{Encoding.UTF8.GetString(bytes)}}}}""";
+                await output.WriteLineAsync(item.AsMemory(), ct);
+                count++;
+            }
+        }
+        catch (Exception failure)
+        {
+            exit = ExitCode(failure, caller);
+            // The terminal and the process must report the same outcome, even if
+            // an interrupt arrives while the terminal is written or uploads drain.
+            throw new StreamFailure(failure, exit);
+        }
+        finally
+        {
+            // Write one terminal record even when the producer or the caller cancels.
+            var status = exit switch
+            {
+                0 => "ok",
+                6 => "timeout",
+                130 => "cancelled",
+                _ => "error"
+            };
+            await output.WriteLineAsync($$$"""{"type":"terminal","count":{{{count.ToString(CultureInfo.InvariantCulture)}}},"status":"{{{status}}}"}""");
+        }
     }
 
-    private static async IAsyncEnumerable<ReadOnlyMemory<byte>> Values(
-        JsonElement array, [EnumeratorCancellation] CancellationToken ct)
+    private sealed class StreamFailure(Exception error, int code) : Exception("The stream terminated.", error)
     {
-        await Task.CompletedTask;
-        foreach (var item in array.EnumerateArray())
+        internal int Code { get; } = code;
+    }
+
+    // The sender passes its per-upload token to GetAsyncEnumerator. It already
+    // includes call cancellation and is set before the credit wait wakes.
+    private static async IAsyncEnumerable<ReadOnlyMemory<byte>> Values(
+        JsonElement array, int slot, TextWriter? diagnostics, [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        var count = 0;
+        var completed = false;
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            yield return Encoding.UTF8.GetBytes(item.GetRawText());
+            foreach (var item in array.EnumerateArray())
+            {
+                ct.ThrowIfCancellationRequested();
+                var bytes = Encoding.UTF8.GetBytes(item.GetRawText());
+                count++;
+                yield return bytes;
+            }
+            completed = true;
+        }
+        finally
+        {
+            if (diagnostics is not null)
+            {
+                var status = completed ? "completed" : ct.IsCancellationRequested ? "cancelled" : "stopped";
+                await diagnostics.WriteLineAsync(FormattableString.Invariant(
+                    $"Upload slot {slot} exited count={count} status={status}"));
+            }
         }
     }
 }

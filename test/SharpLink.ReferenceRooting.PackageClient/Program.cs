@@ -21,6 +21,7 @@ public static class Program
         if (!string.Equals(result, "package-service:42", StringComparison.Ordinal))
             throw new InvalidOperationException($"Unexpected referenced package service result '{result}'.");
 
+        await ProjectionProbe.RunAsync(client, timeout.Token);
         Console.WriteLine("PACKAGE_REFERENCE_ROOTING_PASS");
         return 0;
     }

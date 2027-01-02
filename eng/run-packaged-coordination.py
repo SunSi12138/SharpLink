@@ -57,7 +57,7 @@ def verify_assets(assets, cache, manifest, version, expected_project):
             continue
         if library["type"] != "package":
             raise ValueError(f"Unexpected dependency type: {identity}")
-        if not name.startswith("SharpLink."):
+        if name != "SharpLink" and not name.startswith("SharpLink."):
             continue
         filename = f"{name}.{resolved_version}.nupkg"
         if resolved_version != version or filename not in manifest:
@@ -147,7 +147,7 @@ def main():
             config = ET.ElementTree(ET.fromstring("""<configuration>
               <packageSources><clear/></packageSources>
               <packageSourceMapping>
-                <packageSource key="product"><package pattern="SharpLink.*"/></packageSource>
+                <packageSource key="product"><package pattern="SharpLink"/><package pattern="SharpLink.*"/></packageSource>
                 <packageSource key="deps"><package pattern="Microsoft.*"/><package pattern="System.*"/>
                   <package pattern="SharpPack*"/></packageSource>
               </packageSourceMapping>
@@ -167,11 +167,14 @@ def main():
 
         props = ET.parse(ROOT / "Directory.Packages.props")
         sharp_pack = props.find(".//PackageVersion[@Include='SharpPack']").get("Version")
+        container = "Microsoft.Extensions.DependencyInjection"
+        di_version = props.find(f".//PackageVersion[@Include='{container}']").get("Version")
         projects = [
             stage_project(work, "SharpLink.DynamicContracts", CONTRACT,
                           released("Sdk", "Serializer.SharpPack") | {"SharpPack": sharp_pack}),
             stage_project(work, "SharpLink.DynamicServices", SERVICE, released("Sdk"), project_reference=CONTRACT),
-            stage_project(work, HOST, HOST, released("Client", "Server", "Sdk", "Serializer.SharpPack"), host=True),
+            stage_project(work, HOST, HOST, released("Core", "Sdk", "Serializer.SharpPack") |
+                          {container: f"[{di_version}]"}, host=True),
         ]
         r2 = None
         if args.cross_process:
@@ -189,8 +192,8 @@ def main():
             evidence["graphs"][label] = verify_assets(assets, cache, manifest, version,
                                                         CONTRACT if name == SERVICE else None)
             run(["dotnet", "build", project, "-c", "Release", "--no-restore", "--disable-build-servers"], label + ".build.log")
-        if not {"SharpLink.Client", "SharpLink.Server"} <= evidence["graphs"][HOST].keys():
-            raise ValueError("The host did not restore both product endpoint packages")
+        if "SharpLink.Core" not in evidence["graphs"][HOST]:
+            raise ValueError("The host did not restore the SharpLink.Core application package")
         plugins = work / "deployment"
         plugins.mkdir()
         for name in (CONTRACT, SERVICE):

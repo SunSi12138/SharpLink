@@ -5,6 +5,44 @@ namespace SharpLink.IntegrationTests;
 public sealed class ResponseMetadataIntegrationTests
 {
     [Test]
+    public async Task NativePeerPublishesErrorHeadersAndTrailersToTheirOwnObservation()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var pipe = "n5-error-meta-" + Guid.NewGuid().ToString("N");
+        var stage = new ObserveResponses();
+        await using var server = SharpLinkNode.CreateBuilder().ListenPipe("api", pipe).AllowAnonymous("api").Build();
+        await using var registered = await server.CreateServiceAsync<IResponseMetadataProbe>(
+            new Probe("错误"), Expose.On("api"), ct);
+        await using var client = SharpLinkNode.CreateBuilder().DialPipe("peer", pipe).AllowAnonymous("peer").Build();
+        await client.ReplaceInterceptorsAsync([SharpLinkInterceptorRegistration.Around(stage)], outbound: true,
+            cancellationToken: ct);
+        await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
+        var peer = await client.ConnectAsync("peer", ct);
+        var proxy = peer.GetProxy<IResponseMetadataProbe>();
+        try
+        {
+            await proxy.EchoAsync(3).AsTask().WaitAsync(ct);
+            throw new InvalidOperationException("Expected the unary application error.");
+        }
+        catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.InvalidArgument) { }
+        var unary = stage.Take();
+        Require(unary.ResponseHeaders?[0].Value == "错误" && unary.ResponseTrailers is null);
+        var prefix = new List<int>();
+        try
+        {
+            await foreach (var item in proxy.DownloadAsync().WithCancellation(ct)) prefix.Add(item);
+            throw new InvalidOperationException("Expected the stream application error.");
+        }
+        catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.InvalidArgument) { }
+        Require(prefix.SequenceEqual([11, 22]));
+        var stream = stage.Take();
+        Require(stream.ResponseTrailers?[0].Value == "错误" && stream.ResponseHeaders is null);
+        await proxy.AcknowledgeAsync().AsTask().WaitAsync(ct);
+        Require(stage.Take().ResponseHeaders?[0].Value == "ack" && peer.IsActive);
+    }
+
+    [Test]
     public async Task MetadataFollowsTheCompletedRequestAcrossSuspensionAckAndStreamEof()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));

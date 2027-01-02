@@ -2,15 +2,15 @@
 
 `SharpLink.DynamicClient.Emit` 适用于已发现一个契约、准备在同一宿主中高频重复调用的场景。构造客户端时会生成一批可回收的本地类型与读写委托。调用期间直接读写原生二进制载荷，省去 JSON 转换。首次构造和首次调用都有成本，请按契约版本复用实例。
 
-需要小端序、支持动态代码编译的完整 .NET JIT 宿主。构造函数和工厂方法均标有 `RequiresDynamicCode` 和 `RequiresUnreferencedCode`。NativeAOT、裁剪发布或流式调用请使用[解释型动态客户端](schema-dynamic-client.md)。该客户端及其依赖均无需引用 Emit 包。
+需要小端序、支持动态代码编译的完整 .NET JIT 宿主。构造函数和工厂方法均标有 `RequiresDynamicCode` 和 `RequiresUnreferencedCode`。NativeAOT、裁剪发布请使用[解释型动态客户端](schema-dynamic-client.md)。该客户端及其依赖均无需引用 Emit 包。
 
 ```sh
-dotnet add package SharpLink.DynamicClient.Emit --version 4.1.0
+dotnet add package SharpLink.DynamicClient.Emit --version 5.0.0
 ```
 
 ## 从现有连接调用
 
-服务端先按[发现配置](schema-dynamic-client.md)启用认证、授权与契约白名单。4.1 客户端为独立 Schema 视图申请授权时使用[严格指纹绑定](protocol-v3.md#严格指纹绑定)。4.0 服务端会拒绝这种绑定，混合部署时请先将所有可能接收请求的服务端升级到 4.1。
+服务端先按[发现配置](schema-dynamic-client.md)启用认证、授权与契约白名单。客户端使用发布者的程序集指纹和已验证的方法表绑定当前会话。
 
 以下示例假定已连接的 `client` 可见 `IJsonGateway.AddAsync(int left, int right)`。完整服务和连接过程见[原生 TCP 集成测试](../test/SharpLink.IntegrationTests/DynamicClientEmitTests.cs)。
 
@@ -44,11 +44,30 @@ static async Task<int> AddAsync(ISharpLinkClient client, CancellationToken ct)
 | Timestamp、Uuid | `PortableTimestamp`、`PortableUuid` |
 | String、GeneratedString、Bytes | `string`、`byte[]` |
 | Array、GeneratedArray | 元素类型匹配的数组 |
+| Map、GeneratedMap | `Dictionary<string,T>`，键按原文比较，生成布局分别为键和值分帧 |
+| Nullable、BuiltInNullable、GeneratedNullable | 可空标量或当前计划的 DTO，按 Schema 选择存在位和填充 |
+| DotNetGuid、DotNetDateTime | `Guid`、`DateTime`，保留 CLR 字节顺序和 Kind |
 | Struct、GeneratedStruct、GeneratedClass、Arguments | 本地只读 DTO，按槽位访问 |
 
-对于生成的 `System.Collections.Immutable.ImmutableArray<T>`，Emit 继续用数组传递元素。在该类型的槽位，`null` 表示 `default(ImmutableArray<T>)`，零长度数组表示 `ImmutableArray<T>.Empty`。单参数调用可用 `emit.Create(requestTypeIndex, (object?)null)` 传入默认值。结果为 `null` 时，可根据方法声明区分默认值和无业务返回值。已有非空数组参数和结果无需修改。带有外层 `Nullable` 的不可变数组仍超出 Emit 的支持范围，请用[动态 JSON 调用](schema-dynamic-client.md)区分外层无值与数组默认值。
+对于生成的 `System.Collections.Immutable.ImmutableArray<T>`，Emit 继续用数组传递元素。在该类型的槽位，`null` 表示 `default(ImmutableArray<T>)`，零长度数组表示 `ImmutableArray<T>.Empty`。单参数调用可用 `emit.Create(requestTypeIndex, (object?)null)` 传入默认值。结果为 `null` 时，可根据方法声明区分默认值和无业务返回值。已有非空数组参数和结果无需修改。带有外层可空标记时，`null` 表示无值，`new EmitImmutableArray(null)` 表示默认数组，`new EmitImmutableArray(Array.Empty<int>())` 表示空数组，`new EmitImmutableArray(new[] { 7 })` 表示含元素的数组。
 
-引用类型字段和数组元素遵循 Schema 的可空声明。标签对象按声明顺序和字段 ID 精确解码。默认构造器要求整个类型表都在白名单内。含有 Map、Nullable、DotNetDateTime 或 DotNetGuid 的契约会在生成前抛出 `NotSupportedException`。
+## 提前选择后端和调用双工方法
+
+`Interpreted` 只接受 UTF-8 JSON 或 JsonNode。`EmitRequired` 在编译前检查所选方法的参数、结果和流项，无法生成时报告路径。`PreferEmit` 逐方法检查，未传入提供者时使用解释器。先读取 `Backend`、`ValueShape` 和 `Reason`，再准备数据。以下示例假定服务声明了接受两路输入和一个整数偏移量的 `JoinAsync`。
+
+```csharp
+using var plan = view.CreatePlan(DynamicExecutionPolicy.EmitRequired, new SharpLinkEmitProvider(), "JoinAsync");
+var join = plan.BindMethod("JoinAsync");
+var inputs = new Dictionary<string, IAsyncEnumerable<object?>>
+{
+    ["left"] = Left(ct),
+    ["right"] = Right(ct)
+};
+await foreach (var row in join.InvokeDuplexAsync(join.CreateArguments(5), inputs, ct))
+    Console.WriteLine(row);
+```
+
+输入名称区分大小写，每个声明的流都要提供一次。输出仅可枚举一次。释放计划后，已开始的调用继续持有编解码器，直到最后一个读者和生产者退出。执行异常不会导致切换后端或重新发送。
 
 ## 同一契约中只为部分方法生成代码
 
@@ -73,9 +92,9 @@ byte[] productJson = await store.InvokeAsync("ProductAsync", cancellationToken: 
 Console.WriteLine(System.Text.Encoding.UTF8.GetString(productJson));
 ```
 
-方法名区分大小写，必须非空且不重复。工厂保留完整 Schema 的验证、资源限制、方法身份和类型下标。仅为所选一元或单向方法的参数和响应生成代码，嵌套字段与集合元素也必须在白名单内。未选中的方法即使参数和响应类型完全相同也会在发送前被拒绝。只供其他方法使用的类型不能通过 `Create` 或 `GetCodec` 访问。调用不会自动切换实现或重试。
+方法名区分大小写，必须非空且不重复。工厂保留完整 Schema 的验证、资源限制、方法身份和类型下标。仅为所选方法的参数、输入流项和响应生成代码，嵌套字段与集合元素也必须在白名单内。未选中的方法即使参数和响应类型完全相同也会在发送前被拒绝。只供其他方法使用的类型不能通过 `Create` 或 `GetCodec` 访问。调用不会自动切换实现或重试。
 
-[同一服务的完整示例](../samples/SchemaModes/README.md)演示了嵌套 DTO、列表、二进制载荷和显式解释型调用。
+[同一服务的完整示例](../samples/SchemaModes/README.md)演示了嵌套 DTO、列表、字典、可空库存和二进制载荷。
 
 以下两个反例沿用开头 `IJsonGateway` 示例中的变量，分别执行时均在发出调用前被拒绝。
 
@@ -88,9 +107,15 @@ using var other = new SharpLinkEmitClient(view);
 await other.InvokeAsync(add.Name, arguments, cancellationToken: ct);
 ```
 
+## Node 输出流的截止时间与释放
+
+静态代理、解释器和 Emit 都在创建服务端流或双工流时确定截止时间。取得枚举器只会占用唯一的读者名额，首次调用 `MoveNextAsync()` 才会启动 RPC。如果等待枚举期间预算已耗尽，首次读取返回 `DeadlineExceeded`，服务端不会收到请求。
+
+释放 `DynamicExecutionPlan` 后，尚未开始读取的流会在首次读取时抛出 `ObjectDisposedException`。已开始的流可以继续读取。双工输入失败时，已经交付的前缀仍有效，下一次读取报告错误，其他输入收到取消信号。参见[命名管道回归用例](../test/SharpLink.IntegrationTests/NodeV5DynamicOutputTests.cs)。
+
 ## 生成与回收边界
 
 - 仅接受 `SharpLinkDynamicClient` 已验证的不可变 Schema。沿用原始连接的契约指纹、路由绑定、元数据和取消策略。连接切换后仍要核对契约所有者。
 - 契约描述按数据处理。生成器只选择本地预定义的代码模板、标量和方法。CLR 名称来自本地序号。对端的字符串、程序集名和字节载荷均不会用来加载程序集或执行代码。
-- 在默认 Schema 限制（256 KiB、512 个类型、256 个方法、32 层深度）之上，每个对象或参数向量最多 128 个槽，整个表最多 1024 个槽。Array 和 GeneratedArray 最多 1,048,576 项。单个字符串或字节序列的编码内容最多为 64 MiB 减 4 字节。缓存只属于此实例，没有跨契约的全局类型缓存。
+- 在默认 Schema 限制（256 KiB、512 个类型、256 个方法、32 层深度）之上，每个对象或参数向量最多 128 个槽，所选子图最多 1024 个槽。单个值中所有嵌套数组和字典累计最多 1,048,576 项。单个字符串或字节序列的编码内容最多为 64 MiB 减 4 字节。缓存只属于此实例，没有跨契约的全局类型缓存。
 - 契约更新时，获取新描述并构造新实例。旧请求结束后调用 `Dispose()`，释放所有旧 DTO、类型、编解码器和包含它们的数组。旧加载上下文由 GC 异步回收。`Dispose()` 不会关闭原始连接，也不会强制触发 GC。

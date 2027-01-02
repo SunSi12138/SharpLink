@@ -14,6 +14,8 @@
     <EnablePackageValidation>false</EnablePackageValidation>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../SharpLink.Shared/RpcMethodSignature.cs" Link="Shared/RpcMethodSignature.cs" />
+    <Compile Include="../SharpLink.Shared/RpcSchemaShape.cs" Link="Shared/RpcSchemaShape.cs" />
     <InternalsVisibleTo Include="SharpLink.IntegrationTests" />
     <ProjectReference Include="../SharpLink.Abstractions/SharpLink.Abstractions.csproj" />
     <ProjectReference Include="../SharpLink.Client/SharpLink.Client.csproj" />

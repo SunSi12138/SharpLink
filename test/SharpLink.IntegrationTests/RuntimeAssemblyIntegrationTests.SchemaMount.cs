@@ -60,6 +60,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions
         {
             EnableSchemaIntrospection = true,
+            ForwardedMetadataKeys = ["tag"],
             Authorize = (_, method) => method != PublishedPluginContract + ".TouchAsync" || allow
         });
         string[] rules = [MountedQuotes, "SharpLink.DynamicPlugin.*"];
@@ -72,6 +73,12 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             """);
         Ensure(label.GetProperty("result").GetString() == "abc/7/reader/gateway",
             "the native hop carries its own identity and the external metadata");
+        var filtered = await SendAsync("""
+            {"jsonrpc":"2.0","id":4,"method":"SharpLink.IntegrationTests.IJsonGateway.LabelAsync",
+             "params":{"number":7,"value":"abc"},"_meta":{"X-SharpLink-Meta-Other":"private"}}
+            """);
+        Ensure(filtered.GetProperty("result").GetString() == "abc/7/reader/",
+            "unlisted metadata must stay at the gateway");
         // A local observer update is not a remote publication.
         var native = (SharpLinkClient)harness.Client;
         var before = native.SchemaCatalogChanged;

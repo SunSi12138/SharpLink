@@ -56,7 +56,7 @@ class Stdio {
   }
 
   async finish() {
-    this.writer.end();
+    if (!this.writer.writableEnded) this.writer.end();
     assert.equal(this.buffer.length, 0);
     assert((await this.reader.next()).done, 'Unexpected trailing stdio data');
   }

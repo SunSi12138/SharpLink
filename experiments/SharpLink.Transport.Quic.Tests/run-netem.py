@@ -1146,6 +1146,13 @@ def digest(path):
 
 def main():
     args = options()
+    comparison = None
+    if args.baseline_dll:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "eng/perf"))
+        from baseline import resolve
+        comparison = {"baseline": resolve("HEAD", True, args.baseline_dll.parent),
+                      "candidate": resolve("HEAD", False, args.dll.parent)}
     require(platform.system() == "Linux" and os.getuid() != 0 and os.geteuid() == os.getuid(),
             "run as the non-root Ubuntu runner user")
     require(args.dll.is_file() and args.dll.name == "SharpLink.Transport.Quic.Tests.dll", "invalid probe DLL")
@@ -1169,7 +1176,7 @@ def main():
         workflowSha=os.environ.get("GITHUB_SHA"), scriptSha256=digest(Path(__file__)),
         **({"batchingSha256": digest(Path(batching.__file__))} if args.scenario == "batching" else {}),
         **({"lanesSha256": digest(Path(lanes.__file__))} if args.scenario == "lanes" else {}),
-        binaries=binaries, baselineBinaries=baseline,
+        binaries=binaries, baselineBinaries=baseline, comparison=comparison,
         **({"identicalBinaries": binaries == baseline} if builds else {}),
         dotnet=str(dotnet), runtimes=run(str(dotnet), "--list-runtimes"), cpuCount=os.cpu_count(),
         msquic=(run(system("dpkg-query"), "-W", "-f=${Version}", "libmsquic")

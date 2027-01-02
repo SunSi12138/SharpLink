@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using SharpLink.Runtime;
 using static SharpLink.Interop.JsonRpc.JsonRpcWire;
 
@@ -16,10 +17,9 @@ public sealed partial class JsonRpcBridgeDispatcher
         Func<CancellationToken, Task>? closeOutput = null)
     {
         private readonly ConcurrentDictionary<string, Call> _active = new(StringComparer.Ordinal);
-        private readonly ConcurrentDictionary<string, OutputStream> _streams = new(StringComparer.Ordinal);
+        private readonly RpcDeadlineOrigin _deadlineOrigin = new(authentication, TimeProvider.System);
         private int _running;
         private int _streamCount;
-        private long _streamSequence;
 
         private JsonRpcBridgeDispatcher Owner => owner;
         private string ConnectionId => connectionId;
@@ -67,9 +67,7 @@ public sealed partial class JsonRpcBridgeDispatcher
             var hasId = request.TryGetProperty("id", out var id);
             if (!request.TryGetProperty("method", out var name))
             {
-                if (send is null || !TryCompleteCallback(id, request, out var cancelled)) return InvalidRequest();
-                if (cancelled is not null)
-                    await SendAsync(default, transport, () => PublishLateCancellation(cancelled)).ConfigureAwait(false);
+                if (send is null || !TryCompleteCallback(id, request)) return InvalidRequest();
                 return null;
             }
             var key = hasId ? IdKey(id) : null;
@@ -86,6 +84,9 @@ public sealed partial class JsonRpcBridgeDispatcher
             }
 
             Call? call = null;
+            IncomingCall? incoming = null;
+            NodeTelemetry.Scope? trace = null;
+            SharpLinkException? failure = null;
             var counted = false;
             try
             {
@@ -93,6 +94,14 @@ public sealed partial class JsonRpcBridgeDispatcher
                 if (controlsOnly) throw Limit();
                 if (authentication?.IsExpired() == true)
                     throw new SharpLinkException(SharpLinkErrorCode.AuthenticationExpired, "Authentication expired.");
+                var wrapped = method == "sharplink.stream.open";
+                if (wrapped)
+                {
+                    if (parameters.ValueKind != JsonValueKind.Object || !Unique(parameters)) throw Invalid();
+                    method = Text(parameters, "method");
+                    var wrapper = parameters;
+                    wrapper.TryGetProperty("params", out parameters);
+                }
                 if (!CheckPolicy(Options.Authorize, authentication, method))
                     throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Access denied.");
 
@@ -100,6 +109,11 @@ public sealed partial class JsonRpcBridgeDispatcher
                 var facts = metadata;
                 if (request.TryGetProperty("_meta", out var meta))
                     facts = ReadMetadata(meta, facts, ref budget, Options.MaxMetadataBytes);
+                if (parameters.ValueKind is not (JsonValueKind.Array or JsonValueKind.Object or JsonValueKind.Undefined))
+                    throw Invalid();
+                var route = owner.CurrentCatalog.Resolve(method);
+                if (route?.Method.TimeoutTicks is long ticks && ticks > 0 && ticks < budget.Ticks)
+                    budget = TimeSpan.FromTicks(ticks);
                 var expiresFirst = false;
                 if (authentication?.ExpiresAt is { } expires)
                 {
@@ -113,9 +127,15 @@ public sealed partial class JsonRpcBridgeDispatcher
                 if (budget <= TimeSpan.Zero)
                     throw new SharpLinkException(SharpLinkErrorCode.AuthenticationExpired, "Authentication expired.");
 
+                // A local handler receives the calling session's scope. Explicit
+                // forwarding grants the upstream its own identity, and in-process
+                // HandleMessageAsync has no incoming transport identity.
+                var deadline = RpcDeadline.Create(budget, TimeProvider.System);
+                if (route?.Forwarded != true && !ReferenceEquals(this, owner._local))
+                    deadline = deadline with { Origin = _deadlineOrigin };
                 var snapshot = new SharpLinkCallContextSnapshot(connectionId, authentication,
-                    RpcDeadline.Create(budget, TimeProvider.System), TimeProvider.System, facts);
-                call = new Call(snapshot, budget, transport, expiresFirst);
+                    deadline, TimeProvider.System, facts);
+                call = new Call(snapshot, budget, transport, expiresFirst) { Notification = !hasId };
                 if (key is not null && !_active.TryAdd(key, call))
                     throw new SharpLinkException(SharpLinkErrorCode.ProtocolViolation, "Duplicate request ID.");
 
@@ -124,10 +144,23 @@ public sealed partial class JsonRpcBridgeDispatcher
                     await batch.WaitAsync(call.Token).ConfigureAwait(false);
                 counted = true;
                 if (Interlocked.Increment(ref _running) > Options.MaxConcurrentRequests) throw Limit();
-                call.Token.ThrowIfCancellationRequested();
-                var route = owner.CurrentCatalog.Resolve(method);
+                call.ThrowIfCancellationRequested();
+                if (meta.ValueKind == JsonValueKind.Object && meta.TryGetProperty("streams", out var descriptor))
+                {
+                    if (!hasId || batch is not null || !SupportsStreams || route is null) throw StreamingUnavailable();
+                    incoming = OpenIncoming(route, call, descriptor, wrapped);
+                    call.Stream = incoming;
+                }
+                else if (wrapped || route?.HasInputs == true || route?.HasOutput == true)
+                    throw StreamingUnavailable();
+
                 await owner.AdmitAsync(route, call, bytes).ConfigureAwait(false);
-                call.Token.ThrowIfCancellationRequested();
+                call.ThrowIfCancellationRequested();
+                if (method == "sharplink.capabilities")
+                {
+                    if (!hasId || batch is not null) throw StreamingUnavailable();
+                    return Negotiate(id, parameters);
+                }
                 if (method is "sharplink.schema.get" or "sharplink.schema.list" or "sharplink.schema.methods")
                 {
                     if (!hasId) return null;
@@ -135,7 +168,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                     // Visibility policies run synchronously and may outlive the original identity.
                     if (authentication?.IsExpired() == true)
                         throw new SharpLinkException(SharpLinkErrorCode.AuthenticationExpired, "Authentication expired.");
-                    call.Token.ThrowIfCancellationRequested();
+                    call.ThrowIfCancellationRequested();
                     return response;
                 }
                 if (route is null)
@@ -144,44 +177,80 @@ public sealed partial class JsonRpcBridgeDispatcher
                 // Publish the cancellation handle before yielding the reader to callback and control frames.
                 if (send is not null)
                     await Task.Yield();
-                call.Token.ThrowIfCancellationRequested();
+                call.ThrowIfCancellationRequested();
                 var arguments = EncodeArguments(route, parameters);
                 using var scope = JsonRpcPeer.Enter(send is null ? null : new JsonRpcPeer(
                     (callback, data, token) => InvokeCallbackAsync(callback, data, token, call.Token)), _peer);
-                if (route.Kind == RpcMethodKind.ServerStreaming)
+                if (route.Acquire is { } acquire)
                 {
-                    if (!hasId) return null;
-                    if (send is null || batch is not null)
-                        throw new SharpLinkException(SharpLinkErrorCode.Unimplemented,
-                            "Streaming requires an individual bidirectional request.");
-                    await RunStreamAsync(key!, id, route, arguments, call, transport).ConfigureAwait(false);
-                    return null;
+                    // Only a mounted node enters local business admission. Forwarded
+                    // calls already have their own native telemetry.
+                    var invocation = SchemaChannelProjection.DescribeInvocation(route.Schema.ContractId, route.Method);
+                    trace = NodeTelemetry.Begin(true, invocation,
+                        ReferenceEquals(this, owner._local) ? null : PeerTransportRole.Listener);
+                    await call.AcquireNodeLeaseAsync(acquire).ConfigureAwait(false);
                 }
-
+                call.ThrowIfCancellationRequested();
+                if (incoming is not null)
+                {
+                    await incoming.AcceptAsync().ConfigureAwait(false);
+                    Interlocked.Decrement(ref _running);
+                    counted = false;
+                    ReadOnlyMemory<byte> value;
+                    try
+                    {
+                        call.ThrowIfCancellationRequested();
+                        trace?.Failure?.Stage(RpcFailureStage.Execute, "application");
+                        value = await call.ExecuteAsync(route, arguments, incoming.Output).ConfigureAwait(false);
+                    }
+                    catch (Exception) when (incoming.OneWay)
+                    {
+                        // The last input may have been accepted while the opening
+                        // frame was flushing or the execution wait was being cancelled.
+                        // A later timeout governs only the remaining physical work.
+                        incoming.Finish();
+                        if (!incoming.Received) throw;
+                        value = default;
+                    }
+                    trace?.Failure?.Stage(RpcFailureStage.Stream);
+                    var message = await incoming.SuccessAsync(id, value, transport).ConfigureAwait(false);
+                    call.CompleteHealth(null);
+                    return message;
+                }
+                trace?.Failure?.Stage(RpcFailureStage.Execute, "application");
                 var result = await call.ExecuteAsync(route, arguments, null).ConfigureAwait(false);
-                call.Token.ThrowIfCancellationRequested();
+                call.ThrowIfCancellationRequested();
                 if (!hasId) return null;
+                trace?.Failure?.Stage(RpcFailureStage.Encode);
                 // A raw binary handler can return more bytes than the JSON result
                 // needs. OneWay ignores the handler buffer and acknowledges with null.
                 if (result.Length > Options.MaxJsonPayloadBytes && route.Kind == RpcMethodKind.Unary)
                     throw Limit();
-                return ResponseMessage(Options.MaxJsonPayloadBytes, id, route, result);
+                var reply = ResponseMessage(Options.MaxJsonPayloadBytes, id, route, result);
+                call.CompleteHealth(null);
+                return reply;
             }
-            catch (Exception e) when (call?.StreamAcknowledged != true)
+            catch (Exception e)
             {
-                return hasId ? Error(id, call?.Map(e, Options.EnableDetailedErrors)
-                    ?? Failure(e, Options.EnableDetailedErrors)) : null;
+                call?.CompleteHealth(e);
+                if (!hasId && trace is null) return null;
+                // Telemetry needs only the error code. A notification has no error payload.
+                var detailed = hasId && Options.EnableDetailedErrors;
+                var interruption = incoming?.Finish();
+                failure = interruption ?? call?.Map(e, detailed) ?? Failure(e, detailed);
+                if (trace?.Failure is { } progress)
+                    call?.TraceInterruption(progress, e, failure.Code, interruption is not null);
+                return hasId ? Error(id, failure) : null;
             }
             finally
             {
+                // The logical terminal can precede the end of a detached handler.
+                trace?.Complete(failure);
+                incoming?.Dispose();
                 if (key is not null && call is not null)
                     _active.TryRemove(new KeyValuePair<string, Call>(key, call));
-                // Publishing the acknowledgement transfers call ownership to RunStreamAsync.
-                if (call?.StreamAcknowledged != true)
-                {
-                    call?.Dispose();
-                    if (counted) Interlocked.Decrement(ref _running);
-                }
+                call?.Dispose();
+                if (counted) Interlocked.Decrement(ref _running);
                 if (counted) batch?.Release();
             }
         }
@@ -194,9 +263,9 @@ public sealed partial class JsonRpcBridgeDispatcher
                 throw Invalid();
             }
             if (parameters.ValueKind == JsonValueKind.Undefined) throw Invalid();
-            if (route.PositionalScalar && parameters.ValueKind == JsonValueKind.Array)
+            if (route.PositionalScalar)
             {
-                if (parameters.GetArrayLength() != 1) throw Invalid();
+                if (parameters.ValueKind != JsonValueKind.Array || parameters.GetArrayLength() != 1) throw Invalid();
                 parameters = parameters[0];
             }
             using var buffer = new BoundedWriter(Options.MaxJsonPayloadBytes);
@@ -220,94 +289,72 @@ public sealed partial class JsonRpcBridgeDispatcher
 
         private void HandleControl(string method, JsonElement parameters)
         {
-            if (parameters.ValueKind != JsonValueKind.Object || !Unique(parameters)) return;
+            if (parameters.ValueKind != JsonValueKind.Object) return;
+            if (method.StartsWith("$/stream/", StringComparison.Ordinal) &&
+                parameters.TryGetProperty("call", out var reference) && reference.ValueKind == JsonValueKind.String)
+            {
+                var name = reference.GetString()!;
+                if (_uploads.TryGetValue(name, out var upload)) upload.Control(method, parameters);
+                else if (_outgoing.TryGetValue(name, out var reverse)) reverse.Control(method, parameters);
+                return;
+            }
+            if (!Unique(parameters)) return;
             if (method == "$/cancelRequest")
             {
                 if (parameters.TryGetProperty("id", out var id) && IdKey(id) is { } key
-                    && _active.TryGetValue(key, out var target))
-                    target.CancelRequest();
-                return;
+                    && _active.TryGetValue(key, out var target) && target.Cancellation.TryReserveStop())
+                    target.Cancellation.PublishCancellation();
             }
-            if (!parameters.TryGetProperty("streamId", out var streamId) || streamId.ValueKind != JsonValueKind.String
-                || streamId.GetString() is not { } keyId) return;
-            if (method is "$/stream/item" or "$/stream/complete")
-            {
-                if (_incoming is not null && _incoming.TryGetValue(keyId, out var incoming)) incoming.Accept(method, parameters);
-                return;
-            }
-            if (!_streams.TryGetValue(keyId, out var stream)) return;
-            if (method == "$/stream/cancel")
-                stream.Call.Cancel();
-            else if (method == "$/stream/credit" && parameters.TryGetProperty("credit", out var count)
-                && count.ValueKind == JsonValueKind.Number && count.TryGetInt32(out var credit) && credit > 0)
-            {
-                try { stream.Credit.Release(credit); }
-                catch (SemaphoreFullException) { stream.Call.Cancel(); }
-                catch (ObjectDisposedException) { }
-            }
-        }
-
-        private async Task RunStreamAsync(string key, JsonElement id, Route route, ReadOnlyMemory<byte> request, Call call,
-            CancellationToken transport)
-        {
-            var streamId = $"st:{Interlocked.Increment(ref _streamSequence)}";
-            var stream = new OutputStream(call, streamId, Options, route, this, _inputEnded);
-            SharpLinkException? failure = null;
-            try
-            {
-                call.Credit = stream.Credit;
-                if (Interlocked.Increment(ref _streamCount) > Options.MaxActiveStreams) throw Limit();
-                _streams.TryAdd(streamId, stream);
-                var ack = Message(Options.MaxJsonPayloadBytes, id, writer =>
-                {
-                    writer.WriteStartObject("result");
-                    writer.WriteString("streamId", streamId);
-                    writer.WriteEndObject();
-                });
-                await SendAsync(default, call.Token, () =>
-                {
-                    // Transfer ownership immediately before publishing the acknowledgement.
-                    // A racing cancelRequest that already read the old entry must not cancel the stream.
-                    call.AcknowledgeStream();
-                    _active.TryRemove(new KeyValuePair<string, Call>(key, call));
-                    Interlocked.Decrement(ref _running);
-                    return ack;
-                }).ConfigureAwait(false);
-                try
-                {
-                    call.Token.ThrowIfCancellationRequested();
-                    await call.ExecuteAsync(route, request, stream).ConfigureAwait(false);
-                    call.Token.ThrowIfCancellationRequested();
-                }
-                catch (Exception e) { failure = call.Map(e, Options.EnableDetailedErrors); }
-            }
-            finally
-            {
-                _streams.TryRemove(streamId, out _);
-                Interlocked.Decrement(ref _streamCount);
-                // The peer can submit more work as soon as it reads the terminal frame, even
-                // before our flush returns. Dispose keeps admission for detached work until it drains.
-                if (call.StreamAcknowledged) call.Dispose();
-            }
-            await stream.CompleteAsync(failure, transport).ConfigureAwait(false);
         }
     }
 
-    internal sealed class Call : IDisposable
+    internal sealed class Call : IDisposable, IGatewayHealthObserver, ICallCancellationObserver
     {
-        private readonly CancellationTokenSource _deadline;
-        private readonly CancellationTokenSource _source;
+        private readonly DeadlineCancellation _deadline;
+        private DeadlineCancellation? _service;
         private readonly bool _expiresFirst;
-        private Task<ReadOnlyMemory<byte>>? _execution;
+        private Task? _execution;
         private ResponseMetadataSlot? _responseMetadata;
         internal AdmissionLease? Lease { private get; set; }
         internal AdmissionProgram? Program { private get; set; }
         internal AdmissionLease? SharedLease { private get; set; }
-        internal SemaphoreSlim? Credit { private get; set; }
-        private const int Cancelled = 1;
-        private const int Acknowledged = 2;
-        private int _requestState;
-        internal bool StreamAcknowledged => Volatile.Read(ref _requestState) == Acknowledged;
+        internal Session.IncomingCall? Stream { get; set; }
+        internal Session.IncomingCall? Upload => Stream is { InputCount: > 0 } upload ? upload : null;
+        internal IAsyncDisposable? NodeLease { get; set; }
+        internal bool Notification { get; init; }
+        internal DeadlineCancellation Cancellation => _deadline;
+
+        private static readonly object HealthClosed = new();
+        private object? _health; // null, the admitted RolloutWindow, or HealthClosed
+
+        // Once cancellation has been reserved, its first cause wins even if the
+        // continuation resumes after the local deadline.
+        private bool DeadlineExpired =>
+            (!_deadline.IsSignalled && Context.LocalRpcDeadline.IsExpired(TimeProvider.System)) || _deadline.TimedOut;
+
+        void IGatewayHealthObserver.AttachHealth(RolloutWindow sample)
+        {
+            // Only cancellation of the private wait can win before this handoff.
+            // Use the winning cause, not the time at which late admission resumed.
+            if (Interlocked.CompareExchange(ref _health, sample, null) == HealthClosed &&
+                !_expiresFirst && DeadlineExpired)
+                sample.Complete(null, Token, expired: true);
+        }
+
+        internal void CompleteHealth(Exception? failure)
+        {
+            if (Interlocked.Exchange(ref _health, HealthClosed) is not RolloutWindow sample) return;
+            if (failure is TerminalWriteException) return; // A broken link is not a service sample.
+            // A deadline during terminal writes or while a OneWay handler drains
+            // must not turn a successful stream result into a failed sample.
+            if (Stream is { } stream && (failure is null || stream.Received))
+                sample.Complete(failure, default, expired: false);
+            else if (!_expiresFirst && DeadlineExpired)
+                sample.Complete(failure, Token, expired: true);
+            else if (!_deadline.IsSignalled)
+                sample.Complete(failure, Token, expired: false);
+        }
+
         internal SharpLinkCallContextSnapshot Context { get; }
         internal CancellationToken Token { get; }
 
@@ -315,9 +362,30 @@ public sealed partial class JsonRpcBridgeDispatcher
         {
             Context = context;
             _expiresFirst = expiresFirst;
-            _deadline = new CancellationTokenSource(budget);
-            _source = CancellationTokenSource.CreateLinkedTokenSource(transport, _deadline.Token);
-            Token = _source.Token;
+            _deadline = new(budget, TimeProvider.System, transport, separateWait: true, observer: this);
+            Token = _deadline.Token;
+        }
+
+        // Publish the service's cancellation before releasing the private
+        // terminal waiter. Application callbacks on either token run separately.
+        void ICallCancellationObserver.OnCancellation(DeadlineCancellation reason)
+            => Volatile.Read(ref _service)?.Stop();
+
+        internal DeadlineCancellation BeginService()
+        {
+            var service = new DeadlineCancellation(Timeout.InfiniteTimeSpan, TimeProvider.System, default);
+            Interlocked.Exchange(ref _service, service);
+            if (_deadline.IsSignalled) service.Stop();
+            return service;
+        }
+
+        internal void EndService(DeadlineCancellation service)
+        {
+            // A concurrent parent may already have reserved cancellation, but
+            // not yet notified the observer. Join its decision before releasing
+            // the lease. A later cancellation no longer owns this service.
+            Interlocked.Exchange(ref _service, null);
+            if (_deadline.IsSignalled) service.Stop();
         }
 
         internal RpcGeneratedEntryDeadline CreateGeneratedEntry(in RpcGeneratedPreparedMethod method, int metadataLimit)
@@ -329,10 +397,31 @@ public sealed partial class JsonRpcBridgeDispatcher
             // Match native validation without forwarding private response metadata
             // to a JSON peer. A retained context holds only this detached slot.
             var slot = new ResponseMetadataSlot(metadataLimit, encode: false);
-            slot.Open(method.Descriptor.Kind == RpcMethodKind.ServerStreaming);
+            slot.Open(method.Descriptor.Kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming);
             _responseMetadata = slot;
             return entry.WithResponseWriter(slot, slot.Generation);
         }
+
+        // A node service factory can block synchronously. The physical task owns
+        // any late lease until DrainAsync can return it after activation exits.
+        internal Task AcquireNodeLeaseAsync(Func<Call, ValueTask<IAsyncDisposable>> acquire)
+        {
+            _execution = ActivateAsync();
+            return _execution.WaitAsync(_deadline.WaitToken);
+
+            async Task ActivateAsync()
+            {
+                await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+                ThrowIfCancellationRequested();
+                NodeLease = await acquire(this).ConfigureAwait(false);
+            }
+        }
+
+        // A handler can block before it returns a ValueTask. Transfer lease, health
+        // and metadata ownership first, then let ExecuteAsync install its private
+        // deadline wait independently of the physical execution.
+        internal static ConfiguredTaskAwaitable YieldForExecution()
+            => Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
 
         internal ValueTask<ReadOnlyMemory<byte>> ExecuteAsync(Route route, ReadOnlyMemory<byte> arguments, OutputStream? stream)
         {
@@ -340,38 +429,42 @@ public sealed partial class JsonRpcBridgeDispatcher
             if (pending.IsCompletedSuccessfully) return pending;
             // Convert an IValueTaskSource only once. The transport may have to stop waiting
             // before the method returns, including methods that declare no CancellationToken.
-            _execution = pending.AsTask();
-            return new ValueTask<ReadOnlyMemory<byte>>(_execution.WaitAsync(Token));
+            var execution = pending.AsTask();
+            _execution = execution;
+            if (Upload is { OneWay: true } upload)
+                return upload.WaitForReceiptAsync(execution, _deadline.WaitToken);
+            return new ValueTask<ReadOnlyMemory<byte>>(execution.WaitAsync(_deadline.WaitToken));
         }
 
-        internal void CancelRequest()
+        internal void ThrowIfCancellationRequested()
         {
-            if (Interlocked.CompareExchange(ref _requestState, Cancelled, 0) == 0) Cancel();
+            if (_deadline.IsSignalled) throw new OperationCanceledException(Token);
         }
 
-        internal void AcknowledgeStream()
-        {
-            if (Interlocked.CompareExchange(ref _requestState, Acknowledged, 0) != 0)
-                throw new OperationCanceledException(Token);
-        }
+        internal void Cancel() => _deadline.Stop();
 
-        internal void Cancel()
+        internal void TraceInterruption(RpcFailureTrace progress, Exception error, SharpLinkErrorCode code, bool streamInterrupted = false)
         {
-            try { _source.Cancel(); }
-            catch (ObjectDisposedException) { }
-            catch (AggregateException) { }
+            if (_deadline.IsSignalled && (streamInterrupted || error is OperationCanceledException ||
+                error is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded } && code == SharpLinkErrorCode.Cancelled))
+                progress.Interrupted(code, _deadline.CallerCancellation.IsCancellationRequested);
         }
 
         internal SharpLinkException Map(Exception e, bool detailed)
         {
-            // Admission uses its own timer for the same deadline. Its rejection can arrive
-            // before the call timer fires. Keep a service's own DeadlineExceeded distinct.
-            var admissionDeadline = (Lease is null || Program is not null && SharedLease is null) &&
-                e is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded };
-            var deadline = admissionDeadline || _deadline.IsCancellationRequested ||
-                Context.LocalRpcDeadline.IsExpired(TimeProvider.System);
-            if (e is OperationCanceledException or SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded }
-                && (_expiresFirst && deadline || Context.Authentication?.IsExpired() == true))
+            if (e is not OperationCanceledException and not SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded })
+                return Failure(e, detailed);
+
+            // The queue may observe expiry while handling a cancellation. Only
+            // remap a framework admission rejection, never a service's own error.
+            var admissionDeadline = e is SharpLinkException && (Lease is null || Program is not null && SharedLease is null);
+            if (admissionDeadline && _deadline.IsSignalled && !_deadline.TimedOut)
+                return new SharpLinkException(SharpLinkErrorCode.Cancelled, "Call cancelled.");
+
+            // Admission can expire before the call timer fires. Once a timer or
+            // cancellation has won, a later UTC expiry cannot replace its cause.
+            var deadline = admissionDeadline || DeadlineExpired;
+            if (deadline ? _expiresFirst : !_deadline.IsSignalled && Context.Authentication?.IsExpired() == true)
                 return new SharpLinkException(SharpLinkErrorCode.AuthenticationExpired, "Authentication expired.");
             if (e is OperationCanceledException && deadline)
                 return new SharpLinkException(SharpLinkErrorCode.DeadlineExceeded, "Deadline exceeded.");
@@ -382,7 +475,7 @@ public sealed partial class JsonRpcBridgeDispatcher
         {
             // A timed-out method may still be running when its response closes.
             _responseMetadata?.Close(null);
-            if (_execution is { IsCompleted: false } pending)
+            if (_execution is { } pending && (!pending.IsCompleted || NodeLease is not null))
             {
                 _ = DrainAsync(pending);
                 return;
@@ -394,15 +487,24 @@ public sealed partial class JsonRpcBridgeDispatcher
 
         private async Task DrainAsync(Task pending)
         {
-            try { await pending.ConfigureAwait(false); }
+            try
+            {
+                await pending.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                // Activation can finish after the terminal, or cancellation can win
+                // before the generated route takes ownership of this lease.
+                if (NodeLease is { } unused)
+                {
+                    await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+                    await unused.DisposeAsync().ConfigureAwait(false);
+                }
+            }
             catch (Exception) { /* The call already delivered its terminal outcome. */ }
             finally { Release(); }
         }
 
         private void Release()
         {
-            Credit?.Dispose();
-            _source.Dispose();
+            Stream?.Release();
             _deadline.Dispose();
             // Release the server permit before its generation. The gateway runtime stays
             // alive until the final local lease drains, including detached execution.
@@ -419,7 +521,7 @@ public sealed partial class JsonRpcBridgeDispatcher
         => new(SharpLinkErrorCode.DataLoss, "A non-nullable RPC response was null.");
 
     private static byte[] ResponseMessage(int limit, JsonElement id, Route route, ReadOnlyMemory<byte> payload,
-        string? streamId = null, long sequence = 0)
+        string? streamId = null, long sequence = 0, Session.StreamLimits? limits = null)
     {
         // A binary handler or forwarding channel returns bytes even for an encoded null.
         // Check only the root value emitted by the transcoder before publishing
@@ -431,7 +533,8 @@ public sealed partial class JsonRpcBridgeDispatcher
             {
                 writer.WriteString("method", "$/stream/item");
                 writer.WriteStartObject("params");
-                writer.WriteString("streamId", streamId);
+                writer.WriteString("call", streamId);
+                writer.WriteString("slot", "$out");
                 writer.WriteNumber("seq", sequence);
                 writer.WritePropertyName("data");
             }
@@ -448,41 +551,31 @@ public sealed partial class JsonRpcBridgeDispatcher
             }
             if (streamId is not null) writer.WriteEndObject();
         });
+        if (limits is not null && (length > limits.ItemBytes || payload.Length > limits.ItemBytes)) throw Limit();
         if (!route.Method.ResponseNullable && message.AsSpan((int)start, (int)length).SequenceEqual("null"u8))
             throw UnexpectedNullResponse();
         return message;
     }
 
-    internal sealed class OutputStream(Call call, string id, JsonRpcBridgeOptions options, Route route,
-        Session session, CancellationToken inputEnded)
+    internal sealed class OutputStream(string id, JsonRpcBridgeOptions options, Route route,
+        Session session, CancellationToken inputEnded, Session.StreamLimits limits, int initialCredit)
     {
         private long _sequence;
-        internal Call Call => call;
-        internal int Limit => options.MaxJsonPayloadBytes;
-        internal SemaphoreSlim Credit { get; } = new(options.StreamWindow, options.StreamWindow);
+        internal int Limit => limits.ItemBytes;
+        internal long Count => _sequence;
+        internal SendCredit Credit { get; } = new(initialCredit, limits.Window);
 
         internal async ValueTask WaitForCreditAsync(CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
-            if (Credit.Wait(0)) return;
+            if (Credit.TryReserve()) return;
             using var wait = CancellationTokenSource.CreateLinkedTokenSource(token, inputEnded);
-            await Credit.WaitAsync(wait.Token).ConfigureAwait(false);
+            await Credit.ReserveAsync(wait.Token).ConfigureAwait(false);
         }
 
         internal ValueTask SendItemAsync(ReadOnlyMemory<byte> item, CancellationToken token)
-            => session.SendAsync(ResponseMessage(Limit, default, route, item, id, _sequence), token, item: this);
+            => session.SendAsync(ResponseMessage(options.MaxJsonPayloadBytes, default, route, item, id, _sequence, limits), token, item: this);
 
         internal void CommitItem() => _sequence++;
-
-        internal ValueTask CompleteAsync(SharpLinkException? failure, CancellationToken token)
-            => session.SendAsync(default, token, () => Message(Math.Max(ErrorCapacity, Limit), default, writer =>
-            {
-                writer.WriteString("method", "$/stream/complete");
-                writer.WriteStartObject("params");
-                writer.WriteString("streamId", id);
-                writer.WriteNumber("count", _sequence);
-                if (failure is not null) WriteError(writer, failure);
-                writer.WriteEndObject();
-            }));
     }
 }

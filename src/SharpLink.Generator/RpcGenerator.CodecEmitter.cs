@@ -2,6 +2,30 @@ namespace SharpLink.Generator;
 
 public partial class RpcGenerator
 {
+    // Only root calls create a fresh budget. Nested calls use the same local by
+    // reference, including when a writer or a property getter re-enters a root.
+    private static void AppendCompositeWriteSignature(StringBuilder sb, string typeName)
+    {
+        sb.AppendLine($"    public void Serialize(in {typeName} value, IBufferWriter<byte> writer)");
+        sb.AppendLine("    {");
+        sb.AppendLine("        var budget = new RpcGeneratedCollectionBudget();");
+        sb.AppendLine("        Serialize(value, writer, ref budget);");
+        sb.AppendLine("    }");
+        sb.AppendLine();
+        sb.AppendLine($"    public void Serialize(in {typeName} value, IBufferWriter<byte> writer, ref RpcGeneratedCollectionBudget budget)");
+    }
+
+    private static void AppendCompositeReadSignature(StringBuilder sb, string returnType)
+    {
+        sb.AppendLine($"    public {returnType} Deserialize(in ReadOnlySequence<byte> buffer)");
+        sb.AppendLine("    {");
+        sb.AppendLine("        var budget = new RpcGeneratedCollectionBudget();");
+        sb.AppendLine("        return Deserialize(buffer, ref budget);");
+        sb.AppendLine("    }");
+        sb.AppendLine();
+        sb.AppendLine($"    public {returnType} Deserialize(in ReadOnlySequence<byte> buffer, ref RpcGeneratedCollectionBudget budget)");
+    }
+
     private static string GenerateCodecs(
         ImmutableArray<GeneratedCodecModel> globalCodecs,
         ImmutableArray<GeneratedCodecModel> contractCodecs,
@@ -98,7 +122,7 @@ public partial class RpcGenerator
         ImmutableArray<GeneratedCodecModel> codecs,
         ImmutableArray<GeneratedCodecModel> overrides)
     {
-        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        var result = new ConcreteCodecTypes();
         foreach (var codec in codecs)
             Apply(codec);
         foreach (var codec in overrides)
@@ -107,6 +131,10 @@ public partial class RpcGenerator
 
         void Apply(GeneratedCodecModel codec)
         {
+            if (codec.CollectionBindings.Length != 0)
+                result.Bindings[codec.TypeName] = codec.CollectionBindings;
+            else
+                result.Bindings.Remove(codec.TypeName);
             var concreteType = GetConcreteCodecType(codec);
             if (concreteType is null)
                 result.Remove(codec.TypeName);
@@ -143,14 +171,40 @@ public partial class RpcGenerator
             ? concreteType
             : $"IRpcCodec<{payloadType}>";
 
+    private sealed class ConcreteCodecTypes() : Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        internal Dictionary<string, EquatableArray<CollectionBinding>> Bindings { get; } = new(StringComparer.Ordinal);
+    }
+
+    private static string CollectionBindingName(string payloadType, string codecLookupType) =>
+        payloadType.EndsWith("?", StringComparison.Ordinal) && !codecLookupType.EndsWith("?", StringComparison.Ordinal)
+            ? payloadType.Substring(0, payloadType.Length - 1) : payloadType;
+
     private static string GetCodecResolveExpression(
         string providerExpression,
         string payloadType,
         string codecLookupType,
-        IReadOnlyDictionary<string, string> concreteCodecTypes)
-        => payloadType == codecLookupType && concreteCodecTypes.TryGetValue(codecLookupType, out var concreteType)
-            ? $"({concreteType}){providerExpression}.GetCodec<{codecLookupType}>()"
-            : $"{providerExpression}.GetCodec<{payloadType}>()";
+        IReadOnlyDictionary<string, string> concreteCodecTypes,
+        bool response = false,
+        bool bind = true)
+    {
+        var concrete = payloadType == codecLookupType && concreteCodecTypes.ContainsKey(codecLookupType);
+        var resolved = $"{providerExpression}.GetCodec<{payloadType}>()";
+        if (bind && concreteCodecTypes is ConcreteCodecTypes map && map.Bindings.TryGetValue(codecLookupType, out var uses))
+        {
+            var display = CollectionBindingName(payloadType, codecLookupType);
+            for (var i = 0; i < uses.Length; i++)
+            {
+                if (uses[i].DisplayType != display)
+                    continue;
+                var error = response ? "Internal" : "InvalidArgument";
+                var type = map[codecLookupType];
+                var bound = $"(({type}){providerExpression}.GetCodec<{codecLookupType}>()).Bind({i}, global::SharpLink.Abstractions.SharpLinkErrorCode.{error})";
+                return concrete ? bound : $"(IRpcCodec<{payloadType}>)(object){bound}";
+            }
+        }
+        return concrete ? $"({concreteCodecTypes[codecLookupType]}){resolved}" : resolved;
+    }
 
     private static string GetWireType(int fixedSize) => fixedSize switch
     {

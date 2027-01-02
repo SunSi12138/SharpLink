@@ -133,17 +133,17 @@ public interface IAbi4Service : SharpLink.Sdk.IService
             text.Contains("ISharpLinkGeneratedAssemblyManifest", StringComparison.Ordinal));
         var allGenerated = string.Join("\n", generated);
 
-        Ensure(manifest.Contains("public int ApiVersion => 6;", StringComparison.Ordinal) &&
-               manifest.Contains("public int ProtocolVersion => 3;", StringComparison.Ordinal),
-            "the Generator must own literal API 6 / Protocol 3 stamps");
+        Ensure(manifest.Contains("public int ApiVersion => 7;", StringComparison.Ordinal) &&
+               manifest.Contains("public int ProtocolVersion => 4;", StringComparison.Ordinal),
+            "the Generator must own literal API 7 / Protocol 4 stamps");
         Ensure(manifest.Contains("SharpLinkGeneratedAssemblyManifestAttribute(", StringComparison.Ordinal) &&
-               manifest.Contains(", 6, 3,", StringComparison.Ordinal) &&
-               manifest.Contains("sharplink-4.0-api6-route64-schema-v1", StringComparison.Ordinal),
+               manifest.Contains(", 7, 4,", StringComparison.Ordinal) &&
+               manifest.Contains("sharplink-5.0-api7-protocol4-schema-v1\", 1)]", StringComparison.Ordinal),
             "the manifest locator must describe the API, Protocol, and exact ABI identity before materialization");
         Ensure(!manifest.Contains("SharpLinkGeneratedManifestVersions", StringComparison.Ordinal),
             "producer stamps must not read consumer-owned Runtime constants");
         Ensure(stub.Contains("IRpcGeneratedServerBridge bridge", StringComparison.Ordinal),
-            "API 6 stubs must depend on the whole-stream server bridge");
+            "API 7 stubs must depend on the whole-stream server bridge");
         Ensure(stub.Contains("IBufferWriter<byte> output", StringComparison.Ordinal),
             "response payload output must be narrowed to IBufferWriter<byte>");
         Ensure(stub.Contains("internal __Stub_", StringComparison.Ordinal) &&
@@ -204,7 +204,7 @@ public interface IAbi4Service : SharpLink.Sdk.IService
                  })
         {
             Ensure(!stub.Contains(forbidden, StringComparison.Ordinal),
-                $"API 6 Stub leaked forbidden Runtime ABI token '{forbidden}'");
+                $"API 7 Stub leaked forbidden Runtime ABI token '{forbidden}'");
         }
         Ensure(proxy.Contains("private readonly IRpcContractChannel", StringComparison.Ordinal) &&
                manifest.Contains("(IRpcContractChannel channel, IRpcCodecProvider codecs)", StringComparison.Ordinal) &&
@@ -213,7 +213,7 @@ public interface IAbi4Service : SharpLink.Sdk.IService
         Ensure(!proxy.Contains("using SharpLink.Runtime;", StringComparison.Ordinal),
             "generated Proxy must not acquire a Runtime AssemblyRef through an unused import");
         Ensure(!allGenerated.Contains("SharpLink.Runtime", StringComparison.Ordinal),
-            "no generated API 6 source may reference SharpLink.Runtime");
+            "no generated API 7 source may reference SharpLink.Runtime");
         return Task.CompletedTask;
     }
 

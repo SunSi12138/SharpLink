@@ -1,0 +1,34 @@
+namespace SharpLink.DynamicClient.Emit
+{
+    public readonly struct EmitImmutableArray : System.IEquatable<SharpLink.DynamicClient.Emit.EmitImmutableArray>
+    {
+        public EmitImmutableArray(System.Array? Items) { }
+        public System.Array? Items { get; init; }
+    }
+    public sealed class SharpLinkEmitClient : SharpLink.DynamicClient.IDynamicExecution, System.IDisposable
+    {
+        [System.Diagnostics.CodeAnalysis.RequiresDynamicCode("Creates collectible DTO types and compiled binary codecs using Reflection.Emit.")]
+        [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("The JIT codec compiler binds local generic helpers by reflection.")]
+        public SharpLinkEmitClient(SharpLink.DynamicClient.SharpLinkDynamicClient client) { }
+        public SharpLink.DynamicClient.DynamicMethodPlan BindMethod(string name) { }
+        public System.Runtime.CompilerServices.ITuple Create(int typeIndex, [System.Runtime.CompilerServices.ParamCollection] [System.Runtime.CompilerServices.ScopedRef] System.ReadOnlySpan<object?> fields) { }
+        public void Dispose() { }
+        public SharpLink.Abstractions.IRpcCodec<object?> GetCodec(int typeIndex) { }
+        public System.Type GetValueType(int typeIndex) { }
+        public System.Threading.Tasks.ValueTask<object?> InvokeAsync(string methodName, System.Runtime.CompilerServices.ITuple? arguments = null, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Threading.Tasks.ValueTask<object?> InvokeClientStreamingAsync(string methodName, System.Collections.Generic.IReadOnlyDictionary<string, System.Collections.Generic.IAsyncEnumerable<object?>> streams, System.Runtime.CompilerServices.ITuple? arguments = null, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Collections.Generic.IAsyncEnumerable<object?> InvokeDuplexStreamingAsync(string methodName, System.Collections.Generic.IReadOnlyDictionary<string, System.Collections.Generic.IAsyncEnumerable<object?>> streams, System.Runtime.CompilerServices.ITuple? arguments = null, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Collections.Generic.IAsyncEnumerable<object?> InvokeServerStreamingAsync(string methodName, System.Runtime.CompilerServices.ITuple? arguments = null, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }
+        [System.Diagnostics.CodeAnalysis.RequiresDynamicCode("Creates collectible DTO types and compiled binary codecs using Reflection.Emit.")]
+        [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("The JIT codec compiler binds local generic helpers by reflection.")]
+        public static SharpLink.DynamicClient.Emit.SharpLinkEmitClient ForMethods(SharpLink.DynamicClient.SharpLinkDynamicClient client, [System.Runtime.CompilerServices.ParamCollection] [System.Runtime.CompilerServices.ScopedRef] System.ReadOnlySpan<string> methodNames) { }
+    }
+    public sealed class SharpLinkEmitProvider : SharpLink.DynamicClient.IDynamicExecutionProvider
+    {
+        [System.Diagnostics.CodeAnalysis.RequiresDynamicCode("Enables the collectible CLR code generator.")]
+        [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("The JIT provider reflects over its local helpers.")]
+        public SharpLinkEmitProvider() { }
+        public SharpLink.DynamicClient.IDynamicExecution Compile(SharpLink.DynamicClient.SharpLinkDynamicClient client, System.ReadOnlySpan<string> methods) { }
+        public string? UnsupportedReason(SharpLink.DynamicClient.SharpLinkDynamicClient client, System.ReadOnlySpan<string> methods) { }
+    }
+}

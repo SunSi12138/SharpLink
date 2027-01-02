@@ -12,8 +12,22 @@ internal static class Typed
     internal static async Task CallAsync(int port)
     {
         await using var client = Connection.Client(port).Build();
-        await client.ConnectAsync();
-        var service = client.GetProxy<IStore>();
+        await client.StartAsync();
+        await using var session = await client.OpenSessionAsync("store");
+        var service = session.GetProxy<IStore>();
+        var values = service.CombineAsync(Numbers(19, 23), Numbers(17, 25), CancellationToken.None);
+        var combined = new List<int>();
+        await foreach (var item in values) combined.Add(item);
+        if (!combined.SequenceEqual(new[] { 19, 23, 17, 25 }))
+            throw new InvalidDataException("Incorrect named stream values.");
+
+        static async IAsyncEnumerable<int> Numbers(int first, int second)
+        {
+            await Task.Yield();
+            yield return first;
+            yield return second;
+        }
+
         foreach (var x in Input.Cases)
         {
             var tiny = await service.TinyAsync(new TinyDto { A = x.A, B = x.B, Timestamp = x.Timestamp });

@@ -7,14 +7,25 @@ internal sealed partial class ContractSource
 {
     // The schema indexes a type separately for native and SharpPack fields. Both
     // must describe exactly the same enum before they may share one C# declaration.
-    private readonly Dictionary<string, (int Index, string Declaration)> _enumDeclarations = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (int Index, string Declaration, SchemaEnumMember[] Members)> _enumDeclarations =
+        new(StringComparer.Ordinal);
 
-    private IEnumerable<SchemaEnumMember> EnumMembers(int index)
+    private SchemaEnumMember[] EnumMembers(int index, string typeName)
     {
-        if (schema.Enums is { } declarations)
-            foreach (var entry in declarations)
-                if (entry.TypeIndex == index)
-                    return entry.Members.OrderBy(static value => value.Name, StringComparer.Ordinal);
+        var declarations = schema.Enums ?? [];
+        for (var i = 0; i < declarations.Count; i++)
+        {
+            if (declarations[i].TypeIndex != index) continue;
+            var members = declarations[i].Members;
+            // Diagnose the original slot before sorting for the canonical declaration.
+            for (var j = 0; j < members.Count; j++)
+            {
+                var path = $"enums[{i}].members[{j}].name";
+                var name = Identifier(members[j].Name, path: path);
+                Require(name != "value__" && name != typeName, "Invalid C# enum member.", path);
+            }
+            return members.OrderBy(static value => value.Name, StringComparer.Ordinal).ToArray();
+        }
         throw new InvalidDataException("The schema omits the original enum declaration.");
     }
 
@@ -33,21 +44,17 @@ internal sealed partial class ContractSource
         };
         var source = "global::" + type.Name;
         var parts = new List<string> { "enum-declaration/v1", source, underlying.Source };
-        foreach (var member in EnumMembers(index))
-        {
-            Identifier(member.Name);
-            Require(member.Name != "value__" && member.Name != type.Name[(type.Name.LastIndexOf('.') + 1)..],
-                "Invalid C# enum member.");
+        var members = EnumMembers(index, type.Name[(type.Name.LastIndexOf('.') + 1)..]);
+        foreach (var member in members)
             parts.Add(member.Name + "=" + member.Value);
-        }
         var declaration = string.Join("|", parts);
-        if (!_enumDeclarations.TryAdd(type.Name, (index, declaration)))
+        if (!_enumDeclarations.TryAdd(type.Name, (index, declaration, members)))
             Require(_enumDeclarations[type.Name].Declaration == declaration, "Incompatible declarations for a shared enum.");
         return new Payload(source, type.Name, Hash(["codec/v1", "enum", underlying.Codec, declaration]),
             Inline: true, Fixed: $"fixed/v1:{width}:{declaration}");
     }
 
-    private void WriteEnumeration(int index, SchemaTypeDescriptor type)
+    private void WriteEnumeration(SchemaTypeDescriptor type)
     {
         Line();
         var dot = type.Name.LastIndexOf('.');
@@ -55,7 +62,7 @@ internal sealed partial class ContractSource
         Line($"{indent}public enum {type.Name[(dot + 1)..]} : {Resolve(type.ElementTypeIndex).Source}");
         Line(indent + "{");
         // Validation has already checked the signedness, range and canonical decimal spelling.
-        foreach (var member in EnumMembers(index))
+        foreach (var member in _enumDeclarations[type.Name].Members)
             Line($"{indent}    {member.Name} = {member.Value},");
         Line(indent + "}");
         EndNamespace(indent);

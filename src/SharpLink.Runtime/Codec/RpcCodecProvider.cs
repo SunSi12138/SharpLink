@@ -19,6 +19,9 @@ internal sealed class RpcCodecProvider : IRpcCodecProvider, IRpcSnapshotPoolProv
             new Dictionary<Type, RpcGeneratedCodecRegistration>());
     }
 
+    internal RpcCodecProvider(IRpcCodecProvider parent) : this(0)
+        => SnapshotPools = ((IRpcSnapshotPoolProvider)parent).SnapshotPools?.CreateSibling();
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public IRpcCodec<T> GetCodec<T>()
     {

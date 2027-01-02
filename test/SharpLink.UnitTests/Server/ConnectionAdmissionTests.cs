@@ -290,6 +290,12 @@ public sealed class ConnectionAdmissionTests
         await YieldUntilAsync(
             () => rejected.DisposeCount == 1,
             "a connection over the handshake bound must be closed immediately");
+        // DisposeCount becomes visible inside DisposeAsync. The lease is returned
+        // by the enclosing finally only after that asynchronous close has finished.
+        await YieldUntilAsync(
+            () => harness.Server.ConnectionAdmission.ActiveConnections == 1,
+            "the rejected handshake must return its connection slot after transport cleanup");
+        await Assert.That(rejected.DisposeCount).IsEqualTo(1);
         await Assert.That(rejected.AuthenticateCalls).IsEqualTo(0);
         await Assert.That(harness.Server.ConnectionAdmission.ActiveConnections).IsEqualTo(1);
         await Assert.That(harness.Server.ConnectionAdmission.ActiveHandshakes).IsEqualTo(1);
@@ -857,13 +863,16 @@ public sealed class ConnectionAdmissionTests
 
     private static async Task<bool> ReadUntilClosedAsync(TcpClient client, int graceMs = 3000)
     {
-        var read = client.GetStream().ReadAsync(new byte[1]).AsTask();
-        var completed = await Task.WhenAny(read, Task.Delay(graceMs));
-        if (completed != read)
-            return false;
+        // Cancel and await the probe before the caller disposes an admitted client.
+        using var timeout = new CancellationTokenSource(graceMs);
+        var read = client.GetStream().ReadAsync(new byte[1], timeout.Token);
         try
         {
             return (await read) == 0;
+        }
+        catch (OperationCanceledException exception) when (exception.CancellationToken == timeout.Token)
+        {
+            return false;
         }
         catch (Exception exception) when (
             exception is IOException or SocketException or ObjectDisposedException)

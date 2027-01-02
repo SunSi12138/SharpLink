@@ -23,7 +23,7 @@ internal sealed record DtoMemberAnalysisModel(
     string? FixedTypeName,
     int FixedSize,
     bool Required,
-    bool NonNullableReference,
+    bool GuardNull,
     bool InitializerBound);
 
 public partial class RpcGenerator
@@ -55,7 +55,8 @@ public partial class RpcGenerator
                     member.FixedTypeName,
                     member.FixedSize,
                     member.Required,
-                    member.NonNullableReference,
+                    member.Required ? member.NonNullableReference :
+                        codec.CollectionBindings.Any(use => use.NonNullFields.Contains(member.FieldId)),
                     member.InitializerBound)).ToImmutableArray(),
                 codec.ConstructorMembers))
             .ToImmutableArray();

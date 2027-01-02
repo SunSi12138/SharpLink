@@ -26,7 +26,8 @@ public partial class RpcGenerator
         for (var index = 0; index < complexMembers.Length; index++)
             complexIndexes.Add(complexMembers[index].Name, index);
 
-        sb.AppendLine($"internal sealed class {model.CodecName} : IRpcCodec<{model.TypeName}>, IRpcSizedCodec<{model.TypeName}>");
+        var composite = hasComplex ? $", IRpcGeneratedCompositeCodec<{model.TypeName}>" : "";
+        sb.AppendLine($"internal sealed class {model.CodecName} : IRpcCodec<{model.TypeName}>, IRpcSizedCodec<{model.TypeName}>{composite}");
         sb.AppendLine("{");
         sb.AppendLine("    private readonly RpcGeneratedSnapshotPool? __snapshotPool;");
         sb.AppendLine();
@@ -56,6 +57,7 @@ public partial class RpcGenerator
         sb.AppendLine($"    internal {model.CodecName}(IRpcCodecProvider provider)");
         sb.AppendLine("    {");
         sb.AppendLine("        ArgumentNullException.ThrowIfNull(provider);");
+        AppendBindingCache(sb, model.TypeName, model.CodecName, concreteCodecTypes);
         sb.AppendLine("        __snapshotPool = RpcGeneratedSnapshotPool.Create(provider, global::System.Runtime.CompilerServices.Unsafe.SizeOf<__SnapshotFields>());");
         for (var index = 0; index < complexMembers.Length; index++)
         {
@@ -73,8 +75,25 @@ public partial class RpcGenerator
         }
         sb.AppendLine("    }");
         sb.AppendLine();
+        AppendCollectionBindingConstructor(sb, model.TypeName, model.CodecName, concreteCodecTypes,
+            model.Members.Select((member, slot) => (member, slot))
+                .Where(static item => item.member.Kind == GeneratedMemberKind.Complex)
+                .Select((item, index) => new BindingChild(item.member.CodecLookupTypeName, $"__codec_{index}",
+                    item.slot, BindingType(item.member), item.member.TypeName)).ToArray(), dto: true);
         sb.AppendLine("    public bool CanExactSize => __canExactSize;");
         sb.AppendLine();
+        foreach (var member in model.Members.Where(static member => member.GuardNull))
+        {
+            var initial = member.Required ? " = SharpLinkErrorCode.InvalidArgument" : "";
+            sb.AppendLine($"    private readonly SharpLinkErrorCode? __nullError_{member.FieldId}{initial};");
+            sb.AppendLine($"    private {member.TypeName} __ForWrite_{member.FieldId}({member.TypeName} item)");
+            sb.AppendLine("    {");
+            sb.AppendLine($"        if (item is null && __nullError_{member.FieldId} is {{ }} error)");
+            sb.AppendLine($"            throw new SharpLinkException(error, \"RPC member '{EscapeString(member.Name)}' cannot be null.\");");
+            sb.AppendLine("        return item!;");
+            sb.AppendLine("    }");
+            sb.AppendLine();
+        }
         AppendDtoSerializeMethod(sb, model, complexIndexes, hasDirectString, hasComplex);
         sb.AppendLine();
         AppendDtoEncodedSizeMethod(sb, model, complexIndexes);

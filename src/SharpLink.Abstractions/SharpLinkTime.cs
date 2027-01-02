@@ -31,6 +31,11 @@ internal static class SharpLinkTime
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(timestampFrequency);
         var units = unchecked((ulong)(timestampNow - timestampOrigin));
+        // Nanosecond clocks have exactly 100 timestamp units per TimeSpan tick.
+        // The unsigned quotient fits in a long even across timestamp wrap.
+        if (timestampFrequency == 1_000_000_000)
+            return TimeSpan.FromTicks((long)(units / 100));
+
         if (units <= ulong.MaxValue / (uint)TimeSpan.TicksPerSecond)
         {
             var ticks = units * (uint)TimeSpan.TicksPerSecond / (ulong)timestampFrequency;

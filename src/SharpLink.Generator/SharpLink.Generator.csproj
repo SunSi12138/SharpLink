@@ -14,11 +14,16 @@
 
         <EnforceExtendedAnalyzerRules>true</EnforceExtendedAnalyzerRules>
         <IsRoslynComponent>true</IsRoslynComponent>
+        <DefineConstants>$(DefineConstants);SHARPLINK_GENERATOR</DefineConstants>
 
         <PackageId>SharpLink.Generator</PackageId>
     </PropertyGroup>
 
     <ItemGroup>
+        <Compile Include="../SharpLink.Shared/RpcMethodSignature.cs" Link="Shared/RpcMethodSignature.cs" />
+        <Compile Include="../SharpLink.Shared/RpcSchemaShape.cs" Link="Shared/RpcSchemaShape.cs" />
+        <Compile Include="../SharpLink.Shared/SchemaTypeKind.cs" Link="Shared/SchemaTypeKind.cs" />
+        <Compile Include="../SharpLink.Shared/GeneratedContractVersion.cs" Link="Shared/GeneratedContractVersion.cs" />
         <PackageReference Include="Microsoft.CodeAnalysis.Analyzers">
             <PrivateAssets>all</PrivateAssets>
             <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>

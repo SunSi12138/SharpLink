@@ -72,7 +72,7 @@ public partial class RpcGenerator
         for (var memberIndex = 0; memberIndex < model.Members.Length; memberIndex++)
         {
             var member = model.Members[memberIndex];
-            var value = $"value.{EscapeIdentifier(member.Identifier)}";
+            var value = DtoWriteValue(member);
             switch (member.Kind)
             {
                 case GeneratedMemberKind.String:
@@ -182,7 +182,7 @@ public partial class RpcGenerator
         for (var memberIndex = 0; memberIndex < model.Members.Length; memberIndex++)
         {
             var member = model.Members[memberIndex];
-            var value = $"value.{EscapeIdentifier(member.Identifier)}";
+            var value = DtoWriteValue(member);
             switch (member.Kind)
             {
                 case GeneratedMemberKind.Fixed:
@@ -202,6 +202,11 @@ public partial class RpcGenerator
                     {
                         var nullSize = GetFieldKeySize(member.FieldId, 0);
                         var valueOverhead = GetFieldKeySize(member.FieldId, 6) + sizeof(uint);
+                        if (member.GuardNull)
+                        {
+                            sb.AppendLine($"        var __text_{memberIndex} = {value};");
+                            value = $"__text_{memberIndex}";
+                        }
                         sb.AppendLine($"        size = checked(size + ({value} is null ? {nullSize.ToString(InvariantCulture)} : {valueOverhead.ToString(InvariantCulture)} + __SharpLinkGeneratedUtf16.GetByteCount({value})));");
                         break;
                     }

@@ -78,12 +78,11 @@ public partial class IntegrationBehaviorTests
                 new("MixedAsync", 102, 124UL, add.RequestTypeIndex, extra + 1)]
         };
         var view = SharpLinkDynamicClient.Create(client, document with { Utf8Json = SharpLinkSchemaCodec.Encode(mixed) });
-        Ensure(CaptureException(() => new SharpLinkEmitClient(view).Dispose()) is NotSupportedException,
-            "whole-contract mode remains strict");
-        Ensure(CaptureException(() => SharpLinkEmitClient.ForMethods(view, "AddAsync", "MixedAsync").Dispose())
-            is NotSupportedException, "check transitive response type");
-        Ensure(CaptureException(() => SharpLinkEmitClient.ForMethods(view, "RangeAsync").Dispose())
-            is SharpLinkException { Code: SharpLinkErrorCode.InvalidArgument }, "reject streams");
+        using var full = new SharpLinkEmitClient(view);
+        using var mixedMethods = SharpLinkEmitClient.ForMethods(view, "AddAsync", "MixedAsync", "RangeAsync");
+        Ensure(full.GetValueType(extra) == typeof(Guid) && mixedMethods.GetValueType(extra + 1) == typeof(Guid[]),
+            "compile transitive CLR scalar and generated collection");
+        Ensure(mixedMethods.BindMethod("RangeAsync").Backend == DynamicBackend.Emit, "select server stream");
         Ensure(CaptureException(() => SharpLinkEmitClient.ForMethods(view, "addAsync").Dispose())
             is SharpLinkException { Code: SharpLinkErrorCode.Unimplemented }, "case-sensitive method names");
         Ensure(CaptureException(() => SharpLinkEmitClient.ForMethods(view).Dispose()) is ArgumentException
@@ -127,7 +126,12 @@ public partial class IntegrationBehaviorTests
         };
         SharpLinkDynamicClient View() => SharpLinkDynamicClient.Create(client, document with
         {
-            Utf8Json = SharpLinkSchemaCodec.Encode(schema with { Types = types })
+            Utf8Json = SharpLinkSchemaCodec.Encode(schema with
+            {
+                Types = types,
+                Methods = [.. schema.Methods, .. Enumerable.Range(n, types.Count - n).Select(i =>
+                    new SchemaMethodDescriptor($"Read{i}", 1000 + i, (ulong)(1000 + i), -1, i))]
+            })
         });
         SharpLinkEmitClient Compile() => new(View());
         using var emit = Compile();
@@ -162,14 +166,20 @@ public partial class IntegrationBehaviorTests
         { Code: SharpLinkErrorCode.InvalidArgument }, "non-nullable field");
 
         types.Add(new("opaque", K.DotNetGuid, false));
-        Ensure(CaptureException(() => Compile().Dispose()) is NotSupportedException, "unsupported unused node");
+        using (var extended = Compile())
+            Ensure(extended.GetValueType(types.Count - 1) == typeof(Guid), "CLR Guid in an additional method");
         types[^1] = new("wide", K.Struct, Fields: Enumerable.Range(0, 129)
             .Select(i => new SchemaFieldDescriptor(i, $"field{i}", n)).ToArray());
         Ensure(CaptureException(() => Compile().Dispose()) is SharpLinkException
         { Code: SharpLinkErrorCode.ResourceExhausted }, "bounded code generation");
 
-        Ensure(CaptureException(() => SharpLinkEmitClient.ForMethods(View(), "AddAsync").Dispose()) is SharpLinkException
-        { Code: SharpLinkErrorCode.ResourceExhausted }, "selection preserves the full schema field budget");
+        using var subset = SharpLinkEmitClient.ForMethods(View(), "AddAsync");
+        Ensure(CaptureException(() => subset.GetCodec(types.Count - 1)) is NotSupportedException,
+            "unrelated wide DTOs do not consume the selected compilation budget");
+        using var plan = View().CreatePlan(DynamicExecutionPolicy.PreferEmit, new SharpLinkEmitProvider());
+        var wide = plan.BindMethod($"Read{types.Count - 1}");
+        Ensure(wide.Backend == DynamicBackend.Interpreted && wide.Reason!.Contains(wide.Schema.Name) &&
+            plan.BindMethod("AddAsync").Backend == DynamicBackend.Emit, "per-method selection reports the failing path");
 
         void RejectFloat(int index, object value, byte[] payload)
         {

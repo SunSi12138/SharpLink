@@ -39,7 +39,7 @@ namespace SharpLink.Abstractions.Generated
             int apiVersion,
             int protocolVersion,
             string generatorVersion,
-            string abiIdentity) { }
+            string abiIdentity, int schemaVersion) { }
     }
 }
 """);
@@ -47,12 +47,12 @@ namespace SharpLink.Abstractions.Generated
             support,
             101UL,
             202UL,
-            "sharplink-4.0-api6-route64-schema-v1");
+            "sharplink-5.0-api7-protocol4-schema-v1");
         var secondOwner = CreateReferencedUnionCaseOwner(
             support,
             303UL,
             404UL,
-            "sharplink-4.0-api6-route64-schema-v1");
+            "sharplink-5.0-api7-protocol4-schema-v1");
         var incompatibleOwner = CreateReferencedUnionCaseOwner(
             support,
             101UL,
@@ -97,7 +97,7 @@ using SharpLink.Abstractions.Generated;
 using SharpLink.Sdk;
 
 [assembly: SharpLinkGeneratedCodecIdentityAttribute(typeof(ReferencedCaseUnion.ValueCase), {{high}}UL, {{low}}UL)]
-[assembly: SharpLinkGeneratedAssemblyManifestAttribute(typeof(ReferencedCaseUnion.Manifest), 6, 3, "2.0.0", "{{abiIdentity}}")] // fixture ABI
+[assembly: SharpLinkGeneratedAssemblyManifestAttribute(typeof(ReferencedCaseUnion.Manifest), 7, 4, "2.0.0", "{{abiIdentity}}", 1)] // fixture ABI
 
 namespace ReferencedCaseUnion
 {

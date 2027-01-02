@@ -7,7 +7,7 @@ using SharpLink.Abstractions;
     SharpLinkGeneratedManifestVersions.Api,
     SharpLinkGeneratedManifestVersions.Protocol,
     "test",
-    SharpLinkGeneratedManifestVersions.AbiIdentity)]
+    SharpLinkGeneratedManifestVersions.AbiIdentity, SharpLinkGeneratedManifestVersions.Schema)]
 
 namespace SharpLink.UnitTests;
 

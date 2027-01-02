@@ -464,10 +464,10 @@ internal sealed partial class ServerConnectionState
                 _sessionCompleted.TrySetException(new AggregateException(failures));
         }
 
-        if (failures is { Count: 1 })
-            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failures[0]).Throw();
+        // Propagate the shared failure through the first caller, who may be
+        // the only observer of the session completion task.
         if (failures is not null)
-            throw new AggregateException(failures);
+            await _sessionCompleted.Task.ConfigureAwait(false);
     }
 
     private async Task CleanupServicesWhenCallsDrainAsync()

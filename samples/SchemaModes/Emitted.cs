@@ -1,21 +1,19 @@
 using System.Runtime.CompilerServices;
+using System.Buffers;
+using System.Text.Json;
 using System.Text.Json.Nodes;
+using SharpLink.Schema;
 using SchemaModes;
 using SharpLink.DynamicClient;
 using SharpLink.DynamicClient.Emit;
 
-await using var client = Connection.Client(int.Parse(args[0])).BuildSchemaOnlyClient();
+await using var node = Connection.Client(int.Parse(args[0])).UseGeneratedManifests([]).Build();
+await node.StartAsync();
+await using var client = await node.OpenSessionAsync("store");
 var view = await Discovery.OpenAsync(client, args[1]);
 var schema = view.Schema;
 
-try
-{
-    using var all = new SharpLinkEmitClient(view);
-    throw new InvalidDataException("Full compilation should reject the map and nullable field.");
-}
-catch (NotSupportedException) { }
-
-using var emit = SharpLinkEmitClient.ForMethods(view, "TinyAsync", "OrderAsync", "BulkAsync");
+using var emit = new SharpLinkEmitClient(view);
 var tinyType = ArgumentType("TinyAsync");
 var orderType = ArgumentType("OrderAsync");
 var addressType = schema.Types[orderType].Fields!.Single(f => f.Name == "ShipTo").TypeIndex;
@@ -39,17 +37,21 @@ foreach (var x in Input.Cases)
     x.CheckBulk((long)bulk[0]!, (string)info[0]!, (int)info[1]!, (byte[])bulk[2]!);
 }
 
-// The server verifies exactly one Product call, from the explicit interpreter path.
-try
-{
-    await emit.InvokeAsync("ProductAsync");
-    throw new InvalidDataException("An unselected method was dispatched.");
-}
-catch (NotSupportedException) { }
-var product = JsonNode.Parse(await view.InvokeAsync("ProductAsync"));
-if (!JsonNode.DeepEquals(product, JsonNode.Parse("""{"Stock":null,"Labels":{"tea":"茶"}}""")))
-    throw new InvalidDataException("Unexpected interpreter fallback result.");
-Console.WriteLine($"Mode 3 and explicit interpreter fallback passed with owner {args[1]}.");
+// Verify the same response against both codecs without issuing a second RPC.
+var product = emit.BindMethod("ProductAsync");
+var result = (ITuple)(await product.InvokeAsync())!;
+if (result[0] is not null || result[1] is not Dictionary<string, string> labels ||
+    labels.Count != 1 || labels["tea"] != "茶")
+    throw new InvalidDataException("Unexpected emitted product.");
+var wire = new ArrayBufferWriter<byte>();
+emit.GetCodec(product.Schema.ResponseTypeIndex).Serialize(result, wire);
+var json = new ArrayBufferWriter<byte>();
+using (var writer = new Utf8JsonWriter(json))
+    StreamingJsonSharpPackTranscoder.TranscodeBinaryToJson(
+        wire.WrittenSpan, schema, product.Schema.ResponseTypeIndex, writer);
+if (!JsonNode.DeepEquals(JsonNode.Parse(json.WrittenSpan), JsonNode.Parse("""{"Stock":null,"Labels":{"tea":"茶"}}""")))
+    throw new InvalidDataException("Product fields differ between codecs.");
+Console.WriteLine($"Mode 3 passed with owner {args[1]}.");
 
 int ArgumentType(string method)
 {

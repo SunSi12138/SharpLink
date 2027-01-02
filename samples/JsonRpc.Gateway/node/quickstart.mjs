@@ -17,6 +17,15 @@ try {
     prices.push(price);
   }
   assert.deepEqual(prices, [110, 111, 112]);
+  const doubled = [];
+  for await (const item of peer.stream('IMath.Double', {}, { x: [3, 5, 8] })) doubled.push(item);
+  assert.deepEqual(doubled, [6, 10, 16]);
+  assert.equal(await peer.upload('IMath.Sum', {}, { y: [22], x: [12, 8] }), 42);
+  const differences = [];
+  for await (const item of peer.stream('IMath.Subtract', {}, { y: [4, 7], x: [10, 2] })) differences.push(item);
+  assert.deepEqual(differences, [6, -5]);
+  assert.equal(peer.pending.size, 0);
+  assert.equal(peer.streams.size, 0);
   const discounted = await peer.call('IQuotes.DiscountAsync', [total]);
   assert.equal(discounted, 375);
   const waiting = peer.start('IQuotes.WaitAsync', []);

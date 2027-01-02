@@ -1,6 +1,6 @@
 # 用 JSON-RPC 2.0 调用 SharpLink 服务
 
-脚本、浏览器和已有 JSON-RPC 客户端可以通过 `SharpLink.Interop.JsonRpc` 调用 C# 服务。网关在独立入口解析 JSON，按生成的 Schema 转换参数和结果。原生端口继续使用 [Protocol v3](protocol-v3.md)。需要从 .NET 上传流或调用双工流时，请看 [Schema 与 DynamicClient](schema-dynamic-client.md)。
+脚本、浏览器和已有 JSON-RPC 客户端可以通过 `SharpLink.Interop.JsonRpc` 调用 C# 服务。网关在独立入口解析 JSON，按生成的 Schema 转换参数和结果。5.0 Node 原生端口使用 Protocol v4。需要从 .NET 上传流或调用双工流时，请看 [Schema 与 DynamicClient](schema-dynamic-client.md)。
 
 想先跑通请求，可以直接使用 [Python 和 Node.js 报价样例](../samples/JsonRpc.Gateway/README.md)。下文使用其中的 `IQuotes` 契约。
 
@@ -9,18 +9,34 @@
 | 调用场景 | 宿主入口 | 客户端发送的内容 |
 | --- | --- | --- |
 | 普通调用、通知、批次 | 默认 HTTP POST `/rpc` | 请求体是一个 JSON 对象或非空数组 |
-| 还需要取消、服务端流或反向请求 | 默认 WebSocket `/rpc/ws` | 每条 WebSocket 文本消息包含一个完整 JSON 值，允许分片 |
+| 还需要取消、上传、输出流、双工或反向请求 | 默认 WebSocket `/rpc/ws` | 每条 WebSocket 文本消息包含一个完整 JSON 值，允许分片 |
 | 本地子进程或命令行工具 | `RunStdioAsync` | 双向会话。默认 UTF-8 NDJSON，可显式改用 `Content-Length` 分帧 |
 
-HTTP 的每次 POST 互相隔离。WebSocket 和标准输入输出各自维护会话状态，批次中的单项不能打开输出流。JSON 入口不支持客户端输入流、双工流或 WebSocket 二进制消息。
+HTTP 的每次 POST 互相隔离。普通请求、通知和批次无需协商。WebSocket 和标准输入输出各自维护会话状态。每个流调用都要用单独的带 ID 请求打开。HTTP、批次项和无 ID 通知均不能开流。WebSocket 仅支持文本帧。
+
+### 上传、命名输入和双工流
+
+通过 WebSocket 或 stdio 先调用 `sharplink.capabilities`，确认返回 `streams/1` 后再使用协商出的窗口、并发上限和单项大小。普通值用 `params`，流描述用 `_meta.streams`。拨号方使用 `d:` 加递增序号，监听方使用 `l:`。输入槽名来自 Schema，输出槽固定为 `$out`。收到 `$/stream/accepted` 后才能按信用额度发送。每槽的首项序号为 0，`complete` 只结束这一个方向，整个请求通过原始 ID 的最终结果或错误结算。
+
+| 调用形态 | `_meta.streams` 中的槽位 | 成功时原 ID 收到的 `result` |
+| --- | --- | --- |
+| 仅输出 | `inputs: []` 和 `outputCredit` | 输出半关闭后返回 `call` 与输出项总数 `count` |
+| 上传后返回普通值 | `inputs` 包含全部输入名，省略 `outputCredit` | 方法返回值 |
+| 双工 | `inputs` 包含全部输入名，同时提供 `outputCredit` | 与仅输出相同 |
+| 带输入的 OneWay | 用 `sharplink.stream.open` 包装，省略 `outputCredit` | `null` 只表示网关已接收，无法据此推断远端业务结果 |
+
+例如，双工调用 `IMath.Double` 可以在输入 `x` 结束之前收到结果。上传多个输入时，每个名称只出现一次，每个输入槽都独立计数和关闭。带输入的 OneWay 将原方法名和普通参数放进 `"params":{"method":"契约.方法","params":{}}`，描述符仍位于最外层的 `_meta.streams`。网关校验完全部输入槽的 `complete` 后即可返回 `null`，无需等业务处理结束。已接收的输入仍可由处理器读取。后续业务异常不会再向原 ID 发送错误。
+
+[Python 与 Node.js 双向示例](../samples/JsonRpc.Gateway/streams.md)演示在上传结束之前读取首个结果、交叉传送两个输入，以及从网关反向调用。两个程序是 JSON-RPC 客户端，连接网关入口。
 
 ## 接入已有宿主
 
 在 ASP.NET Core 项目中使用同一版本的包。契约所在的项目需要 `SharpLink.Sdk`，并为接口添加 `[RpcContract, SharpLinkDiscoverable]`。生成器会在编译时检查类型布局。
 
 ```sh
-dotnet add package SharpLink.Sdk --version 4.1.0
-dotnet add package SharpLink.Interop.JsonRpc --version 4.1.0
+dotnet add package SharpLink.Sdk --version 5.0.0
+dotnet add package SharpLink.Core --version 5.0.0
+dotnet add package SharpLink.Interop.JsonRpc --version 5.0.0
 ```
 
 下面的函数使用应用已有的 SharpLink 认证器和 [报价服务](../samples/JsonRpc.Gateway/Quotes.cs)。认证器应验证完整的 Authorization 头，并在成功时返回包含业务权限的身份。示例分别授予调用和查询权限。
@@ -63,30 +79,28 @@ static async Task ServeAsync(WebApplicationBuilder builder,
 
 | 注册方式 | 适用对象 | 注意事项 |
 | --- | --- | --- |
+| `RegisterService(registration, "json")` | Node 的 `RpcService<IQuotes>` 注册句柄 | 在 Node 声明 `Gateway("json")`、身份策略与暴露范围。每次请求持有服务租约，并通过 Node 的授权和准入检查 |
 | `RegisterService<IQuotes>(quotes)` | 当前进程的服务实例 | 通过生成的服务桩调用，同一实例可能并发处理多个请求 |
-| `RegisterProxy(proxy)` | 已创建的原生 `RpcProxy<IQuotes>` | 转发元数据和剩余时间预算。上游使用自身连接身份，网关需独立检查外部调用权限 |
+| `RegisterProxy(proxy)` | 已创建的原生 `RpcProxy<IQuotes>` | 只转发白名单元数据和剩余时间预算。上游使用自身连接身份，网关需独立检查外部调用权限 |
 | `RegisterContract(schema, handlers)` | 已有二进制处理器 | 按方法短名匹配，只接受不含输入流的 Unary 和 OneWay。处理器接收和返回符合 Schema 的二进制载荷 |
 
-代理转发需要在网关侧引用可发现的契约。下例中的 `client` 是已经连接的原生客户端，`ct` 是启动取消令牌。对同一个契约只选择一种注册方式。
+代理转发需要在网关侧引用可发现的契约。下例中的 `session` 是已经连接的原生会话，`ct` 是启动取消令牌。对同一个契约只选择一种注册方式。
 
 ```csharp
-var proxy = client.CreateProxy<IQuotes>();
+var proxy = session.CreateProxy<IQuotes>();
 await proxy.PrepareAsync(TimeSpan.FromSeconds(5), ct);
 gateway.RegisterProxy(proxy);
 ```
 
 ### 从后端自动挂载契约
 
-网关可以使用一个已经认证、只有一条就绪连接的原生客户端，按后端目录自动添加和撤下方法。网关无需引用这些契约的程序集，适用于 NativeAOT。后端须[启用原生自省](schema-dynamic-client.md)、授权该连接并发布相应契约。使用 `Allow(contractId)` 可允许后续同 ID 的替换版本，`Allow<T>()` 只允许这个类型。
-
-使用 4.1 网关转发自动挂载的业务调用前，请先将所有目标原生服务端升级到 4.1。默认握手下，4.0 后端仍可返回获准读取的目录和文档，`MountSchemasAsync` 也可能成功。首次调用时，4.0 后端会拒绝独立 Schema 通道所需的[严格指纹绑定](protocol-v3.md#严格指纹绑定)。
-
-若同一契约还要通过 `WatchCanary` 或 `PrepareCanaryAsync` 做灰度路由，请为网关单独创建上游客户端。自动挂载跟随当前公开的契约版本，灰度路由可以在原连接上保留旧版声明。两者共用同一连接时，跨指纹升级可能让挂载的方法持续不可用。将灰度权重调回 0 或停止观察都不会释放已经绑定的候选版本。
+网关使用一条已认证的 `PeerSession` 按后端目录自动添加和撤下方法。后端须在端点上调用 `AllowDiscovery`，并按凭据和注册范围授权。网关无需引用这些契约的程序集，适用于 NativeAOT。下面的 `upstream` 是已配置拨号端点及凭据并启动的 `SharpLinkNode`。
 
 先注册本地服务，再对同一个分派器调用一次以下方法，完成后启动 JSON 入口。下例只挂载指定的报价契约和库存命名空间下的契约。
 
 ```csharp
-await gateway.MountSchemasAsync(client, ["Trading.IQuotes", "Trading.Inventory.*"], ct);
+await using var session = await upstream.OpenSessionAsync("quotes", ct);
+await gateway.MountSchemasAsync(session, ["Trading.IQuotes", "Trading.Inventory.*"], ct);
 ```
 
 允许列表按大小写精确匹配，支持 1 至 512 条规则。`Trading.Inventory.*` 包含子命名空间，不包含 `Trading.InventoryAdmin`，也不能使用单独的 `*`。后端发布新服务后，客户端收到契约清单推送，网关重新查询目录并只下载允许的文档。每份文档最多 256 KiB，所选文档总计最多 16 MiB。网关验证契约 ID、名称、程序集指纹和类型表，只解释数据，不加载后端代码。
@@ -97,10 +111,10 @@ await gateway.MountSchemasAsync(client, ["Trading.IQuotes", "Trading.Inventory.*
 {"jsonrpc":"2.0","id":3,"method":"Trading.IQuotes.TotalAsync","params":{"units":3,"cents":250}}
 ```
 
-- 普通调用、通知和服务端流沿用 `RegisterProxy` 的准入、元数据、剩余截止时间、取消和流控规则。后端看到的是原生连接的身份。
-- 网关在后端目录或连接变化时刷新。停止本地灰度观察不会触发刷新。刷新期间，原连接仍然公布且程序集指纹不变的契约可继续调用。原连接断开、契约撤下、指纹变化或新列表不再授权时，旧路由失效，新请求得到 `-32601`。新目录经完整校验后一次发布。已选定路由的调用保留原方法描述和通道，仍受后端的指纹校验及排空规则约束。
+- 普通调用、通知、上传和双工等流调用沿用 `RegisterProxy` 的准入、剩余截止时间、取消和流控规则。上游只收到 `ForwardedMetadataKeys` 指定的元数据，默认不转发任何键。后端看到的是原生连接的身份。
+- 后端通知目录变更时，网关立即隐藏远程路由并刷新。在刷新期间、会话断开、契约撤下、指纹变化或新列表不再授权时，旧路由失效，新请求得到 `-32601`。新目录经完整校验后一次发布。已选定路由的调用保留原方法描述和通道，仍受后端的指纹校验及排空规则约束。
 - 保留方法名、重复名称、与本地注册冲突、文档越界或发现失败都会阻止发布整批远程路由。本地服务不受影响。首次挂载失败时调用方收到异常，可以更正规则后重试。运行中刷新失败后，网关从 250 毫秒开始退避，最长 30 秒，收到新推送可提前重试。
-- `ct` 只控制初次挂载。关闭 JSON 入口后，先释放网关停止监听，再释放调用方持有的原生客户端。
+- `ct` 只控制初次挂载。关闭 JSON 入口后，先释放网关停止监听，再释放调用方持有的原生会话。会话断开后不会自动改投其他后端。
 
 ### 复用写入响应元数据的服务
 
@@ -192,7 +206,7 @@ gateway.RegisterService<IQuotes>(quotes);
 {"jsonrpc":"2.0","id":4,"result":["IQuotes.TotalAsync"]}
 ```
 
-通过 WebSocket 或标准输入输出查询时，结果还会包括 `IQuotes.WatchAsync`。服务端流必须单独请求。契约可见但没有适用方法时返回空数组，隐藏或未知契约返回 `-32601`。查询结果反映当时的注册和授权，每次业务请求仍独立执行授权和准入检查。旧版 `list` 和 `get` 的返回格式保持不变。
+通过 WebSocket 或标准输入输出查询时，只有成功协商 `streams/1` 后，`sharplink.schema.methods` 才会列出获准调用的流方法，包括 `IQuotes.WatchAsync`。契约可见但没有适用方法时返回空数组，隐藏或未知契约返回 `-32601`。查询结果反映当时的注册和授权，每次业务请求仍独立执行授权和准入检查。旧版 `list` 和 `get` 的返回格式保持不变。
 
 ## 普通请求、通知和批次
 
@@ -211,13 +225,13 @@ gateway.RegisterService<IQuotes>(quotes);
 [{"jsonrpc":"2.0","id":3,"result":750}]
 ```
 
-使用 `RegisterContract` 手写二进制处理器时，如果请求的根类型是单个标量，建议按 JSON-RPC 2.0 的位置参数格式发送一个元素。例如 `Values.Echo` 接收一个 `Int32` 时可发送以下请求。
+使用 `RegisterContract` 手写二进制处理器时，如果请求的根类型是单个标量，必须按 JSON-RPC 2.0 的位置参数格式发送一个元素。例如 `Values.Echo` 接收一个 `Int32` 时可发送以下请求。
 
 ```json
 {"jsonrpc":"2.0","id":5,"method":"Values.Echo","params":[42]}
 ```
 
-空数组、多项数组和类型不符的值返回 `-32602`。标量根没有参数名。为兼容 4.0，网关也接受直接传值的 `"params":42`。数组、字典、DTO 和 `Arguments` 根仍按原有结构读取整个 `params`，例如数组根的 `[42]` 就是一项数组，无需再包一层。可空类型按其内部类型区分。
+空数组、多项数组和类型不符的值返回 `-32602`。标量根没有参数名。普通请求的 `params` 只能使用数组、对象或省略。直接传入 `"params":42` 或 `"params":null` 会返回 `-32602`，不会调用处理器。传入可空标量的空值时使用 `"params":[null]`。数组、字典、DTO 和 `Arguments` 根仍按原有结构读取整个 `params`，例如数组根的 `[42]` 就是一项数组，无需再包一层。可空类型按其内部类型区分。
 
 仅含通知的 HTTP 请求返回 204。通知没有方法级结果或错误，不能用来确认业务成功。批次允许并发执行，客户端按 ID 匹配响应。需要先后顺序时，等待前一个调用成功后再发送下一项。
 
@@ -227,21 +241,24 @@ gateway.RegisterService<IQuotes>(quotes);
 
 客户端需持续读取消息，并按消息类别分派。收到带 `method` 的消息时，先区分服务端请求和流通知。收到 `result` 或 `error` 时，再按请求 ID 找到等待方。建议使用短字符串或整数作为请求 ID，`1` 与 `"1"` 属于不同请求，活动 ID 在本会话内必须唯一，`s:` 前缀留给服务端。
 
-以下交互使用窗口为 1 的配置。每行都是一条独立的 WebSocket 文本消息或 NDJSON 消息。`st:1` 是示例值，客户端应原样使用服务端返回的标识。
+下面的连接协商了 1 项的窗口。每行表示一条独立的 WebSocket 文本消息或一行 NDJSON。拨号端为本次调用分配 `d:1`，并在发出请求前登记原请求 ID 与 `call`，以便同一读者在等待其他调用时也能分派通知。
 
 ```text
-客户端 → {"jsonrpc":"2.0","id":4,"method":"IQuotes.WatchAsync","params":[110,2]}
-服务端 → {"jsonrpc":"2.0","id":4,"result":{"streamId":"st:1"}}
-服务端 → {"jsonrpc":"2.0","method":"$/stream/item","params":{"streamId":"st:1","seq":0,"data":110}}
-客户端 → {"jsonrpc":"2.0","method":"$/stream/credit","params":{"streamId":"st:1","credit":1}}
-服务端 → {"jsonrpc":"2.0","method":"$/stream/item","params":{"streamId":"st:1","seq":1,"data":111}}
-服务端 → {"jsonrpc":"2.0","method":"$/stream/complete","params":{"streamId":"st:1","count":2}}
+客户端 → {"jsonrpc":"2.0","id":3,"method":"sharplink.capabilities","params":{"extensions":["streams/1"],"maxActiveStreams":2,"maxItemBytes":1024,"window":1}}
+服务端 → {"jsonrpc":"2.0","id":3,"result":{"extensions":["streams/1"],"maxActiveStreams":2,"maxItemBytes":1024,"window":1}}
+客户端 → {"jsonrpc":"2.0","id":4,"method":"IQuotes.WatchAsync","params":[110,2],"_meta":{"streams":{"version":1,"call":"d:1","inputs":[],"outputCredit":1}}}
+服务端 → {"jsonrpc":"2.0","method":"$/stream/accepted","params":{"call":"d:1","inputCredit":{}}}
+服务端 → {"jsonrpc":"2.0","method":"$/stream/item","params":{"call":"d:1","slot":"$out","seq":0,"data":110}}
+客户端 → {"jsonrpc":"2.0","method":"$/stream/credit","params":{"call":"d:1","slot":"$out","credit":1}}
+服务端 → {"jsonrpc":"2.0","method":"$/stream/item","params":{"call":"d:1","slot":"$out","seq":1,"data":111}}
+服务端 → {"jsonrpc":"2.0","method":"$/stream/complete","params":{"call":"d:1","slot":"$out","count":2}}
+服务端 → {"jsonrpc":"2.0","id":4,"result":{"call":"d:1","count":2}}
 ```
 
-- 打开流的请求得到确认后，原请求 ID 可以复用。后续只用 `streamId` 管理该流。同一连接上的流发送方应为每条流分配新标识，避免延迟送达的取消或信用消息影响新流。检查从 0 开始的 `seq` 和最终 `count`，并检查完成通知中可选的 `params.error`。
-- `StreamWindow` 同时决定初始信用和未使用信用的上限。每发送一项扣减一个信用，客户端消费后再补充正整数额度。没有信用时暂停发送。超额补充会取消该流。
-- 要提前结束已确认的流，发送 `{"jsonrpc":"2.0","method":"$/stream/cancel","params":{"streamId":"st:1"}}`，继续读取完成通知。
-- 取消尚未返回的请求时，发送 `{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":8}}`。控制消息本身没有 ID。原请求通常返回 `-32001`。已经完成的请求不会回滚，复用 ID 后也不要再发送指向旧请求的取消消息。
+- 协商取双方能力交集和较小的限额。每个方向独立递增 `call` 的序号，同一会话内永不复用。流通知不带 ID，原请求 ID 一直保留到最终响应。
+- 发起方通过 `outputCredit` 授予输出信用。接收方在 `$/stream/accepted` 的 `params.inputCredit` 中为每个输入槽授予信用。每发送一项扣减一份，消费后用正整数补充。未用信用不得超过协商窗口。半关闭不消耗信用，`count` 必须等于该槽下一项的 `seq`。处理器提前返回时，收到 `$/stream/stop` 的输入槽停止生产，其他槽可继续工作。
+- 打开失败时直接返回原 ID 的错误。进入流式处理后，顺序错误、无信用发送、槽名错误或计数不符会使整次调用以 `-32602` 失败。已经交付的输出仍有效，客户端读完这些项后抛出原 ID 的错误。成功终态只发送一次。
+- 取消整次调用可发送 `{"jsonrpc":"2.0","method":"$/stream/cancel","params":{"call":"d:1"}}` 或 `{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":4}}`。继续读取原 ID 的终态。取消生效时返回 `-32001`，超时返回 `-32002`。若业务已完成，取消不会回滚结果。迟到的流通知不能重开已结束的调用，断连后也不要自动重放。
 
 ### 通过生成代理主动调用客户端
 
@@ -264,11 +281,11 @@ static async Task<int> AskAsync(ISharpLinkPeerRegistry peers, string subject, Ca
 
 默认注册表归网关独立使用。若原生监听器已启用 Peer RPC，可设置 `PeerRegistry = server.Peers`，同一个服务实例即可按会话 ID 回调原生和异构客户端。两端的认证器必须使用相同的身份约定。共享注册表独立于 `AdmissionServer`，原生端点选择器 `GetEndpoint` 仍只选择原生连接。网关只关闭自己管理的会话。
 
-- 支持普通请求、单向通知和服务端流。反向流交换相同的确认、数据、信用和结束消息，发送方改为异构客户端。两个方向分别管理流 ID，合计受 `MaxActiveStreams` 限制。反向回调从发起到结束占用 `MaxPendingCallbacks` 配额。
+- 支持普通请求、单向通知，以及协商后的上传、输出和双工流。反向流由网关发起，使用独立的 `s:` 请求 ID 和 `l:` 调用序号。客户端发送 `accepted` 并在终态回复一次原请求 ID。两个方向的流调用合计受协商后的 `maxActiveStreams` 限制。反向回调从发起到结束占用 `MaxPendingCallbacks` 配额。
 - 通过 `GetProxy<T>()` 发起反向服务端流时，方法超时和 `RequestTimeout` 从调用代理方法时开始计算。首次读取才发送请求。每个返回的流只能取得一次枚举器，即使尚未读取就释放也一样。如需重试，请重新调用方法。
 - 网关收到回调结果和流数据时会检查取消状态与剩余时间。请求仍在写出时到达的有效回复可以完成调用。取消或超时后到达的数据不会交给业务代码。正在写出的消息会先写完，因此调用方可能稍后才收到取消或超时错误。
-- 若取消反向流时尚未收到确认，网关先发送 `$/cancelRequest`。若随后收到有效确认，网关会按返回的 `streamId` 补发 `$/stream/cancel`。取消后最多在一个 `RequestTimeout` 内匹配迟到的回复。等待确认的反向流与这些已取消的请求 ID 合计上限为 `MaxPendingCallbacks`。达到上限时，新开的反向流会收到 `ResourceExhausted`，直到收到回复或记录过期。已取消的请求 ID 不占普通回调配额。
-- 身份、入站元数据和取消令牌不会自动复制到另一条调用。传入取消令牌和 `call.ParentDeadline` 可以把等待时间限制在原调用的范围内。网关还检查方法超时、`RequestTimeout` 和凭据到期时间。提前结束枚举会发出流取消通知。
+- 反向流调用发出后，网关取消仍在等待回复的请求时会尝试发送带原始 `s:` 请求 ID 的 `$/cancelRequest`，即使客户端尚未发送 `accepted`。客户端应停止对应生产者并释放缓冲。
+- 身份、入站元数据和取消令牌不会自动复制到另一条调用。传入取消令牌和 `call.ParentDeadline` 可以把等待时间限制在原调用的范围内。网关还检查方法超时、`RequestTimeout` 和凭据到期时间。提前结束枚举会取消仍在执行的调用。
 - `InitiateGoAwayAsync` 先移除会话并停止接受新请求，等待双向在途调用完成后关闭 WebSocket 输出或停止 stdio 会话。在本连接的服务方法内调用该方法时，排空一经启动就返回，让当前方法先完成并发送回复。外部调用方仍可等待同一排空任务，取消等待不会撤销已启动的排空。直接释放会话会取消在途操作。断开的代理不会切换到另一条连接。
 
 ### 仅在当前请求内调用 JSON 方法
@@ -284,17 +301,17 @@ static async Task<int> AskAsync(ISharpLinkPeerRegistry peers, string subject, Ca
 
 ## 限额和错误处理
 
-默认每条消息或整个批次上限为 1 MiB，批次最多 32 项。`MaxJsonDepth` 限制网关解析传入请求和回调回复时的嵌套深度，默认为 32。输出的 Schema 等文档可能更深，请按实际嵌套层数配置接收端。每个双向会话默认最多有 64 个并发请求、8 条活动流和 32 个待完成回调，每条流的窗口为 16。未设置 `ConfigureAdmission` 时，分派器允许 256 个并发调用。自定义时可使用 [SharpLink 准入策略](admission-control.md)，网关默认独立计数。需要合并原生配额时请配置 [共享准入](#与原生调用共享准入配额)。
+默认每条消息或整个批次上限为 1 MiB，批次最多 32 项。`MaxJsonDepth` 限制网关解析传入请求和回调回复时的嵌套深度，默认为 32。输出的 Schema 等文档可能更深，请按实际嵌套层数配置接收端。每个双向会话默认最多有 64 个并发请求、8 条活动流和 32 个待完成回调，每槽窗口上限为 16，`MaxStreamItemBytes` 默认 1 MiB，`MaxBufferedStreamBytes` 默认限制每会话排队的二进制数据为 16 MiB。流调用还受协商后的较小限额约束。未设置 `ConfigureAdmission` 时，分派器允许 256 个并发调用。自定义时可使用 [SharpLink 准入策略](admission-control.md)，网关默认独立计数。需要合并原生配额时请配置 [共享准入](#与原生调用共享准入配额)。
 
 `MaxJsonPayloadBytes` 分别限制两种表示的字节数。网关按 UTF-8 计算输入消息、普通输出消息和整个批次的 JSON 大小。同一上限还适用于网关编码或转发的每份 SharpPack 二进制载荷，包括参数、返回值和流项。两种表示各自检查，大小不相加。
 
 例如，传给 `LabelAsync(string value, int number)` 的 60 万个 ASCII 字符和一个整数可放进默认的 1 MiB JSON 消息。生成的字符串编码采用 UTF-16LE，仅字符内容就占 1,200,000 字节，因此网关会在调用业务方法前返回 `-32004`。
 
-为保证小额度下仍能报告失败，单独发送的错误响应（含批次级错误）有独立的 16 KiB 上限，`$/stream/complete`、`$/stream/cancel` 和 `$/stream/credit` 的上限取配置值和 16 KiB 中的较大值。批次内各项错误仍计入批次总量。
+为保证小额度下仍能报告失败，单独发送的错误响应（含批次级错误）有独立的 16 KiB 上限，流控制通知（包括 `accepted`、`credit`、`stop`、`complete`）的上限取配置值和 16 KiB 中的较大值。批次内各项错误仍计入批次总量。
 
 请将代理和客户端接收单个 HTTP 响应体或重组后 WebSocket 文本消息的上限至少设为 `Math.Max(MaxJsonPayloadBytes, 16384)` 字节。若传输层还计入分帧开销，请另留相应空间。例如配置为 4 KiB 时，接收方应允许 16 KiB 的 JSON 内容。按整行计数的 NDJSON 读取器还需为网关写入的换行符预留 1 字节，共 16,385 字节。
 
-`RequestTimeout` 默认两分钟，包含准入和流信用等待。HTTP 头 `X-SharpLink-Timeout-Ms` 或消息中的 `"_meta":{"timeoutMs":1500}` 可缩短预算。HTTP 头或 `_meta` 中的 `X-SharpLink-Meta-Trace` 等字符串条目会转换成小写键 `trace`。同一键重复出现在请求头、消息或两者之间时会返回 `-32602`。两处同时指定超时时采用较短的预算。元数据和凭据各自默认上限为 8 KiB。身份只来自认证器。超时或取消会结束等待，仍在执行的异步方法会继续持有准入许可，直到实际完成。
+`RequestTimeout` 默认两分钟，包含准入和流信用等待。HTTP 头 `X-SharpLink-Timeout-Ms` 或消息中的 `"_meta":{"timeoutMs":1500}` 可缩短预算。HTTP 头或 `_meta` 中的 `X-SharpLink-Meta-Trace` 等字符串条目会转换成小写键 `trace`。同一键重复出现在请求头、消息或两者之间时会返回 `-32602`。两处同时指定超时时采用较短的预算。元数据和凭据各自默认上限为 8 KiB。身份只来自认证器。即使流枚举器的首次 `MoveNextAsync` 同步阻塞，超时或取消也会结束网关对业务结果的等待。尚未退出的处理器会继续持有准入许可和服务租约，直到实际完成。
 
 先检查 HTTP 状态或 WebSocket 升级结果，再解析 JSON-RPC 响应。HTTP 401 常见于认证失败，403 常见于授权或来源拒绝。HTTP 200 仍可能包含方法错误。例如认证通过后，若凭据在准入排队期间先于请求期限失效，网关会释放队列名额并返回 `-32006`（`AuthenticationExpired`），该请求不会进入业务方法。
 
@@ -311,7 +328,7 @@ static async Task<int> AskAsync(ISharpLinkPeerRegistry peers, string subject, Ca
 | `-32602` | `InvalidArgument`、`OutOfRange` |
 | `-32603` | `Internal`、`RemoteError`、`ConnectionClosed`、`HeartbeatTimeout`、`DataLoss`、`AlreadyExists`、`FailedPrecondition` |
 | `-32001` / `-32002` | `Cancelled` / `DeadlineExceeded` |
-| `-32003` | `Unavailable`、`Aborted` |
+| `-32003` | `Unavailable`、`Aborted`、`RouteRetired`、`NotPrepared` |
 | `-32004` | `ResourceExhausted` |
 | `-32005` / `-32006` | `AuthenticationRejected` / `AuthenticationExpired` |
 | `-32007` | `AuthorizationDenied`、`PermissionDenied` |

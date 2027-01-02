@@ -44,7 +44,7 @@ public sealed partial class SharpLinkDynamicClient
         SharpLinkMetadata? metadata = null, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return ReadNodes(InvokeServerStreamingAsync(methodName, Arguments(arguments), metadata, cancellationToken));
+        return new SingleReader<JsonNode?>(ReadNodes(InvokeServerStreamingAsync(methodName, Arguments(arguments), metadata, cancellationToken)));
     }
 
     /// <summary>Uploads named JSON streams and returns the unary result or null for a notification.</summary>
@@ -64,8 +64,8 @@ public sealed partial class SharpLinkDynamicClient
         SharpLinkMetadata? metadata = null, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return ReadNodes(InvokeDuplexStreamingAsync(methodName, NodeStreams(streams), Arguments(arguments),
-            metadata, cancellationToken));
+        return new SingleReader<JsonNode?>(ReadNodes(InvokeDuplexStreamingAsync(methodName, NodeStreams(streams), Arguments(arguments),
+            metadata, cancellationToken)));
     }
 
     private static Dictionary<string, IAsyncEnumerable<ReadOnlyMemory<byte>>> NodeStreams(
@@ -75,8 +75,8 @@ public sealed partial class SharpLinkDynamicClient
         var inputs = new Dictionary<string, IAsyncEnumerable<ReadOnlyMemory<byte>>>(StringComparer.Ordinal);
         foreach (var (name, source) in streams)
         {
-            if (source is null) throw Invalid($"Missing input stream '{name}'.");
-            inputs.Add(name, WriteNodes(source));
+            if (name is null || source is null || !inputs.TryAdd(name, WriteNodes(source)))
+                throw Invalid($"Missing or duplicate input stream '{name}'.");
         }
         return inputs;
     }

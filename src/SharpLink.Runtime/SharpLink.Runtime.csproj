@@ -17,6 +17,7 @@
 
     <ItemGroup>
       <InternalsVisibleTo Include="SharpLink.CodecCompatibility" />
+      <InternalsVisibleTo Include="SharpLink.QuicTests" />
       <InternalsVisibleTo Include="SharpLink.Interop.JsonRpc" />
     </ItemGroup>
 

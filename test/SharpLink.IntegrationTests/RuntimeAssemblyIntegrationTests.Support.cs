@@ -411,6 +411,60 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             return new DynamicHarness(server, client, port, serverCancellation, serverTask, serviceProvider);
         }
 
+        internal Task? PendingTimerWork { get; set; }
+
+        internal async Task RunTimerTestAsync(Func<Task> exercise,
+            SharpLink.UnitTests.Runtime.ManualTimeProvider? serverClock,
+            SharpLink.UnitTests.Runtime.ManualTimeProvider? clientClock = null)
+        {
+            // The output tests keep the caller paused even during the system receiver replay.
+            if (serverClock is null && clientClock is null)
+            {
+                await using var harness = this;
+                await exercise();
+                return;
+            }
+
+            // Keep the first failure even if a stalled retirement also faults Stop.
+            List<Exception> failures = [];
+            try { await exercise(); }
+            catch (Exception error) { failures.Add(error); }
+            try
+            {
+                await AwaitTimerCleanupAsync(Client.StopAsync().AsTask(), clientClock, "Client stop");
+            }
+            catch (Exception error) { failures.Add(error); }
+            try
+            {
+                await AwaitTimerCleanupAsync(Server.StopAsync(TimeSpan.FromSeconds(2)).AsTask(),
+                    serverClock, "Server stop", watchdogSeconds: 9);
+            }
+            // Only the held-tail Stop case can expect this exact terminal failure.
+            // Never match a nested failure inside a watchdog or cleanup aggregate.
+            catch (SharpLinkException error) when (error.Message == _expectedServerStopFailure) { }
+            catch (Exception error) { failures.Add(error); }
+            try { await FinishShutdownAsync(); }
+            catch (Exception error) { failures.Add(error); }
+            if (PendingTimerWork is { } pending)
+            {
+                try
+                {
+                    await AwaitTimerCleanupAsync(pending, serverClock, "Interrupted test operations",
+                        otherClock: clientClock);
+                }
+                catch (Exception error)
+                {
+                    failures.Add(error);
+                    if (pending.Exception is { } faults)
+                        failures.AddRange(faults.InnerExceptions.Where(fault => !ReferenceEquals(fault, error)));
+                }
+            }
+            if (failures.Count == 1)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failures[0]).Throw();
+            if (failures.Count > 1)
+                throw new AggregateException(failures);
+        }
+
         public async ValueTask DisposeAsync()
         {
             await Client.StopAsync();
@@ -422,6 +476,11 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 _expectedServerStopFailure is { } message && ContainsMessage(exception, message))
             {
             }
+            await FinishShutdownAsync();
+        }
+
+        private async Task FinishShutdownAsync()
+        {
             await _serverCancellation.CancelAsync();
             try
             {
@@ -432,8 +491,16 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 _expectedServerStopFailure is { } message && ContainsMessage(exception, message))
             {
             }
-            _serverCancellation.Dispose();
-            await _serviceProvider.DisposeAsync();
+            catch (TimeoutException)
+            {
+                ObserveLateTimerFailure(_serverTask);
+                throw;
+            }
+            finally
+            {
+                _serverCancellation.Dispose();
+                await _serviceProvider.DisposeAsync();
+            }
         }
     }
 }

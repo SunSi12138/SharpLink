@@ -7,7 +7,7 @@ internal sealed partial class ServiceRegistration
     // Native codec IDs deliberately erase optional reference annotations. An older
     // Schema reader, however, rejects null even in an optional field when present.
     // Read only the two local manifests, before publication and outside the registry lock.
-    private bool PreservesSchemaOf(ServiceRegistration primary)
+    internal bool PreservesSchemaOf(ServiceRegistration primary)
     {
         if (ReferenceEquals(_schemaSource, primary._schemaSource) && ContractType == primary.ContractType)
             return true;
@@ -24,6 +24,16 @@ internal sealed partial class ServiceRegistration
         if (original.SequenceEqual(candidate))
             return true;
 
+        return CanarySchema.Preserves(primary._contractDescriptor, _contractDescriptor,
+            original, candidate, requireSymmetry: sameOwner);
+    }
+}
+
+internal static class CanarySchema
+{
+    internal static bool Preserves(SharpLinkGeneratedContractDescriptor primary, SharpLinkGeneratedContractDescriptor replacement,
+        ReadOnlySpan<byte> original, ReadOnlySpan<byte> candidate, bool requireSymmetry)
+    {
         // The server needs only the nullability edges of generated documents.
         // Parsing and all graph state are scoped to this one staging attempt.
         var options = new JsonDocumentOptions { MaxDepth = 8, AllowDuplicateProperties = false };
@@ -31,8 +41,8 @@ internal sealed partial class ServiceRegistration
         using var right = JsonDocument.Parse(candidate.ToArray(), options);
         var before = left.RootElement;
         var after = right.RootElement;
-        if (before.GetProperty("contractId").GetInt64() != primary.GenerationContractId ||
-            after.GetProperty("contractId").GetInt64() != GenerationContractId)
+        if (before.GetProperty("contractId").GetInt64() != primary.ContractId ||
+            after.GetProperty("contractId").GetInt64() != replacement.ContractId)
             return false;
 
         var required = before.GetProperty("methods").EnumerateArray()
@@ -40,17 +50,21 @@ internal sealed partial class ServiceRegistration
         var offered = after.GetProperty("methods").EnumerateArray()
             .ToDictionary(static method => method.GetProperty("methodId").GetInt64());
         var comparison = new CanarySchemaComparison(before.GetProperty("types").EnumerateArray().ToArray(),
-            after.GetProperty("types").EnumerateArray().ToArray(), sameOwner);
-        foreach (var method in primary._contractDescriptor.Methods)
+            after.GetProperty("types").EnumerateArray().ToArray(), requireSymmetry);
+        foreach (var method in primary.Methods)
         {
             if (!required.TryGetValue(method.MethodId, out var from) ||
-                !offered.TryGetValue(method.MethodId, out var to) || !comparison.Accepts(from, to))
+                !offered.TryGetValue(method.MethodId, out var to) ||
+                from.GetProperty("signatureHash").GetUInt64() != method.SignatureHash ||
+                !replacement.Methods.Any(m => m.MethodId == method.MethodId &&
+                    m.SignatureHash == to.GetProperty("signatureHash").GetUInt64()) ||
+                !comparison.Accepts(from, to))
                 return false;
         }
         return true;
     }
 
-    private sealed class CanarySchemaComparison(JsonElement[] original, JsonElement[] candidate, bool sameOwner)
+    private sealed class CanarySchemaComparison(JsonElement[] original, JsonElement[] candidate, bool requireSymmetry)
     {
         // A shared DTO can be an input and a result, with opposite compatibility rules.
         private readonly Dictionary<(int Old, int New, bool Input), bool> _checked = [];
@@ -65,9 +79,9 @@ internal sealed partial class ServiceRegistration
         {
             var oldNullable = from.TryGetProperty(property, out var a) && a.GetBoolean();
             var newNullable = to.TryGetProperty(property, out var b) && b.GetBoolean();
-            // R2 may accept more request values or return fewer result values. With
-            // identical fingerprints a new view may also bind R1, so require both ways.
-            return oldNullable == newNullable || (!sameOwner && newNullable == input);
+            // A binder that can resolve either projection to the same generation
+            // needs both directions. Node bindings always check the method view.
+            return oldNullable == newNullable || (!requireSymmetry && newNullable == input);
         }
 
         private bool MatchesFields(JsonElement from, JsonElement to, string property, bool input, int depth)

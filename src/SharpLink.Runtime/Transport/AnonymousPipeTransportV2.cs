@@ -9,8 +9,10 @@ public sealed class AnonymousPipeClientTransportFactory : IClientTransportFactor
     private readonly string? _outHandle;
     private readonly SafePipeHandle? _localInHandle;
     private readonly SafePipeHandle? _localOutHandle;
-    private int _connectStarted;
-    private int _disposed;
+    // Until Connect wins the pair, a local factory owns both shared client
+    // handles. Disposal must either take the pair or leave it to that attempt.
+    private const int Available = 0, Claimed = 1, Disposed = 2;
+    private int _state;
 
     /// <summary>Creates a one-shot factory for one pair of inherited anonymous-pipe handles.</summary>
     /// <param name="inHandle">The handle from which the client reads.</param>
@@ -35,9 +37,11 @@ public sealed class AnonymousPipeClientTransportFactory : IClientTransportFactor
     /// <remarks>The offer is consumed when the first connection attempt begins, even if that attempt fails.</remarks>
     public async ValueTask<ITransportConnection> ConnectAsync(CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _state) == Disposed, this);
         cancellationToken.ThrowIfCancellationRequested();
-        if (Interlocked.CompareExchange(ref _connectStarted, 1, 0) != 0)
+        int previous = Interlocked.CompareExchange(ref _state, Claimed, Available);
+        ObjectDisposedException.ThrowIf(previous == Disposed, this);
+        if (previous != Available)
         {
             throw new InvalidOperationException(
                 "An anonymous-pipe offer can be connected only once; request a new offer to reconnect.");
@@ -57,10 +61,18 @@ public sealed class AnonymousPipeClientTransportFactory : IClientTransportFactor
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            if (input is not null)
-                await input.DisposeAsync().ConfigureAwait(false);
-            if (output is not null)
-                await output.DisposeAsync().ConfigureAwait(false);
+            // A stream constructor can fail before the other side has even
+            // been attempted. Still release every locally transferred handle.
+            try
+            {
+                if (input != null) await input.DisposeAsync().ConfigureAwait(false);
+                else _localInHandle?.Dispose();
+            }
+            finally
+            {
+                if (output != null) await output.DisposeAsync().ConfigureAwait(false);
+                else _localOutHandle?.Dispose();
+            }
             throw;
         }
     }
@@ -68,7 +80,11 @@ public sealed class AnonymousPipeClientTransportFactory : IClientTransportFactor
     /// <inheritdoc />
     public ValueTask DisposeAsync()
     {
-        Volatile.Write(ref _disposed, 1);
+        if (Interlocked.Exchange(ref _state, Disposed) == Available)
+        {
+            _localInHandle?.Dispose();
+            _localOutHandle?.Dispose();
+        }
         return ValueTask.CompletedTask;
     }
 }

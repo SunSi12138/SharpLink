@@ -31,6 +31,7 @@ public sealed partial class JsonRpcGatewayTests
 
         async ValueTask<byte[]?> DriveAsync(CancellationToken token)
         {
+            await NegotiateOutputAsync(session, token);
             var proxy = (await ConnectedAsync(gateway, token)).GetProxy<IJsonGateway>();
             var unused = proxy.RangeAsync(1, token);
             await using (var reader = unused.GetAsyncEnumerator(token))
@@ -47,9 +48,10 @@ public sealed partial class JsonRpcGatewayTests
                 var first = reader.MoveNextAsync().AsTask();
                 var request = await callback.Task.WaitAsync(token);
                 Check(request.GetProperty("method").ValueEquals("IJsonGateway.RangeAsync"));
-                const string end = """{"jsonrpc":"2.0","method":"$/stream/complete","params":{"streamId":"r","count":1}}""";
-                var batch = "[" + StreamAck(CallbackId(request)) + "," + StreamItem(0, 42) + "," + end + "]";
-                await session.DispatchAsync(Encoding.UTF8.GetBytes(batch), token);
+                var output = ReadReverseOutput(request);
+                var batch = "[" + output.Accepted + "," + output.Item(0, "42") + ","
+                    + output.Complete(1) + "," + output.Result(1) + "]";
+                Check(await session.DispatchAsync(Encoding.UTF8.GetBytes(batch), token) is null);
                 Check(await first.WaitAsync(token) && reader.Current == 42);
                 Check(!await reader.MoveNextAsync().AsTask().WaitAsync(token));
             }
@@ -86,6 +88,7 @@ public sealed partial class JsonRpcGatewayTests
 
         async ValueTask<byte[]?> DriveAsync(CancellationToken token)
         {
+            await NegotiateOutputAsync(session, token);
             var proxy = (await ConnectedAsync(gateway, token)).GetProxy<IJsonTimedStream>();
             var stream = proxy.ReadAsync(token);
             // Sample after creating the call. Once this later deadline has elapsed,

@@ -29,14 +29,26 @@ internal sealed partial class ContractSource
 
         internal void Add(SharpLinkContractSchema schema)
         {
-            SharpLinkSchemaValidator.Validate(schema);
-            _assemblyName ??= schema.AssemblyName;
-            Require(schema.AssemblyName == _assemblyName, "Inconsistent assembly names.");
-            var contract = new ContractSource(schema, this);
-            var source = contract.Render();
-            Require(_contracts.TryAdd(schema.ContractId, Hash(contract._contractParts)), "Duplicate contract.");
-            Require(source.Length <= MaxSourceLength - _source.Length, "Generated assembly exceeds 1 MiB.");
-            _source.Append(source);
+            try
+            {
+                SharpLinkSchemaValidator.Validate(schema);
+                _assemblyName ??= schema.AssemblyName;
+                Require(schema.AssemblyName == _assemblyName, "Inconsistent assembly names.", "assemblyName");
+                Require(!_contracts.ContainsKey(schema.ContractId), "Duplicate contract.", "contractId");
+                var contract = new ContractSource(schema, this);
+                var source = contract.Render();
+                if (source.Length > MaxSourceLength - _source.Length)
+                    throw SourceLimit("Generated assembly exceeds 1 MiB.");
+                _contracts.Add(schema.ContractId, Hash(contract._contractParts));
+                _source.Append(source);
+            }
+            catch (Exception error) when (error is InvalidDataException or SharpLinkException)
+            {
+                // Paths refer to the failing document, which may differ from the selected contract.
+                error.Data["ContractId"] = schema.ContractId;
+                error.Data["SchemaPath"] ??= "$";
+                throw;
+            }
         }
 
         internal string Finish()
@@ -51,7 +63,7 @@ internal sealed partial class ContractSource
                 parts.Add(hash);
             }
             Require(!IsEmpty && Hash(parts) == expected.ToString(),
-                "Cannot reproduce the original assembly identity. Some contracts may be hidden or unavailable.");
+                "Cannot reproduce the original assembly identity. Some contracts may be hidden or unavailable.", "assemblyHash");
             return _source.ToString();
         }
     }

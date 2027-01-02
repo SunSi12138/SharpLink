@@ -86,10 +86,9 @@ public partial class RpcGenerator
             {
                 sb.AppendLine($"{indent}if (!__fields.IsEmpty && __fields[0] == 0x{nullKey:X2})");
                 sb.AppendLine($"{indent}{{");
-                if (collectionItem && member.Required && member.NonNullableReference)
-                    sb.AppendLine($"{indent}    return false;");
-                else
-                    sb.AppendLine($"{indent}    __fields = __fields.Slice(1);");
+                if (member.GuardNull)
+                    sb.AppendLine($"{indent}    if (__nullError_{member.FieldId}.HasValue) {mismatch}");
+                sb.AppendLine($"{indent}    __fields = __fields.Slice(1);");
                 sb.AppendLine($"{indent}}}");
                 sb.AppendLine($"{indent}else");
                 sb.AppendLine($"{indent}{{");

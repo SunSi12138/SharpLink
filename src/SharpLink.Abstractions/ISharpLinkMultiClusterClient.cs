@@ -22,7 +22,10 @@ public interface ISharpLinkMultiClusterClient : IAsyncDisposable
     /// Runs or joins the all-required-slots connection operation.
     /// Establishing a connection does not define <see cref="LifecycleState"/>.
     /// </summary>
-    /// <param name="cancellationToken">Cancels only this caller's wait for the shared connection operation.</param>
+    /// <param name="cancellationToken">
+    /// A token already cancelled on entry prevents starting or joining a connection attempt.
+    /// Later cancellation ends only this caller's wait. The shared operation continues.
+    /// </param>
     ValueTask ConnectAsync(CancellationToken cancellationToken = default);
 
     /// <summary>Waits until every currently configured cluster slot is ready.</summary>

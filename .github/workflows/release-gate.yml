@@ -14,15 +14,52 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        options: [verify, rehearse, promote]
+        default: verify
+        required: true
+        description: Validate only, inspect an existing frozen batch, or request protected publication
+      version:
+        type: string
+        description: Stable candidate version for rehearsal or promotion
+      validation_run:
+        type: string
+        description: Successful tag verification run ID
+      soak_run:
+        type: string
+        description: Successful Nightly run ID with three 60 minute soaks and a continuous 60 minute Node soak
+      performance_run:
+        type: string
+        description: Successful performance evidence run ID with the full v3.3.0 comparison
+      manifest_sha256:
+        type: string
+        description: SHA256 of batch.json from the selected tag verification run
+
+env:
+  TARGET_VERSION: ${{ inputs.version }}
+  VALIDATION_RUN: ${{ inputs.validation_run }}
+  SOAK_RUN: ${{ inputs.soak_run }}
+  PERFORMANCE_RUN: ${{ inputs.performance_run }}
+  MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+  PROTECTED: ${{ github.ref_protected }}
+
+concurrency:
+  group: ${{ inputs.operation == 'promote' && 'sharplink-stable-publication' || format('verify-{0}', github.run_id) }}
+  cancel-in-progress: false
 
 jobs:
   codec-compatibility:
+    if: github.event_name != 'workflow_dispatch' || inputs.operation == 'verify'
     uses: ./.github/workflows/codec-compatibility.yml
 
   codec-mobile-evidence:
+    if: github.event_name != 'workflow_dispatch' || inputs.operation == 'verify'
     uses: ./.github/workflows/codec-mobile-compatibility.yml
 
   allocation-gate:
+    if: github.event_name != 'workflow_dispatch' || inputs.operation == 'verify'
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
@@ -48,6 +85,7 @@ jobs:
           retention-days: 30
 
   matrix-build-test:
+    if: github.event_name != 'workflow_dispatch' || inputs.operation == 'verify'
     strategy:
       fail-fast: false
       matrix:
@@ -75,10 +113,14 @@ jobs:
         if: runner.os == 'Linux'
         run: ./eng/verify-generated-assembly-dependencies.sh
 
+      - name: Discover all Release tests in the built assemblies
+        id: discovery
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -B eng/release_tests.py discover artifacts/test-results
+
       - name: Unit Tests
         run: >-
           dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release --no-build
-          --results-directory artifacts/test-results/unit
+          --results-directory "${{ github.workspace }}/artifacts/test-results/unit"
 
       - name: Upload Unit Test Diagnostics
         if: always()
@@ -90,15 +132,25 @@ jobs:
           retention-days: 7
 
       - name: Generator Tests
-        run: dotnet test --project test/SharpLink.Generator.Tests/SharpLink.Generator.Tests.csproj -c Release --no-build
+        if: "!cancelled() && steps.discovery.outcome == 'success'"
+        run: >-
+          dotnet test --project test/SharpLink.Generator.Tests/SharpLink.Generator.Tests.csproj -c Release --no-build
+          --results-directory "${{ github.workspace }}/artifacts/test-results/generator"
 
       - name: Load Test Tests
-        run: dotnet test --project test/SharpLink.LoadTest.Tests/SharpLink.LoadTest.Tests.csproj -c Release --no-build
+        if: "!cancelled() && steps.discovery.outcome == 'success'"
+        run: >-
+          dotnet test --project test/SharpLink.LoadTest.Tests/SharpLink.LoadTest.Tests.csproj -c Release --no-build
+          --results-directory "${{ github.workspace }}/artifacts/test-results/load"
 
       - name: Stream Load Test Tests
-        run: dotnet test --project test/SharpLink.StreamLoadTest.Tests/SharpLink.StreamLoadTest.Tests.csproj -c Release --no-build
+        if: "!cancelled() && steps.discovery.outcome == 'success'"
+        run: >-
+          dotnet test --project test/SharpLink.StreamLoadTest.Tests/SharpLink.StreamLoadTest.Tests.csproj -c Release --no-build
+          --results-directory "${{ github.workspace }}/artifacts/test-results/stream-load"
 
       - name: Integration Tests
+        if: "!cancelled() && steps.discovery.outcome == 'success'"
         env:
           SHARPLINK_PORTABLE_PYTHON: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
         # TUnit's timeout caps the entire serial session, not each test.
@@ -111,11 +163,58 @@ jobs:
           --output Detailed
           --github-reporter-style full
           --no-progress
-          --results-directory artifacts/test-results/integration-${{ runner.os }}
-          --junit-output-path artifacts/test-results/integration-${{ runner.os }}/junit.xml
+          --results-directory "${{ github.workspace }}/artifacts/test-results/integration-${{ runner.os }}"
+          --junit-output-path "${{ github.workspace }}/artifacts/test-results/integration-${{ runner.os }}/junit.xml"
           --diagnostic
           --diagnostic-verbosity Trace
-          --diagnostic-output-directory artifacts/test-results/integration-${{ runner.os }}
+          --diagnostic-output-directory "${{ github.workspace }}/artifacts/test-results/integration-${{ runner.os }}"
+
+      - name: Replay integration tests with system timers
+        if: "!cancelled() && steps.discovery.outcome == 'success'"
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -B eng/release_tests.py timers artifacts/test-results/timer-control
+
+      - name: Reconcile native TUnit executions and reviewed discovery
+        if: "!cancelled() && steps.discovery.outcome == 'success'"
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -B eng/release_tests.py check artifacts/test-results
+
+      - name: Run isolated Release probes
+        if: "!cancelled() && steps.discovery.outcome == 'success' && runner.os == 'Linux'"
+        run: python3 -B eng/release_isolated.py artifacts/isolated artifacts/test-results
+
+      - name: Preserve isolated probe results
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tunit-isolated-Linux-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            artifacts/isolated/**/*.json
+            artifacts/isolated/**/*.log
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Measure node telemetry on Linux
+        if: runner.os == 'Linux'
+        run: bash eng/perf/v5/telemetry/run.sh artifacts/telemetry
+
+      - name: Preserve the raw observer measurements and replay
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: telemetry-Linux-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/telemetry/*.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Preserve test discovery and raw results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tunit-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            artifacts/test-results/**/*.json
+            artifacts/test-results/**/junit.xml
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Upload Integration Diagnostics
         if: failure()
@@ -140,6 +239,7 @@ jobs:
           NUGET_PACKAGES: ${{ github.workspace }}/.nuget-package-smoke
 
   aot-smoke:
+    if: github.event_name != 'workflow_dispatch' || inputs.operation == 'verify'
     strategy:
       fail-fast: false
       matrix:
@@ -172,6 +272,7 @@ jobs:
         run: ./eng/run-shared-memory-aot-process-smoke.sh
 
   interop-smoke:
+    if: github.event_name != 'workflow_dispatch' || inputs.operation == 'verify'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -180,8 +281,10 @@ jobs:
       - uses: ./.github/actions/interop-smoke
 
   pack:
+    if: github.event_name != 'workflow_dispatch' || inputs.operation == 'verify'
     outputs:
       cli_sha256: ${{ steps.cli.outputs.sha256 }}
+      nuget_id: ${{ steps.nuget.outputs.artifact-id }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -253,7 +356,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B -m unittest eng.tests.test_release_versions eng.tests.test_compare_published_api \
-            eng.tests.test_package_pairs eng.tests.test_publication_order eng.tests.test_verify_release_boundary eng.tests.test_dependency_reports
+            eng.tests.test_package_pairs eng.tests.test_publication_order eng.tests.test_release_tests eng.tests.test_release_isolated eng.tests.test_release_promotion eng.tests.test_check_abi_churn eng.tests.test_verify_release_boundary eng.tests.test_dependency_reports
           origin="$RUNNER_TEMP/pack-origin"
           unzip -q "$RUNNER_TEMP/pack-origin.zip" -d "$origin"
           python3 -B eng/verify-public-api.py artifacts/nuget --audit-hashes "$origin/packages.sha256" \
@@ -331,13 +434,204 @@ jobs:
           --hashes "$RUNNER_TEMP/pack-origin/packages.sha256" --commit "$GITHUB_SHA"
           --publish-list "$RUNNER_TEMP/library-order.txt"
 
+      - name: Rehearse every interruption of the original batch offline
+        env:
+          CLI_SHA256: ${{ steps.cli.outputs.sha256 }}
+        run: >-
+          python3 -B eng/rehearse-package-batch.py --commit "$GITHUB_SHA"
+          --hashes "$RUNNER_TEMP/pack-origin/packages.sha256" --cli-sha256 "$CLI_SHA256"
+          --output artifacts/offline-rehearsal.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: offline-rehearsal-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/offline-rehearsal.json
+          if-no-files-found: error
+
+      - name: Seal the original packages, symbols and tool
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          CLI_SHA256: ${{ steps.cli.outputs.sha256 }}
+        run: |
+          cp "$RUNNER_TEMP/pack-origin/packages.sha256" artifacts/packages.sha256
+          python3 -B eng/release_promotion.py seal
+          test "v$(jq -r .version artifacts/batch.json)" = "$GITHUB_REF_NAME"
+          sha256sum artifacts/batch.json >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Freeze the exact tag verification batch
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: frozen-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            artifacts/batch.json
+            artifacts/packages.sha256
+            artifacts/nuget/*.nupkg
+            artifacts/nuget/*.snupkg
+            artifacts/cli/*.nupkg
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Upload NuGet artifacts
+        id: nuget
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nuget-packages
           path: |
             artifacts/nuget/*.nupkg
             artifacts/nuget/*.snupkg
+
+  v5-package-measurements:
+    needs: pack
+    strategy:
+      fail-fast: false
+      matrix:
+        framework: [net10.0, net11.0]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Require the original package artifact
+        env:
+          NUGET_ID: ${{ needs.pack.outputs.nuget_id }}
+        run: '[[ "$NUGET_ID" =~ ^[1-9][0-9]*$ ]]'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.pack.outputs.nuget_id }}
+          merge-multiple: true
+          path: artifacts/nuget
+      - name: Check measurement replay controls
+        run: python3 -B -m unittest eng.tests.test_v5_compression eng.tests.test_release_measurements
+      - name: Measure packaged compression and Node footprint
+        run: >-
+          python3 -B eng/release_measurements.py artifacts/nuget
+          --framework ${{ matrix.framework }} --output artifacts/measurements
+      - name: Preserve raw consumer measurements and replay
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: measurements-${{ matrix.framework }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/measurements/*.json
+          if-no-files-found: error
+          retention-days: 30
+
+  v5-codecs:
+    needs: pack
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Require the original package artifact
+        env:
+          NUGET_ID: ${{ needs.pack.outputs.nuget_id }}
+        run: '[[ "$NUGET_ID" =~ ^[1-9][0-9]*$ ]]'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.pack.outputs.nuget_id }}
+          merge-multiple: true
+          path: artifacts/nuget
+      - name: Exchange packaged wire vectors and projections on both runtimes
+        run: python3 -B eng/verify-v5-codecs.py artifacts/nuget --output artifacts/codecs.json
+      - name: Preserve codecs evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: codecs-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/codecs.json
+          if-no-files-found: error
+          retention-days: 30
+
+  v5-stream-matrix:
+    needs: pack
+    strategy:
+      fail-fast: false
+      matrix:
+        framework: [net10.0, net11.0]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Require the original package artifact
+        env:
+          NUGET_ID: ${{ needs.pack.outputs.nuget_id }}
+        run: '[[ "$NUGET_ID" =~ ^[1-9][0-9]*$ ]]'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.pack.outputs.nuget_id }}
+          merge-multiple: true
+          path: artifacts/nuget
+      - name: Replay one-credit faults and five backend rotations on the packaged clients
+        run: python3 -B eng/verify-v5-matrix.py artifacts/nuget --framework ${{ matrix.framework }} --output artifacts/stream-matrix.json
+      - name: Preserve stream-matrix evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stream-matrix-${{ matrix.framework }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/stream-matrix.json
+          if-no-files-found: error
+          retention-days: 30
+
+  v5-consumers:
+    needs: pack
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+        framework: [net10.0, net11.0]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Require the original package artifact
+        shell: bash
+        env:
+          NUGET_ID: ${{ needs.pack.outputs.nuget_id }}
+        run: '[[ "$NUGET_ID" =~ ^[1-9][0-9]*$ ]]'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.pack.outputs.nuget_id }}
+          merge-multiple: true
+          path: artifacts/nuget
+      - name: Install MsQuic
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libmsquic
+      - name: Require live QUIC transport scenarios
+        run: dotnet run -c Release -f ${{ matrix.framework }} --project test/SharpLink.QuicTests -- --require-quic
+      - name: Measure TCP TLS and both QUIC mappings in isolated loopback namespaces
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        run: bash eng/perf/v5/run-transports.sh ${{ matrix.framework }} "$GITHUB_SHA" transport-measurements
+      - name: Preserve raw endpoint timings and kernel drop counters
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-transports-${{ matrix.framework }}
+          path: transport-measurements
+          if-no-files-found: error
+      - name: Exercise the same NuGet packages in isolated consumers
+        run: python -B eng/verify-v5-consumers.py artifacts/nuget --framework ${{ matrix.framework }}
+      - name: Compare typed, emitted and contract-free NativeAOT pipe clients
+        if: runner.os == 'Linux'
+        run: >-
+          python3 -B eng/verify-v5-dynamic.py artifacts/nuget --framework ${{ matrix.framework }}
+          --output artifacts/dynamic.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Linux'
+        with:
+          name: release-dynamic-${{ matrix.framework }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/dynamic.json
+          if-no-files-found: error
+          retention-days: 30
 
   packaged-trim-aot:
     needs: pack
@@ -346,6 +640,7 @@ jobs:
       package-artifact: nuget-packages
 
   chaos-smoke:
+    if: github.event_name != 'workflow_dispatch' || inputs.operation == 'verify'
     strategy:
       fail-fast: false
       matrix:
@@ -404,8 +699,8 @@ jobs:
 
   release-summary:
     runs-on: ubuntu-latest
-    needs: [codec-compatibility, codec-mobile-evidence, allocation-gate, matrix-build-test, aot-smoke, interop-smoke, pack, packaged-trim-aot, chaos-smoke]
-    if: ${{ always() }}
+    needs: [codec-compatibility, codec-mobile-evidence, allocation-gate, matrix-build-test, aot-smoke, interop-smoke, pack, v5-package-measurements, v5-codecs, v5-stream-matrix, v5-consumers, packaged-trim-aot, chaos-smoke]
+    if: ${{ always() && (github.event_name != 'workflow_dispatch' || inputs.operation == 'verify') }}
     steps:
       - name: Verify every required release job succeeded
         env:
@@ -420,61 +715,151 @@ jobs:
           print('Release gate passed on all required checks.')
           PY
 
-  publish-nuget:
-    needs: [release-summary, pack]
-    if: ${{ success() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+  retrieve-evidence:
+    if: github.event_name == 'workflow_dispatch' && (inputs.operation == 'rehearse' || inputs.operation == 'promote')
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      actions: read
+    steps:
+      - name: Retrieve immutable inputs without checking out code or requesting a publishing token
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$GITHUB_REPOSITORY" = SunSi12138/SharpLink
+          test "$PROTECTED" = true
+          test "$WORKFLOW_SHA" = "$GITHUB_SHA"
+          [[ "$MANIFEST_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$TARGET_VERSION" =~ ^5\.[0-9]+\.[0-9]+$ ]]
+          mkdir -p artifacts/runs
+          for kind in validation soak performance; do
+            key="${kind^^}_RUN"
+            id="${!key}"
+            [[ "$id" =~ ^[1-9][0-9]*$ ]]
+            base="repos/$GITHUB_REPOSITORY/actions/runs/$id"
+            gh api "$base" > "artifacts/runs/$kind.json"
+            attempt=$(jq -er --arg sha "$GITHUB_SHA" 'select(.status=="completed" and .conclusion=="success" and .head_sha==$sha) | .run_attempt' "artifacts/runs/$kind.json")
+            [[ "$attempt" =~ ^[1-9][0-9]*$ ]]
+            gh api --paginate --slurp "$base/attempts/$attempt/jobs?per_page=100" > "artifacts/runs/$kind-jobs.json"
+            case "$kind" in
+              validation)
+                gh run download "$id" -R "$GITHUB_REPOSITORY" -n "frozen-$id-$attempt" -D artifacts
+                echo "$MANIFEST_SHA256  artifacts/batch.json" | sha256sum -c -
+                gh run download "$id" -R "$GITHUB_REPOSITORY" -n "tunit-isolated-Linux-$id-$attempt" -D artifacts/isolated
+                gh run download "$id" -R "$GITHUB_REPOSITORY" -n "telemetry-Linux-$id-$attempt" -D artifacts/telemetry
+                for framework in net10.0 net11.0; do
+                  gh run download "$id" -R "$GITHUB_REPOSITORY" -n "measurements-$framework-$id-$attempt" -D "artifacts/measurements/$framework"
+                done
+                for axis in ubuntu-24.04 macos-15; do
+                  gh run download "$id" -R "$GITHUB_REPOSITORY" -n "codecs-$axis-$id-$attempt" -D "artifacts/interop/$axis"
+                done
+                for framework in net10.0 net11.0; do
+                  gh run download "$id" -R "$GITHUB_REPOSITORY" -n "stream-matrix-$framework-$id-$attempt" -D "artifacts/interop/$framework"
+                  gh run download "$id" -R "$GITHUB_REPOSITORY" -n "release-dynamic-$framework-$id-$attempt" -D "artifacts/interop/$framework"
+                done
+                for platform in Linux Windows macOS; do
+                  gh run download "$id" -R "$GITHUB_REPOSITORY" -n "tunit-$platform-$id-$attempt" -D "artifacts/tunit/$platform"
+                done
+                ;;
+              soak)
+                for mode in tcp sharedmemory; do
+                  gh run download "$id" -R "$GITHUB_REPOSITORY" -n "release-soak-60m-$mode-$GITHUB_SHA-$id-$attempt" -D "artifacts/soak/$mode"
+                done
+                gh run download "$id" -R "$GITHUB_REPOSITORY" -n "generated-abi-dynamic-module-soak-$id-$attempt" -D artifacts/soak/abi
+                if jq -e 'any(.[].jobs[]; .name=="node-1h" and .conclusion=="success")' "artifacts/runs/$kind-jobs.json"; then
+                  gh run download "$id" -R "$GITHUB_REPOSITORY" -n "node-1h-$id-$attempt" -D artifacts/soak
+                fi
+                ;;
+              performance)
+                gh run download "$id" -R "$GITHUB_REPOSITORY" -n "sharplink-v5-paired-$GITHUB_SHA-$attempt" -D artifacts/performance
+                ;;
+            esac
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: promotion-inputs-${{ github.run_attempt }}
+          path: artifacts
+          if-no-files-found: error
+          retention-days: 7
+
+  promotion-review:
+    needs: retrieve-evidence
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      missing: ${{ steps.review.outputs.missing }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-dotnet
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: promotion-inputs-${{ github.run_attempt }}
+          path: artifacts
+      - name: Check exact source, every matrix cell, package identity and signed duplicates
+        id: review
+        run: |
+          set -euo pipefail
+          python3 -B eng/release_promotion.py audit
+          ./eng/verify-packages.sh artifacts/nuget "$TARGET_VERSION"
+          python3 -B eng/verify-package-batch.py artifacts/nuget --hashes artifacts/packages.sha256 --commit "$GITHUB_SHA" --publish-list "$RUNNER_TEMP/library-order.txt"
+          if [[ -s artifacts/missing.txt ]]; then echo missing=true; else echo missing=false; fi >> "$GITHUB_OUTPUT"
+          cat artifacts/matrix.json artifacts/audit.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: promotion-review-${{ github.run_attempt }}
+          path: |
+            artifacts/batch.json
+            artifacts/matrix.json
+            artifacts/paired-review.json
+            artifacts/tunit/*/receipt.json
+            artifacts/isolated/receipt.json
+            artifacts/telemetry/telemetry-replay.json
+            artifacts/measurements/*/replay.json
+            artifacts/interop/replay.json
+            artifacts/audit.json
+            artifacts/missing.txt
+          if-no-files-found: error
+
+  publish-nuget:
+    needs: promotion-review
+    if: >-
+      success() && github.event_name == 'workflow_dispatch' && inputs.operation == 'promote' &&
+      github.ref == 'refs/heads/main' && github.ref_protected && github.workflow_sha == github.sha &&
+      github.run_attempt == 1 && github.actor == github.triggering_actor &&
+      needs.promotion-review.outputs.missing == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     environment: release
     permissions:
       id-token: write
       contents: read
     steps:
-      - name: Checkout exact tag
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Setup .NET CI environment
-        uses: ./.github/actions/setup-dotnet
-
-      - name: Download release-gated packages
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: nuget-packages
-          path: artifacts/nuget
-
-      - name: Download the independently verified tool
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-dotnet
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: sharplink-cli
-          path: artifacts/cli
-
-      - name: Download original package hashes from the same release run
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: packed-assembly-origin-${{ github.sha }}
-          path: '${{ runner.temp }}/origin'
-
-      - name: Validate tag, project, package, symbol, and commit identity
-        shell: bash
-        env:
-          CLI_SHA256: ${{ needs.pack.outputs.cli_sha256 }}
+          name: promotion-inputs-${{ github.run_attempt }}
+          path: artifacts
+      - name: Recheck all frozen inputs and remote contents after approval
         run: |
           set -euo pipefail
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
-          PROJECT_VERSION="$(dotnet msbuild src/SharpLink.Sdk/SharpLink.Sdk.csproj -nologo -getProperty:Version)"
-          if [[ "$PROJECT_VERSION" != "$TAG_VERSION" ]]; then
-            echo "::error::Tag version $TAG_VERSION does not match project version $PROJECT_VERSION."
-            exit 1
-          fi
-          ./eng/verify-packages.sh artifacts/nuget "$TAG_VERSION"
-          unzip -p "$RUNNER_TEMP/origin/pack-origin.zip" packages.sha256 > "$RUNNER_TEMP/original.sha256"
-          python3 -B eng/verify-package-batch.py artifacts/nuget \
-            --hashes "$RUNNER_TEMP/original.sha256" --commit "$GITHUB_SHA" \
-            --publish-list "$RUNNER_TEMP/library-order.txt"
-
-          [[ "$CLI_SHA256" =~ ^[a-f0-9]{64}$ ]]
-          python3 -B eng/verify-cli-package.py artifacts/cli --version "$TAG_VERSION" \
-            --commit "$GITHUB_SHA" --sha256 "$CLI_SHA256" --inspect-only
+          python3 -B eng/release_promotion.py audit
+          test "$(dotnet msbuild src/SharpLink.Sdk/SharpLink.Sdk.csproj -nologo -getProperty:Version)" = "$TARGET_VERSION"
+          ./eng/verify-packages.sh artifacts/nuget "$TARGET_VERSION"
+          python3 -B eng/verify-package-batch.py artifacts/nuget --hashes artifacts/packages.sha256 --commit "$GITHUB_SHA" --publish-list "$RUNNER_TEMP/library-order.txt"
+          python3 -B eng/verify-cli-package.py artifacts/cli --version "$TARGET_VERSION" --commit "$GITHUB_SHA" --sha256 "$(jq -r '.files[-1].sha256' artifacts/batch.json)" --inspect-only
 
       - name: NuGet login (OIDC)
         id: login
@@ -490,14 +875,32 @@ jobs:
           set -euo pipefail
           mapfile -t libraries < "$RUNNER_TEMP/library-order.txt"
           (( ${#libraries[@]} > 0 ))
-          version="${GITHUB_REF_NAME#v}"
           for archive in "${libraries[@]}"; do
-            dotnet nuget push "artifacts/nuget/$archive" \
-              --api-key "$NUGET_API_KEY" \
-              --source https://api.nuget.org/v3/index.json \
-              --skip-duplicate
+            symbols="${archive%.nupkg}.snupkg"
+            if grep -Fxq "nuget/$archive" artifacts/missing.txt; then
+              dotnet nuget push "artifacts/nuget/$archive" --no-symbols --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json
+            fi
+            if grep -Fxq "nuget/$symbols" artifacts/missing.txt; then
+              dotnet nuget push "artifacts/nuget/$symbols" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json
+            fi
           done
-          dotnet nuget push "artifacts/cli/SharpLink.Cli.$version.nupkg" \
-            --api-key "$NUGET_API_KEY" \
-            --source https://api.nuget.org/v3/index.json \
-            --skip-duplicate
+          if grep -Fxq "cli/SharpLink.Cli.$TARGET_VERSION.nupkg" artifacts/missing.txt; then
+            dotnet nuget push "artifacts/cli/SharpLink.Cli.$TARGET_VERSION.nupkg" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json
+          fi
+
+      - name: Verify signed NuGet packages and the frozen symbol archives
+        run: |
+          for delay in 15 30 60 120 180; do
+            sleep "$delay"
+            if python3 -B eng/release_promotion.py confirm; then exit 0; fi
+          done
+          exit 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: publication-receipts-${{ github.run_attempt }}
+          path: |
+            artifacts/batch.json
+            artifacts/audit.json
+            artifacts/confirm.json
+          if-no-files-found: error

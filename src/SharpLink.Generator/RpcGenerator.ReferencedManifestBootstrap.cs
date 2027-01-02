@@ -11,7 +11,7 @@ public partial class RpcGenerator
     private static readonly DiagnosticDescriptor LegacyGeneratedAssemblyRule = new(
         id: "SHARPLINK068",
         title: "Referenced assembly uses a legacy SharpLink generated ABI",
-        messageFormat: "Assembly '{0}' uses an incompatible SharpLink generated ABI. Rebuild/regenerate the referenced assembly with the SharpLink 4 SDK (API 6, Protocol 3).",
+        messageFormat: "Assembly '{0}' uses an incompatible SharpLink generated ABI. Rebuild/regenerate the referenced assembly with the SharpLink 5 SDK (API 7, Protocol 4).",
         category: "SharpLink.Generator",
         defaultSeverity: DiagnosticSeverity.Error,
         isEnabledByDefault: true);
@@ -22,13 +22,14 @@ public partial class RpcGenerator
     private static INamedTypeSymbol? GetCurrentManifestType(AttributeData attribute, IAssemblySymbol owner)
     {
         if (attribute.AttributeClass?.ToDisplayString() != GeneratedAssemblyManifestAttributeMetadataName ||
-            attribute.ConstructorArguments.Length != 5 ||
+            attribute.ConstructorArguments.Length != 6 ||
             attribute.ConstructorArguments[0].Value is not INamedTypeSymbol manifestType ||
             attribute.ConstructorArguments[1].Value is not GeneratedManifestApi ||
             attribute.ConstructorArguments[2].Value is not GeneratedProtocolVersion ||
             attribute.ConstructorArguments[3].Value is not string generatorVersion ||
             string.IsNullOrWhiteSpace(generatorVersion) ||
             attribute.ConstructorArguments[4].Value is not GeneratedAbiIdentity ||
+            attribute.ConstructorArguments[5].Value is not GeneratedSchemaVersion ||
             !SymbolEqualityComparer.Default.Equals(manifestType.ContainingAssembly, owner))
             return null;
 
@@ -52,7 +53,14 @@ public partial class RpcGenerator
 
             foreach (var attribute in assembly.GetAttributes())
             {
-                if (attribute.AttributeClass?.ToDisplayString() == LegacyAssemblyManifestAttributeMetadataName)
+                var attributeName = attribute.AttributeClass?.ToDisplayString();
+                // When a 4.x reference is rebound to 5.x Abstractions, Roslyn resolves
+                // the attribute type but not its removed five-argument constructor.
+                // ConstructorArguments is empty in that case, including the API number.
+                if (attributeName == LegacyAssemblyManifestAttributeMetadataName ||
+                    attributeName == GeneratedAssemblyManifestAttributeMetadataName &&
+                    (attribute.AttributeConstructor is null ||
+                     attribute.ConstructorArguments.Length >= 2 && attribute.ConstructorArguments[1].Value is 6))
                 {
                     legacy.Add(assembly.Identity.ToString());
                     continue;

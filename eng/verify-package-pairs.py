@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify isolated 4.1 and historical package self-pairs, mixed wire compatibility and generated ABI admission."""
+"""Verify isolated 5.0 and historical package self-pairs, mixed wire compatibility and generated ABI admission."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -31,12 +31,20 @@ PUBLISHED = {
     "3.3.0": "a21e0a4ef2da74cc54bdf19fa9ed173e3b34b867",
     "4.1.0": "9843ec73ea195db8022a07ba0d90cbc73ca35ca6",
 }
-ABI = "sharplink-4.0-api6-route64-schema-v1"
+ABI = "sharplink-5.0-api7-protocol4-schema-v1"
 OLD_ABI = {
+    "4": (6, "sharplink-4.0-api6-route64-schema-v1"),
     "2": (4, "sharplink-2.0-api4-rpcchannel-codec-provider-v1"),
     "3": (5, "sharplink-3.0-api5-prepared-contract-v1"),
 }
 CORE = ("SharpLink.Abstractions", "SharpLink.Client", "SharpLink.Runtime", "SharpLink.Sdk", "SharpLink.Server")
+NODE_CORE = ("SharpLink.Abstractions", "SharpLink.Runtime", "SharpLink.Sdk", "SharpLink.Core")
+
+
+def core_for(version):
+    return NODE_CORE if version.startswith("5.") else CORE
+
+
 # Share the release package inventory, nuspec validation and hashing.
 smoke = runpy.run_path(str(ROOT / "eng/run-packaged-trim-smoke.py"))
 digest = smoke["digest"]
@@ -75,13 +83,15 @@ def check_pins(path, manifest):
     require(pins == {name: value["sha256"] for name, value in manifest.items()}, f"Hash inventory mismatch: {path}")
 
 
-def verify_assets(assets, cache, manifest, version, expected=CORE):
+def verify_assets(assets, cache, manifest, version, expected=None):
+    if expected is None:
+        expected = core_for(version)
     # NuGet SHA512 in assets excludes the repository signature. Pin the full restored archive instead.
     consumed = set()
     for identity, library in assets["libraries"].items():
         require(library["type"] == "package", f"Non-package dependency: {identity}")
         name, resolved = identity.split("/")
-        if name.casefold().startswith("sharplink."):
+        if name.casefold() == "sharplink" or name.casefold().startswith("sharplink."):
             require(name in expected and resolved == version, f"Unexpected package: {identity}")
             filename = f"{name}.{version}.nupkg"
             archive = cache / name.lower() / version / filename.lower()
@@ -92,12 +102,13 @@ def verify_assets(assets, cache, manifest, version, expected=CORE):
 
 def verify_binaries(output, feed, version):
     # A successful restore alone does not prove which DLLs the executable will load.
-    for name in CORE:
-        asset = f"lib/net10.0/{name}.dll"
+    for name in core_for(version):
         with ZipFile(feed / f"{name}.{version}.nupkg") as archive:
-            require(archive.namelist().count(asset) == 1, f"Missing or duplicate {asset}")
-            require((output / f"{name}.dll").read_bytes() == archive.read(asset),
-                    f"Built {name}.dll differs from {version} package")
+            for assembly in (("SharpLink.Server", "SharpLink.Client") if name == "SharpLink.Core" else (name,)):
+                asset = f"lib/net10.0/{assembly}.dll"
+                require(archive.namelist().count(asset) == 1, f"Missing or duplicate {asset}")
+                require((output / f"{assembly}.dll").read_bytes() == archive.read(asset),
+                        f"Built {assembly}.dll differs from {version} package")
 
 
 def build(folder, feed, version, manifest, deps, *, host=False):
@@ -112,16 +123,16 @@ def build(folder, feed, version, manifest, deps, *, host=False):
     <add key="deps" value={quoteattr(str(deps))}/>
   </packageSources>
   <packageSourceMapping>
-    <packageSource key="pinned"><package pattern="SharpLink.*"/></packageSource>
+    <packageSource key="pinned"><package pattern="SharpLink"/><package pattern="SharpLink.*"/></packageSource>
     <packageSource key="deps"><package pattern="Microsoft.*"/><package pattern="System.*"/></packageSource>
   </packageSourceMapping>
 </configuration>""", encoding="utf-8")
     project = folder / "Fixture.csproj"
     shutil.copyfile(FIXTURE / "SharpLink.ProtocolV2CrossVersion.csproj", project)
     shutil.copyfile((ABI_HOST if host else FIXTURE) / "Program.cs", folder / "Program.cs")
-    # Compile the same discoverable contract into both API 6 binaries, never into the ABI host.
+    # Compile the same discoverable contract into the API 6 and 7 binaries, never into the ABI host.
     major = version.split(".")[0]
-    if not host and major == "4":
+    if not host and major in ("4", "5"):
         shutil.copyfile(ROOT / "eng/package-pairs/SchemaProbe.cs", folder / "SchemaProbe.cs")
     # The assembly simple name is part of RpcAssemblyHash. Only the packages change
     # between peers, while their build directories and global caches remain distinct.
@@ -175,18 +186,48 @@ def observe_v3_rejection(listener, port):
         print("WIRE_REJECT v3 HandshakeResponse Unimplemented", flush=True)
 
 
+def observe_handshake_closure(listener, port, offered):
+    """Check both endpoints on the same loopback exchange before counting a rejection."""
+    client, _ = listener.accept()
+    with client, socket.create_connection(("127.0.0.1", port), timeout=8) as server:
+        client.settimeout(8)
+        header = receive_exact(client, 15 if offered == 2 else 16)
+        if offered == 2:
+            magic, length, kind, flags, request = struct.unpack("<BIBBQ", header)
+            priority = 0
+        else:
+            magic, kind, flags, priority, length, request = struct.unpack("<BBBBIQ", header)
+        require((magic, kind, flags, priority, request) == (0x87 + offered, 0, 0, 0, 0)
+                and 0 < length <= 65536, f"Expected Protocol v{offered} handshake")
+        payload = receive_exact(client, length)
+        if offered == 4:
+            require(len(payload) >= 32 and struct.unpack_from("<HQQ", payload) == (0, 1, 1),
+                    "Missing v4 Hello features")
+        server.sendall(header + payload)
+        try:
+            require(server.recv(1) == b"", "Mixed protocols must close before acknowledgement")
+        except ConnectionResetError:
+            pass
+        client.shutdown(socket.SHUT_WR)
+        print(f"WIRE_REJECT v{offered} handshake closed before acknowledgement", flush=True)
+
+
 def run_client(client, port, rejection):
     def invoke(target):
         return subprocess.run([DOTNET, client, "client", str(target)], stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, timeout=20, **TEXT)
 
-    if rejection != "v3-server":
+    if not rejection:
         return invoke(port)
     with socket.socket() as listener, ThreadPoolExecutor(1) as reader:
         listener.bind(("127.0.0.1", 0))
         listener.settimeout(12)
         listener.listen(1)
-        observation = reader.submit(observe_v3_rejection, listener, port)
+        if rejection == "v3-server":
+            observation = reader.submit(observe_v3_rejection, listener, port)
+        else:
+            offered = {"v2-server": 4, "v3-reject-v4": 4, "v4-reject-v2": 2, "v4-reject-v3": 3}[rejection]
+            observation = reader.submit(observe_handshake_closure, listener, port, offered)
         result = invoke(listener.getsockname()[1])
         observation.result(timeout=12)
         return result
@@ -201,7 +242,7 @@ def verify_capabilities(line):
 
 
 def verify_pair(server, client, *, rejection=None, check_capabilities=False):
-    require(rejection in (None, "v2-server", "v3-server"), "Unknown rejection direction")
+    require(rejection in (None, "v2-server", "v3-server", "v3-reject-v4", "v4-reject-v2", "v4-reject-v3"), "Unknown rejection direction")
     print(f"server={server} client={client} rejection={rejection}", flush=True)
     mode = "reject-server" if rejection else "server"
     with subprocess.Popen([DOTNET, server, mode], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -218,13 +259,16 @@ def verify_pair(server, client, *, rejection=None, check_capabilities=False):
                     [*evidence, f"SERVER_CALLS {0 if rejection else 5}", "SERVER_PASS"],
                     "Unexpected server rejection evidence, dispatch count or shutdown")
             if rejection:
-                expected = ("ConnectionClosed handshake" if rejection == "v2-server"
+                expected = ("ConnectionClosed handshake" if rejection != "v3-server"
                             else "ProtocolViolation 0x8A")
                 require(peer.returncode == 12 and peer.stdout.splitlines() == [f"CONNECT_REJECT {expected}"],
                         "Expected a version-specific connection rejection")
             else:
                 lines = peer.stdout.splitlines()
-                if check_capabilities:
+                if check_capabilities == "v4":
+                    require(len(lines) == 3 and lines.pop(1) == "SESSION Protocol4 Active",
+                            "Missing active Protocol v4 peer")
+                elif check_capabilities:
                     require(len(lines) == 3, "Expected negotiated capability evidence")
                     verify_capabilities(lines.pop(1))
                 require(peer.returncode == 0 and lines == ["CONNECT_OK", "CLIENT_PASS"],
@@ -238,12 +282,12 @@ def verify_abi(host, plugin, version, candidate):
     abi = subprocess.run([DOTNET, host, plugin, version, candidate], stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, timeout=20, **TEXT)
     print(f"ABI exit={abi.returncode}\n{abi.stdout}")
-    if version in (BASELINE, candidate):
+    if version == candidate:
         expected = [f"ABI Registered {version} {ABI}", f"ABI Schema {version} enriched portable=True rpc=42"]
     else:
         require(version in ROLES.values(), f"Unknown historical version {version}")
         api, identity = OLD_ABI[version.split(".")[0]]
-        expected = [f"ABI IncompatibleManifest: Manifest compatibility mismatch: API {api}/6, Protocol 2/3, "
+        expected = [f"ABI IncompatibleManifest: Manifest compatibility mismatch: API {api}/7, Protocol {3 if api == 6 else 2}/4, "
                     f"ABI '{identity}'/{ABI}, Generator '{version}'. "
                     "Action: delete stale generated outputs, then regenerate and rebuild this assembly "
                     "with the SharpLink SDK version that matches the current Runtime."]
@@ -255,8 +299,8 @@ def reviewed_candidate(root, ledger):
     """Only the jointly reviewed project and release versions select the candidate."""
     version = ledger["release"]
     prefix = ET.parse(root / "Directory.Build.props").findtext(".//VersionPrefix")
-    require(isinstance(version, str) and re.fullmatch(r"4\.[1-9][0-9]*\.(?:0|[1-9][0-9]*)", version)
-            and version == prefix, "Expected the reviewed candidate to match a stable 4.1+ VersionPrefix in 4.x")
+    require(isinstance(version, str) and re.fullmatch(r"5\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version)
+            and version == prefix, "Expected the reviewed candidate to match a stable 5.x VersionPrefix")
     return version
 
 
@@ -285,17 +329,13 @@ def exercise(current, host, published, candidate):
     require(set(published) == set(ROLES.values()), "Incomplete historical package matrix")
     require(len({current, host, *published.values()}) == len(published) + 2,
             "Expected distinct candidate, ABI host and published fixture paths")
-    verify_pair(current, current, check_capabilities=True)
+    verify_pair(current, current, check_capabilities="v4")
     verify_abi(host, current, candidate, candidate)
     for version, peer in published.items():
         verify_pair(peer, peer, check_capabilities=version == BASELINE)
     for version, peer in published.items():
-        if version == BASELINE:
-            verify_pair(peer, current, check_capabilities=True)
-            verify_pair(current, peer, check_capabilities=True)
-        else:
-            verify_pair(peer, current, rejection="v2-server")
-            verify_pair(current, peer, rejection="v3-server")
+        verify_pair(peer, current, rejection="v3-reject-v4" if version == BASELINE else "v2-server")
+        verify_pair(current, peer, rejection="v4-reject-v3" if version == BASELINE else "v4-reject-v2")
         verify_abi(host, peer, version, candidate)
 
 
@@ -336,14 +376,12 @@ def main():
         deps = args.dependencies.resolve()
         peers = {version: build(work / version, feed, version, inventory, deps)
                  for version, (feed, inventory) in published.items()}
-        # The dev build and signed baseline may have the same package version.
         current = build(work / "candidate", args.candidate.resolve(), candidate, new, deps)
         host = build(work / "abi-host", args.candidate.resolve(), candidate, new, deps, host=True)
         exercise(current, host, peers, candidate)
     print(f"{label}: candidate {candidate} self-pair passed")
     for version in published:
-        decision = "accepted" if version == BASELINE else "rejected"
-        print(f"{label}: published {version} self-pair passed, both mixed directions and generated ABI {decision}")
+        print(f"{label}: published {version} self-pair passed, both mixed directions and generated ABI rejected")
 
 
 if __name__ == "__main__":

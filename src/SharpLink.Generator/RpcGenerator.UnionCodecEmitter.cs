@@ -11,7 +11,7 @@ public partial class RpcGenerator
             .OrderBy(static member => member.FieldId)
             .ThenBy(static member => member.TypeName, StringComparer.Ordinal)
             .ToArray();
-        sb.AppendLine($"internal sealed class {model.CodecName} : IRpcCodec<{model.TypeName}>");
+        sb.AppendLine($"internal sealed class {model.CodecName} : IRpcCodec<{model.TypeName}>, IRpcGeneratedCompositeCodec<{model.TypeName}>");
         sb.AppendLine("{");
         for (var index = 0; index < cases.Length; index++)
             sb.AppendLine($"    private readonly {GetCodecStorageType(cases[index].TypeName, cases[index].TypeName, concreteCodecTypes)} __codec_{index};");
@@ -23,7 +23,7 @@ public partial class RpcGenerator
             sb.AppendLine($"        __codec_{index} = {GetCodecResolveExpression("provider", cases[index].TypeName, cases[index].TypeName, concreteCodecTypes)};");
         sb.AppendLine("    }");
         sb.AppendLine();
-        sb.AppendLine($"    public void Serialize(in {model.TypeName} value, IBufferWriter<byte> writer)");
+        AppendCompositeWriteSignature(sb, model.TypeName);
         sb.AppendLine("    {");
         sb.AppendLine("        ArgumentNullException.ThrowIfNull(writer);");
         sb.AppendLine("        if (value is null)");
@@ -38,7 +38,7 @@ public partial class RpcGenerator
             var discriminator = checked((int)cases[index].FieldId);
             sb.AppendLine($"            case {cases[index].TypeName} __case_{index}:");
             sb.AppendLine($"                __WriteDiscriminator(writer, {discriminator.ToString(InvariantCulture)});");
-            sb.AppendLine($"                __codec_{index}.Serialize(__case_{index}, writer);");
+            sb.AppendLine($"                __codec_{index}.Serialize(__case_{index}, writer, ref budget);");
             sb.AppendLine("                return;");
         }
         sb.AppendLine("            default:");
@@ -46,7 +46,7 @@ public partial class RpcGenerator
         sb.AppendLine("        }");
         sb.AppendLine("    }");
         sb.AppendLine();
-        sb.AppendLine($"    public {model.TypeName}? Deserialize(in ReadOnlySequence<byte> buffer)");
+        AppendCompositeReadSignature(sb, model.TypeName + "?");
         sb.AppendLine("    {");
         sb.AppendLine("        var reader = new SequenceReader<byte>(buffer);");
         sb.AppendLine("        var discriminator = __ReadDiscriminator(ref reader);");
@@ -62,7 +62,7 @@ public partial class RpcGenerator
             var discriminator = checked((int)cases[index].FieldId);
             sb.AppendLine($"            case {discriminator.ToString(InvariantCulture)}:");
             sb.AppendLine("            {");
-            sb.AppendLine($"                var decoded = __codec_{index}.Deserialize(reader.Sequence.Slice(reader.Position));");
+            sb.AppendLine($"                var decoded = __codec_{index}.Deserialize(reader.Sequence.Slice(reader.Position), ref budget);");
             if (cases[index].Nullable)
             {
                 sb.AppendLine("                if (decoded is null)");

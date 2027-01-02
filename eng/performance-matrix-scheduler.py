@@ -11,6 +11,9 @@ import sys
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "eng/perf"))
+from baseline import COMMIT as BASELINE
+
 spec = importlib.util.spec_from_file_location("performance_matrix", ROOT / "eng/performance-matrix.py")
 matrix = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(matrix)
@@ -57,7 +60,7 @@ def selection(plans, mode, requested, resources_confirmed):
 
 def schedule(plans, mode, requested, resources_confirmed, baseline, tool, run_id, attempt, parallel):
     if baseline:
-        sha(baseline)
+        matrix.require(sha(baseline) == BASELINE, "Only v3.3.0 is a performance baseline")
     sha(tool)
     matrix.require(re.fullmatch(r"[1-9][0-9]*", run_id) and re.fullmatch(r"[1-9][0-9]*", attempt), "invalid run identity")
     matrix.require(type(parallel) is int and 1 <= parallel <= 4, "parallelism must be 1..4 per platform")

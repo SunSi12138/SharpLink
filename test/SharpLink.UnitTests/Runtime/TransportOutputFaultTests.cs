@@ -39,6 +39,59 @@ public class TransportOutputFaultTests
     [Test]
     [Arguments(false)]
     [Arguments(true)]
+    public async Task CanceledBatchJoinsPartialWriteBeforeReturningOwnersAndNeverReplays(bool windowsPipeWriter)
+    {
+        using var stop = new CancellationTokenSource();
+        await using var stream = new ObservingStream(failure: "cancel-partial");
+        await using var transport = RpcSessionTestFixture.Transport("batch", PipeReader.Create(Stream.Null),
+            windowsPipeWriter ? new WindowsNamedPipeWriter(stream) : PipeWriter.Create(stream,
+                new StreamPipeWriterOptions(leaveOpen: true)));
+        var first = new CountingWriter();
+        var last = new CountingWriter();
+        first.Write(new byte[] { 1, 2, 3 });
+        last.Write(new byte[] { 4, 5, 6, 7, 8 });
+        var write = SubmitAsync();
+        try
+        {
+            await stream.WriteEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await stop.CancelAsync();
+            Ensure(!write.IsCompleted && first.ReturnCount == 0 && last.ReturnCount == 0,
+                "cancellation cannot return either owner before physical completion");
+        }
+        finally { stream.ReleaseWrite.TrySetResult(); }
+        var failure = await CaptureAsync(() => new ValueTask(write));
+        Ensure(failure is OperationCanceledException && first.ReturnCount == 1 && last.ReturnCount == 1,
+            "the canceled batch must release both owners exactly once");
+        await transport.DisposeAsync();
+        Ensure(stream.WriteCount == 1 && stream.BytesWritten == 7,
+            "ordinary disposal must not flush a canceled batch again");
+
+        async Task SubmitAsync()
+        {
+            using (first)
+            using (last)
+            {
+                ReadOnlyMemory<byte>[] batch = [first.WrittenMemory, default, last.WrittenMemory];
+                await transport.WriteBatchAsync(batch, 8, stop.Token);
+            }
+        }
+    }
+
+    [Test]
+    public async Task BatchCleanupFailureMustNotMaskTheSubmissionFault()
+    {
+        var output = new CompletionRecordingWriter(failCompletion: true);
+        var input = PipeReader.Create(Stream.Null);
+        await using var transport = RpcSessionTestFixture.Transport("batch", input, output, () => input.CompleteAsync());
+        ReadOnlyMemory<byte>[] batch = [new byte[] { 1, 2, 3 }];
+        var failure = await CaptureAsync(() => new ValueTask(transport.WriteBatchAsync(batch, 3).AsTask()));
+        Ensure(failure is IOException && ReferenceEquals(failure, output.CompletionException) && output.CompleteCount == 1,
+            "discard completion must receive and preserve the original write failure");
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
     public async Task NormalDisposalMustStillFlushBufferedTransportBytes(bool throughSession)
     {
         using var context = new SharpLinkRuntimeContextBuilder().Build(includeGeneratedAssemblyCatalog: false);
@@ -491,6 +544,11 @@ public class TransportOutputFaultTests
             Source = buffer;
             var count = Interlocked.Increment(ref WriteCount);
             WriteEntered.TrySetResult();
+            if (count == 1 && failure == "cancel-partial")
+            {
+                BytesWritten += Math.Min(7, buffer.Length);
+                return CancelAfterGateAsync(cancellationToken);
+            }
             if (count == 1 && failure == "write-sync") throw new IOException("injected synchronous write failure");
             if (count == 1 && failure == "write-partial")
             {
@@ -500,6 +558,12 @@ public class TransportOutputFaultTests
             if (blockWrite) return WaitForWriteAsync(buffer);
             BytesWritten += buffer.Length;
             return ValueTask.CompletedTask;
+        }
+
+        private async ValueTask CancelAfterGateAsync(CancellationToken token)
+        {
+            await ReleaseWrite.Task;
+            token.ThrowIfCancellationRequested();
         }
 
         private async ValueTask WaitForWriteAsync(ReadOnlyMemory<byte> buffer)

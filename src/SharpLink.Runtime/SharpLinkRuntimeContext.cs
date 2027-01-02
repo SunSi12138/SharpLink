@@ -447,9 +447,14 @@ public sealed partial class SharpLinkRuntimeContextBuilder
         return this;
     }
 
-    /// <summary>Validates and freezes a new context.</summary>
+    /// <summary>
+    /// Freezes the non-collectible bootstrap manifests. Collectible plugins discovered in
+    /// the weak catalog require an explicit module lease on each participating node.
+    /// </summary>
     public SharpLinkRuntimeContext Build()
-        => MaterializeStandalone(Compile());
+        => _sharedContext == null && ReferenceEquals(_generatedManifestSource, GlobalCatalogManifestSource.Instance)
+            ? Build(_generatedManifestSource.CreateSnapshot().Where(item => !item.OwnerAssembly.IsCollectible).ToArray())
+            : MaterializeStandalone(Compile());
 
     internal SharpLinkRuntimeContext Build(bool includeGeneratedAssemblyCatalog)
         => MaterializeStandalone(Compile(includeGeneratedAssemblyCatalog

@@ -348,6 +348,9 @@ def run_consumer(tfm: str, options, manifest=None) -> None:
         else:
             version, inventory, verify_assets = manifest
             names = {path.stem for path in paths} | {"SharpLink.Sdk", "SharpLink.Abstractions"}
+            if int(version.split(".")[0]) >= 5:
+                names.difference_update({"SharpLink.Client", "SharpLink.Server"})
+                names.add("SharpLink.Core")
             references = [f'    <PackageReference Include="{name}" Version="[{version}]" />'
                           for name in sorted(names)]
             cache = folder / "obj" / "packages"
@@ -358,7 +361,7 @@ def run_consumer(tfm: str, options, manifest=None) -> None:
     <add key="deps" value={quoteattr(str(options.dependencies.resolve()))}/>
   </packageSources>
   <packageSourceMapping>
-    <packageSource key="release"><package pattern="SharpLink.*"/></packageSource>
+    <packageSource key="release"><package pattern="SharpLink"/><package pattern="SharpLink.*"/></packageSource>
     <packageSource key="deps"><package pattern="Microsoft.*"/><package pattern="System.*"/></packageSource>
   </packageSourceMapping>
 </configuration>""", encoding="utf-8")

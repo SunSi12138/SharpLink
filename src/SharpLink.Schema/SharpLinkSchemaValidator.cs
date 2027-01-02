@@ -29,10 +29,11 @@ public static class SharpLinkSchemaValidator
             schema.Methods.Count > Math.Min(options.MaxMethods, Defaults.MaxMethods))
             throw Limit("Schema type or method count exceeds the configured limit.");
 
-        foreach (var t in types)
+        for (var typeIndex = 0; typeIndex < types.Count; typeIndex++)
         {
+            var t = types[typeIndex];
             if (string.IsNullOrWhiteSpace(t.Name) || t.Kind is < K.Bool or > K.BuiltInNullable)
-                throw Invalid("Missing type name or unknown schema type kind.");
+                throw InvalidAt($"types[{typeIndex}]", "Missing type name or unknown schema type kind.");
 
             var map = t.Kind is K.Map or K.GeneratedMap;
             var element = map || t.Kind is K.Array or K.GeneratedArray or K.Nullable or
@@ -41,22 +42,22 @@ public static class SharpLinkSchemaValidator
             if ((element ? !Valid(t.ElementTypeIndex) : t.ElementTypeIndex != -1) ||
                 (map ? !Valid(t.KeyTypeIndex) : t.KeyTypeIndex != -1) ||
                 composite != (t.Fields is not null))
-                throw Invalid($"Invalid references for '{t.Name}'.");
+                throw InvalidAt($"types[{typeIndex}]", $"Invalid references for '{t.Name}'.");
             if (map && types[t.KeyTypeIndex].Kind != (t.Kind == K.Map ? K.String : K.GeneratedString))
-                throw Invalid("Map keys must use the matching string codec.");
+                throw InvalidAt($"types[{typeIndex}]", "Map keys must use the matching string codec.");
             if (t.ElementNullable && t.Kind is not (K.Array or K.GeneratedArray or K.Map or K.GeneratedMap))
-                throw Invalid("Only collection elements can have an element nullability annotation.");
+                throw InvalidAt($"types[{typeIndex}]", "Only collection elements can have an element nullability annotation.");
             if (element && types[t.ElementTypeIndex].Kind == K.Arguments)
-                throw Invalid("An RPC parameter vector cannot be a nested value.");
+                throw InvalidAt($"types[{typeIndex}]", "An RPC parameter vector cannot be a nested value.");
             if (t.Kind == K.Struct && t.Fields!.Count > 249)
-                throw Invalid("SharpPack objects can have at most 249 fields.");
+                throw InvalidAt($"types[{typeIndex}]", "SharpPack objects can have at most 249 fields.");
             if (t.Fields is not null)
-                ValidateFields(t.Fields, t.Kind);
+                ValidateFields(t.Fields, t.Kind, typeIndex);
             if (t.Kind == K.Enum && types[t.ElementTypeIndex].Kind is not
                 (K.Int8 or K.UInt8 or K.Int16 or K.UInt16 or K.Int32 or K.UInt32 or K.Int64 or K.UInt64))
-                throw Invalid("An enum must reference a fixed integer.");
+                throw InvalidAt($"types[{typeIndex}]", "An enum must reference a fixed integer.");
             if (t.IsPortable && t.Kind is K.DotNetDateTime or K.DotNetGuid)
-                throw Invalid("CLR-specific scalar representations cannot be marked portable.");
+                throw InvalidAt($"types[{typeIndex}]", "CLR-specific scalar representations cannot be marked portable.");
         }
 
         // Check the current path before descending. Memoized depths still contribute to longer paths.
@@ -73,45 +74,52 @@ public static class SharpLinkSchemaValidator
         if (schema.Enums is { } declarations)
         {
             var indices = new HashSet<int>();
-            foreach (var entry in declarations)
+            for (var i = 0; i < declarations.Count; i++)
             {
+                var entry = declarations[i];
                 if (!Valid(entry.TypeIndex) || types[entry.TypeIndex].Kind != K.Enum ||
-                    entry.Members is null || !indices.Add(entry.TypeIndex))
-                    throw Invalid("Invalid enum declaration or duplicate type index.");
+                    !indices.Add(entry.TypeIndex))
+                    throw InvalidAt($"enums[{i}].typeIndex", "Invalid enum declaration or duplicate type index.");
+                if (entry.Members is null)
+                    throw InvalidAt($"enums[{i}].members", "Missing enum members.");
                 var kind = types[types[entry.TypeIndex].ElementTypeIndex].Kind;
                 var members = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var member in entry.Members)
+                for (var j = 0; j < entry.Members.Count; j++)
                 {
-                    if (string.IsNullOrWhiteSpace(member.Name) || !members.Add(member.Name) ||
-                        !ValidEnumValue(member.Value, kind))
-                        throw Invalid("Invalid enum member name or integral value.");
+                    var member = entry.Members[j];
+                    if (string.IsNullOrWhiteSpace(member.Name) || !members.Add(member.Name))
+                        throw InvalidAt($"enums[{i}].members[{j}].name", "Invalid or duplicate enum member name.");
+                    if (!ValidEnumValue(member.Value, kind))
+                        throw InvalidAt($"enums[{i}].members[{j}].value", "Invalid enum member integral value.");
                 }
             }
         }
 
         var names = new HashSet<string>(StringComparer.Ordinal);
         var ids = new HashSet<long>();
-        foreach (var method in schema.Methods)
+        RpcSchemaShape? shapes = null;
+        for (var index = 0; index < schema.Methods.Count; index++)
         {
+            var method = schema.Methods[index];
             if (string.IsNullOrWhiteSpace(method.Name) || !names.Add(method.Name) || !ids.Add(method.MethodId))
-                throw Invalid("Empty or duplicate contract method name or ID.");
+                throw InvalidMethod(index, "Empty or duplicate contract method name or ID.");
             if (method.RequestTypeIndex != -1 && !Valid(method.RequestTypeIndex) ||
                 method.ResponseTypeIndex != -1 && !Valid(method.ResponseTypeIndex))
-                throw Invalid($"Invalid method type index for '{method.Name}'.");
+                throw InvalidMethod(index, $"Invalid method type index for '{method.Name}'.");
             if (method.Kind > SchemaMethodKind.NamedStream ||
                 (method.Kind == SchemaMethodKind.OneWay && !method.IsOneWay) ||
                 (method.IsOneWay && (method.ResponseTypeIndex != -1 ||
                     method.Kind is not (SchemaMethodKind.Unary or SchemaMethodKind.OneWay))))
-                throw Invalid($"Invalid invocation shape for '{method.Name}'.");
+                throw InvalidMethod(index, $"Invalid invocation shape for '{method.Name}'.");
             if (method.ResponseTypeIndex < 0 &&
                 (method.ResponseNullable || method.Kind is SchemaMethodKind.ServerStream or SchemaMethodKind.Duplex))
-                throw Invalid("A nullable or streamed response must declare an item type.");
+                throw InvalidMethod(index, "A nullable or streamed response must declare an item type.");
             if (method.IsIdempotent && (method.Kind != SchemaMethodKind.Unary || method.IsOneWay))
-                throw Invalid("Only unary methods may be idempotent.");
+                throw InvalidMethod(index, "Only unary methods may be idempotent.");
             if (method.ResponseTypeIndex >= 0 && types[method.ResponseTypeIndex].Kind == K.Arguments)
-                throw Invalid("An RPC parameter vector cannot be a response.");
+                throw InvalidMethod(index, "An RPC parameter vector cannot be a response.");
             if (method.Streams is not null)
-                ValidateFields(method.Streams, K.Unknown);
+                ValidateFields(method.Streams, K.Unknown, index);
             var inputCount = method.Streams?.Count ?? 0;
             var streamCountValid = method.Kind switch
             {
@@ -122,23 +130,34 @@ public static class SharpLinkSchemaValidator
             };
             if ((method.TimeoutTicks is { } ticks && (!method.HasTimeoutAttribute || ticks <= 0)) ||
                 (method.HasStreamResponse && (method.Kind != SchemaMethodKind.NamedStream || method.ResponseTypeIndex < 0)))
-                throw Invalid($"Invalid method policy or return shape for '{method.Name}'.");
+                throw InvalidMethod(index, $"Invalid method policy or return shape for '{method.Name}'.");
             if (method.ParameterLayout is { } layout)
             {
                 if (method.RequestTypeIndex < 0 || types[method.RequestTypeIndex].Kind != K.Arguments || inputCount == 0)
-                    throw Invalid("Only mixed stream and value arguments use a parameter layout.");
+                    throw InvalidMethod(index, "Only mixed stream and value arguments use a parameter layout.");
                 var values = 0;
                 var streams = 0;
                 foreach (var part in layout)
                     if (part == 's') streams++;
                     else if (part == 'v') values++;
-                    else throw Invalid("Unknown parameter kind.");
+                    else throw InvalidMethod(index, "Unknown parameter kind.");
                 if (streams != inputCount || values != types[method.RequestTypeIndex].Fields!.Count)
-                    throw Invalid("Parameter layout does not match the declared input counts.");
+                    throw InvalidMethod(index, "Parameter layout does not match the declared input counts.");
             }
             if (!streamCountValid || (method.StreamParameterName is not null &&
                 (inputCount != 1 || method.Streams![0].Name != method.StreamParameterName)))
-                throw Invalid($"Stream declarations do not match the invocation shape of '{method.Name}'.");
+                throw InvalidMethod(index, $"Stream declarations do not match the invocation shape of '{method.Name}'.");
+
+            if (method.CodecIdentity is { } codec)
+            {
+                if (codec.Length != 32 || codec.AsSpan().ContainsAnyExcept("0123456789abcdef"))
+                    throw InvalidMethod(index, "Invalid method codec identity.");
+                shapes ??= new RpcSchemaShape(types);
+                var signature = shapes.Signature(method, codec);
+                if (ulong.Parse(signature.AsSpan(0, 16), NumberStyles.HexNumber, CultureInfo.InvariantCulture)
+                    != method.SignatureHash)
+                    throw InvalidMethod(index, $"Reconstructed signature differs from the advertised signature of {method.Name}.");
+            }
         }
 
         bool Valid(int index) => (uint)index < (uint)types.Count;
@@ -175,8 +194,11 @@ public static class SharpLinkSchemaValidator
             return depths[index] = maxChild + 1;
         }
 
-        void ValidateFields(IReadOnlyList<SchemaFieldDescriptor> fields, K kind)
+        void ValidateFields(IReadOnlyList<SchemaFieldDescriptor> fields, K kind, int owner)
         {
+            SharpLinkException InvalidField(int slot, string message) =>
+                InvalidAt(kind == K.Unknown ? $"methods[{owner}].streams[{slot}]" : $"types[{owner}].fields[{slot}]", message);
+
             var memberNames = new HashSet<string>(StringComparer.Ordinal);
             var tagged = kind is K.GeneratedClass or K.GeneratedStruct;
             var memberIds = tagged ? new HashSet<uint>() : null;
@@ -184,15 +206,15 @@ public static class SharpLinkSchemaValidator
             {
                 var f = fields[i];
                 if (f.Slot != i || string.IsNullOrWhiteSpace(f.Name) || !memberNames.Add(f.Name) || !Valid(f.TypeIndex))
-                    throw Invalid($"Invalid schema field in slot {i}.");
+                    throw InvalidField(i, $"Invalid schema field in slot {i}.");
                 if (tagged ? f.FieldId is 0 or > 0x1FFF_FFFF || !memberIds!.Add(f.FieldId) : f.FieldId != 0)
-                    throw Invalid($"Invalid field ID for '{f.Name}'.");
+                    throw InvalidField(i, $"Invalid field ID for '{f.Name}'.");
                 if (types[f.TypeIndex].Kind == K.Arguments)
-                    throw Invalid("An RPC parameter vector cannot be a nested field.");
+                    throw InvalidField(i, "An RPC parameter vector cannot be a nested field.");
                 if (f.IsRequired && !tagged)
-                    throw Invalid("Required presence is only valid on tagged members.");
+                    throw InvalidField(i, "Required presence is only valid on tagged members.");
                 if (kind is K.Struct or K.Unknown && f.IsLengthDelimited)
-                    throw Invalid($"Unexpected length prefix for '{f.Name}'.");
+                    throw InvalidField(i, $"Unexpected length prefix for '{f.Name}'.");
             }
         }
     }
@@ -230,6 +252,16 @@ public static class SharpLinkSchemaValidator
             K.Uuid or K.DotNetGuid => 16,
             _ => 0
         };
+    }
+
+    private static SharpLinkException InvalidMethod(int index, string message) =>
+        InvalidAt($"methods[{index}]", message);
+
+    private static SharpLinkException InvalidAt(string path, string message)
+    {
+        var error = Invalid(message);
+        error.Data["SchemaPath"] = path;
+        return error;
     }
 
     private static SharpLinkException Invalid(string message) => new(SharpLinkErrorCode.ProtocolViolation, message);

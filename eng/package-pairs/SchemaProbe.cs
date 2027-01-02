@@ -27,7 +27,11 @@ public sealed class AbiStates : IAbiStates
 // Compile the typed call with the plug-in's SDK. The host has no reference to this contract.
 public static class SchemaProbe
 {
+#if SHARPLINK_5
+    public static async Task<int> InvokeAsync(PeerSession client)
+#else
     public static async Task<int> InvokeAsync(ISharpLinkClient client)
+#endif
     {
         var result = await client.GetProxy<IAbiStates>().AdvanceAsync(AbiState.Pending);
         if (Volatile.Read(ref AbiStates.Calls) != 1)

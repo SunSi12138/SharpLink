@@ -255,7 +255,9 @@ public sealed partial class JsonRpcGatewayTests
             [SharpLinkErrorCode.Aborted] = -32003,
             [SharpLinkErrorCode.OutOfRange] = -32602,
             [SharpLinkErrorCode.Unimplemented] = -32601,
-            [SharpLinkErrorCode.Internal] = -32603
+            [SharpLinkErrorCode.Internal] = -32603,
+            [SharpLinkErrorCode.RouteRetired] = -32003,
+            [SharpLinkErrorCode.NotPrepared] = -32003
         };
         Check(codes.Count + 1 == Enum.GetValues<SharpLinkErrorCode>().Length);
         foreach (var (code, number) in codes)
@@ -279,18 +281,15 @@ public sealed partial class JsonRpcGatewayTests
 
     private static async Task CheckCreditOverflowAsync(ClientWebSocket socket, CancellationToken token)
     {
-        await SendAsync(socket, """{"jsonrpc":"2.0","id":6,"method":"IJsonGateway.RangeAsync","params":[3]}""", token);
-        var ack = await ReceiveAsync(socket, token);
-        var id = ack.GetProperty("result").GetProperty("streamId").GetString();
-        Check((await ReceiveAsync(socket, token)).GetProperty("params").GetProperty("seq").GetInt32() == 0);
-        await SendAsync(socket, $$$"""
-            {"jsonrpc":"2.0","method":"$/stream/credit","params":{"streamId":"{{{id}}}","credit":2}}
+        await NegotiateOutputAsync(socket, token);
+        await SendAsync(socket, OpenRange(6, 3, 1), token);
+        CheckAcceptedOutput(await ReceiveAsync(socket, token), "d:1");
+        Check(OutputParams(await ReceiveAsync(socket, token), "item", "d:1").GetProperty("seq").GetInt32() == 0);
+        await SendAsync(socket, """
+            {"jsonrpc":"2.0","method":"$/stream/credit","params":{"call":"d:1","slot":"$out","credit":2}}
             """, token);
         var terminal = await ReceiveAsync(socket, token);
-        Check(terminal.GetProperty("method").ValueEquals("$/stream/complete"));
-        var data = terminal.GetProperty("params");
-        Check(data.GetProperty("streamId").GetString() == id && data.GetProperty("count").GetInt32() == 1);
-        Check(Error(data) == -32001);
+        Check(terminal.GetProperty("id").GetInt32() == 6 && Error(terminal) == -32602);
     }
 
     private static async Task CheckCallbackIdsAcrossSessionsAsync(

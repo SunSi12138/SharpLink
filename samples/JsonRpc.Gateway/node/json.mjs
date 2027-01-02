@@ -15,8 +15,38 @@ function checked(value) {
   return value;
 }
 
+// Only inspect text already accepted by JSON.parse. A value can contain
+// nested members, delimiters and whitespace that re-encoding would change.
+function memberText(text, name) {
+  let depth = 0;
+  let previous;
+  let start;
+  let found;
+  for (const match of text.matchAll(/"(?:[^"\\]|\\.)*"|[{}\[\],:]|[^\s"{}\[\],:]+/g)) {
+    const token = match[0];
+    if (depth === 1) {
+      if (token === ':' && JSON.parse(previous) === name) start = -1;
+      else if (start === -1) start = match.index;
+      else if (start !== undefined && (token === ',' || token === '}')) {
+        found = text.slice(start, match.index).trimEnd();
+        start = undefined;
+      }
+    }
+    if (token === '{' || token === '[') depth++;
+    if (token === '}' || token === ']') depth--;
+    previous = token;
+  }
+  return found;
+}
+
+const itemSizes = new WeakMap();
+
+export function streamItemBytes(params) {
+  return itemSizes.get(params) ?? Buffer.byteLength(stringifyJson(params.data));
+}
+
 export function parseJson(text) {
-  return JSON.parse(text, (_, value, context) => {
+  const message = JSON.parse(text, (_, value, context) => {
     if (typeof value !== 'number') return value;
     if (!Number.isFinite(value)) throw new RangeError('JSON number out of range');
     if (!Number.isInteger(value) || Number.isSafeInteger(value)) return value;
@@ -30,6 +60,11 @@ export function parseJson(text) {
     if (token.length > 20) throw new RangeError('Integer outside the Int64/UInt64 range');
     return checked(BigInt(token));
   });
+  if (message?.method === '$/stream/item' && Object.hasOwn(message.params ?? {}, 'data')) {
+    const params = memberText(String(text), 'params');
+    itemSizes.set(message.params, Buffer.byteLength(memberText(params, 'data')));
+  }
+  return message;
 }
 
 // Only failures before a transport writes any bytes can be answered with a different reply.

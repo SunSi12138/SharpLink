@@ -12,7 +12,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     [Arguments("shared-memory", "server")]
     public Task NStudyObserverBacklogAndFaultCannotUndoARealSwitch(string transport, string slowSide)
         => WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
-            (fixture, trace, ct) => VerifyNStudyObserversAsync(fixture, trace, slowSide == "client", ct));
+            (fixture, trace, ct) => VerifyNStudyObserversAsync(fixture, trace, slowSide == "client", ct),
+            configureClient: slowSide == "client" ? ConfigureNStudyClientClock : null,
+            configureServer: slowSide == "server" ? ConfigureNStudyServerClock : null);
 
     private static async Task VerifyNStudyObserversAsync(
         NStudyCoordinationFixture fixture, NStudyTrace trace, bool slowClient, CancellationToken ct)
@@ -24,6 +26,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var delivered = new ConcurrentQueue<VersionNotice>();
         var independent = new ConcurrentQueue<VersionNotice>();
         var priorBind = session.ContractBindOperationForDiagnostics;
+        var clock = NStudyTimerClock(slowClient ? session : peer.Session);
         async ValueTask SlowObserver(VersionNotice notice, CancellationToken token)
         {
             delivered.Enqueue(notice);
@@ -101,6 +104,11 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 "actual commit and prepared RPC do not wait for or rely on an observation slot");
             trace.Record("ActualRegistryPublishesR2AndBWorksWhileObservationQueueIsFull", a1, activation.Binding);
 
+            if (clock is not null)
+                Ensure(!callbackToken.IsCancellationRequested && slow.Snapshot().TimedOut == 0,
+                    "the blocked observer is still active before the callback deadline");
+            await AdvanceNStudyTimerAsync(clock, TimeSpan.FromSeconds(2), ct, () =>
+                !callbackToken.IsCancellationRequested && slow.Snapshot() is { Active: true, TimedOut: 0 });
             await WaitForNStudyAsync(() => callbackToken.IsCancellationRequested && slow.Snapshot().TimedOut == 1 &&
                 independent.Any(notice => notice.Kind == VersionNoticeKind.Completed &&
                     notice.Change == activation.Change && notice.LocalPublicationOccurred), ct);

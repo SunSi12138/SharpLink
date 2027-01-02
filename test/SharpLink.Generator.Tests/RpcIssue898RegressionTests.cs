@@ -35,7 +35,7 @@ namespace SharpLink.Abstractions.Generated
     public sealed class SharpLinkGeneratedAssemblyManifestAttribute : Attribute
     {
         public SharpLinkGeneratedAssemblyManifestAttribute(Type type, int api,
-            int protocol, string version, string abiIdentity) { }
+            int protocol, string version, string abiIdentity, int schemaVersion) { }
     }
 }
 """);
@@ -66,7 +66,7 @@ using SharpLink.Sdk;
 using SharpLink.Abstractions.Generated;
 using System.Threading.Tasks;
 [assembly: SharpLinkGeneratedAssemblyManifest(typeof(SharpLink.Generated.ServiceManifest),
-    6, 3, "4.0.0", "sharplink-4.0-api6-route64-schema-v1")]
+    7, 4, "5.0.0", "sharplink-5.0-api7-protocol4-schema-v1", 1)]
 namespace SharpLink.Generated
 {
     public sealed class ServiceManifest

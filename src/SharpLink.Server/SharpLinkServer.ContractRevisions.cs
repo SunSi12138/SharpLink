@@ -34,9 +34,9 @@ internal sealed partial class SharpLinkServer
                     var conflict = Conflict(SharpLinkAssemblyRegistrationErrorCode.MethodConflict, "Method",
                         incoming, next.ContractName, next.ContractId, next.Fingerprint, owner, previous.Fingerprint);
                     var offered = next.Methods.ToDictionary(static method => method.MethodId);
-                    var incompatible = previous.Methods.FirstOrDefault(method => method.SignatureHash == 0 ||
-                        !offered.TryGetValue(method.MethodId, out var other) || other.SignatureHash != method.SignatureHash)
-                        ?? next.Methods.FirstOrDefault(static method => method.SignatureHash == 0);
+                    var incompatible = previous.Methods.FirstOrDefault(method => method.SignatureHash == 0 || method.NativeBinding == 0 ||
+                        !offered.TryGetValue(method.MethodId, out var other) || other.NativeBinding != method.NativeBinding)
+                        ?? next.Methods.FirstOrDefault(static method => method.SignatureHash == 0 || method.NativeBinding == 0);
                     return incompatible is null ? conflict : conflict with
                     {
                         MethodId = incompatible.MethodId,

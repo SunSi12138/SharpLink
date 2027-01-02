@@ -45,7 +45,10 @@ public partial class RpcGenerator
             if (includeSerializable && HasAttribute(type, "SharpLink.Sdk", "RpcSerializableAttribute"))
                 AddRoot(roots, type);
             if (includeContracts && type.TypeKind == TypeKind.Interface && HasRpcContractAttribute(type))
+            {
+                _schemaContracts.Add(type);
                 CollectContractPayloadRoots(type, roots);
+            }
 
             foreach (var nested in type.GetTypeMembers())
                 CollectCurrentAssemblyRoots(nested, roots, includeSerializable, includeContracts);
@@ -77,7 +80,7 @@ public partial class RpcGenerator
                 CollectReferencedContractRoots(nested, roots, publiclyReachable);
         }
 
-        private static void CollectContractPayloadRoots(
+        private void CollectContractPayloadRoots(
             INamedTypeSymbol contract,
             Dictionary<string, ITypeSymbol> roots)
         {
@@ -105,8 +108,9 @@ public partial class RpcGenerator
             }
         }
 
-        private static void AddRoot(Dictionary<string, ITypeSymbol> roots, ITypeSymbol type)
+        private void AddRoot(Dictionary<string, ITypeSymbol> roots, ITypeSymbol type)
         {
+            _annotatedRoots.Add(type);
             var key = GetTypeName(type);
             if (!roots.ContainsKey(key))
                 roots.Add(key, type);

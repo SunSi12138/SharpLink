@@ -5,7 +5,11 @@ internal sealed partial class SharpLinkClient
     private CredentialAttempt? _initialCredential;
 
     public ValueTask ConnectAsync(CancellationToken cancellationToken = default)
-        => ConnectCoreAsync(cancellationToken, out _);
+        // WaitAsync favors an already completed dial, including an inline failure.
+        // A caller cancelled before entry must not start or join that operation.
+        => cancellationToken.IsCancellationRequested
+            ? ValueTask.FromCanceled(cancellationToken)
+            : ConnectCoreAsync(cancellationToken, out _);
 
     private ValueTask ConnectCoreAsync(CancellationToken cancellationToken, out CredentialAttempt? credential)
     {

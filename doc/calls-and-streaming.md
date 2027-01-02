@@ -1,5 +1,122 @@
 # 调用、流式与取消
 
+本文先介绍 5.0 候选版的 Node 和 Peer 调用。契约项目用 `SharpLink.Sdk` 重新生成代码，应用引用同批次的 `SharpLink.Core`。4.x 与 5.0 端点分开部署。维护旧版请跳到 [4.x 调用指南](#4x-调用指南)。
+
+## 在 Node 上调用服务
+
+先启动[快速入门服务端](../samples/QuickStart.Server/Program.cs)。下面沿用[客户端项目](../samples/QuickStart.Client/QuickStart.Client.csproj)和[问候契约](../samples/QuickStart.Contracts/GreetingContracts.cs)，把建连和业务调用的取消令牌分开，方便单独取消请求。
+
+```csharp
+using QuickStart.Contracts;
+using SharpLink;
+using SharpLink.Abstractions;
+using SharpLink.Sdk;
+
+[assembly: SharpLinkRpcContracts(typeof(IGreetingService))]
+
+using var startup = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+await using var node = SharpLinkNode.CreateBuilder()
+    .DialTcp("greeting", "127.0.0.1", 50051)
+    .AllowAnonymous("greeting")
+    .UseLimits(new NodeLimits { CallTimeout = TimeSpan.FromSeconds(5) })
+    .Build();
+await node.StartAsync(startup.Token);
+await using var session = await node.OpenSessionAsync("greeting", startup.Token);
+
+var greetings = session.GetProxy<IGreetingService>();
+using var request = new CancellationTokenSource();
+var reply = await greetings.GreetAsync(
+    new GreetingRequest { Name = "SharpLink" }, request.Token);
+Console.WriteLine(reply.Message);
+```
+
+`OpenSessionAsync` 打开独立会话。多个调用方需要共用连接时，用 `node.ConnectAsync("greeting", ct)` 复用活跃会话或加入同一次拨号，由共享会话的所有者负责关闭。两种入口都在 `StartAsync` 之后调用。
+
+`GetProxy<T>()` 等价于 `CreateProxy<T>().Service`。默认在需要远端方法时按需绑定。要在启动阶段发现绑定错误，可把上例从创建代理开始的部分换成以下代码。准备超时只约束这次等待，后续 RPC 另计时间。
+
+```csharp
+var proxy = session.CreateProxy<IGreetingService>(new RpcProxyOptions
+{
+    RequireExplicitPreparation = true,
+    Metadata = new SharpLinkMetadata(new KeyValuePair<string, string>("batch", "morning"))
+});
+await proxy.PrepareAsync(TimeSpan.FromSeconds(2), startup.Token);
+using var request = new CancellationTokenSource();
+var reply = await proxy.Service.GreetAsync(
+    new GreetingRequest { Name = "SharpLink" }, request.Token);
+Console.WriteLine(reply.Message);
+```
+
+严格模式下，活跃会话缺少准备结果时调用会报 `NotPrepared`。同一个 `ValueTask` 只等待一次。需要共享结果时，保存业务值，或先调用一次 `.AsTask()` 并共享所得的任务。
+
+## 在原会话上回调
+
+设备拨号连接中心后，中心可以沿同一会话读取设备数据。两个方向各自绑定契约。在双方引用的契约项目中声明读数接口。
+
+```csharp
+using SharpLink.Abstractions;
+using SharpLink.Sdk;
+
+[RpcContract]
+public interface ISensor : IService
+{
+    IAsyncEnumerable<int> ReadAsync(
+        CancellationToken ct, SharpLinkParentDeadline parent = default);
+}
+```
+
+在设备端，假设本地拨号端点名为 `hub`，`instance` 实现了 `ISensor`。拨号之前先发布服务，注册句柄要覆盖整个回调期。
+
+```csharp
+await using var registration = await node.CreateServiceAsync<ISensor>(
+    instance, Expose.On("hub"), ct);
+await using var session = await node.OpenSessionAsync("hub", ct);
+```
+
+在中心端，给接收设备请求的契约方法和实现加上末尾参数 `CancellationToken ct, SharpLinkCallContextValue call = default`。在异步处理方法里，按框架注入的 `SessionId` 找到原连接。即使同一设备连了多次，也能回到原会话。这里的 `node` 是中心节点，查找后仍可能断线。
+
+```csharp
+var peer = node.Peers.Sessions.SingleOrDefault(s => s.SessionId == call.SessionId)
+    ?? throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "原会话已关闭");
+var sensor = peer.GetProxy<ISensor>();
+await foreach (var value in sensor.ReadAsync(ct, call.ParentDeadline))
+{
+    Console.WriteLine(value);
+}
+```
+
+显式传入 `call.ParentDeadline` 限制子调用用时，单独传 `ct` 传播取消。省略父期限时子调用使用自己的预算。
+
+请求元数据从 `call.Metadata` 读取，子调用需要的条目由出站代理另行设置。要返回元数据，可在单个响应发出前调用 `call.SetResponseHeaders(metadata)`，或在输出流结束前调用 `call.SetResponseTrailers(metadata)`。出站拦截器在调用下游前用 `next.Observe()` 取得观察对象，分别在响应完成或流结束后读取 `ResponseHeaders` 或 `ResponseTrailers`。
+
+## 发送和消费流
+
+| 契约形态 | 调用方如何判断完成 |
+| --- | --- |
+| Unary | 等待一次结果或错误 |
+| ClientStreaming | 传入一个或多个 `IAsyncEnumerable<T>`，等待单个响应。服务可提前返回，剩余输入会被要求停止 |
+| ServerStreaming | 用 `await foreach` 读取到正常结束。最后一个值之后仍可能收到错误 |
+| Duplex | 传入输入流并持续读取输出。每路输入分别结束，其他方向可以继续 |
+| `[Oneway]` | 等待本地请求写出和可选的输入生产结束。需要确认远端处理结果时使用有响应的调用 |
+
+输出流在调用代理方法时开始计时，第一次 `MoveNextAsync` 才启动远端工作。每个结果只能取一次枚举器，每次等上一次读取完成后再读。提前 `break` 时 `await foreach` 会释放枚举器，手动读取要用 `await using`。再次调用代理方法会发起新请求。
+
+接收方按可用容量授予发送额度，暂停读取会限制生产速度。双工调用应及时消费输出，避免两端都在等对方读完。实现异步迭代器时给取消参数加 `[EnumeratorCancellation]`，把令牌传给内部等待和 `.WithCancellation(ct)`。处理方法返回后停止读取请求输入。双输入、双工和反向调用可参考[双向会话测试](../test/SharpLink.IntegrationTests/NodeV5Tests.cs)。
+
+## 取消与超时处理
+
+- 捕获 `OperationCanceledException` 时，检查传入的令牌是否已取消。问候示例中，可在请求进行中从其他任务调用 `request.Cancel()`。
+- 用 `catch (SharpLinkException e) when (e.Code == SharpLinkErrorCode.DeadlineExceeded)` 处理框架超时。节点的 `CallTimeout` 默认 30 秒，也限制流的总时长。按预期耗时配置上限，方法上的 `[Timeout(2)]` 可将更长的上限缩短到两秒。
+- 取消是协作式的。处理器、输入生产者和正在解压的提供程序可能还在使用资源。取消回调应尽快返回。收到超时或断线错误后，先核实业务执行结果，再决定能否重发。
+
+详见 [5.0 的截止时间、重试与响应处理](public-rpc-semantics.md)和[协议 v4](protocol-v4.md)。
+
+---
+
+## 4.x 调用指南
+
+以下内容保留旧版客户端、服务端和协议 v3 的用法。5.0 项目请使用上面的 [Node 调用入口](#在-node-上调用服务)。
+
 ## 获取代理与首次调用
 
 4.0 的内建客户端默认按需绑定。下面假定已配置客户端、超时策略和生成契约。

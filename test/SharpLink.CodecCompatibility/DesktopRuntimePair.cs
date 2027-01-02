@@ -34,14 +34,55 @@ internal static class DesktopRuntimePair
             throw new InvalidOperationException("Runtime-pair evidence requires the full SharpLink commit.");
 
         // Each producer distributes one corpus. A consumer's local bytes can differ (padding).
+        var observed = new Dictionary<(string, string), List<int>>();
         foreach (var group in results.GroupBy(static row => (row.Producer, row.Fixture)))
         {
-            var hash = group.First().ProducerWireHash;
-            if (!IsSha256(hash) || group.Any(row => row.ProducerWireHash != hash || !IsSha256(row.ConsumerLocalWireHash)))
-                throw new InvalidOperationException($"Inconsistent wire hashes for {group.Key}.");
+            var first = group.First();
+            foreach (var row in group)
+            {
+                var hash = row.ProducerWireHash;
+                var local = row.ConsumerLocalWireHash;
+                if (!IsSha256(hash) || hash != first.ProducerWireHash || !IsSha256(local))
+                    throw new InvalidOperationException($"Inconsistent wire hashes for {group.Key}.");
+
+                // Only successful, same-size decodes reach the runtime-pair summary.
+                // The same pair of byte strings must give the same offsets in either direction.
+                hash = hash.ToLowerInvariant();
+                local = local.ToLowerInvariant();
+                var pair = string.CompareOrdinal(hash, local) <= 0 ? (hash, local) : (local, hash);
+                if (row.ProducerSize != first.ProducerSize || row.ProducerSize != row.ConsumerSize
+                    || row.DifferingByteOffsets is not { } offsets || !HasConsistentDifferences(row)
+                    || (observed.TryGetValue(pair, out var prior) && !offsets.SequenceEqual(prior)))
+                    throw new InvalidOperationException($"Inconsistent byte differences for {group.Key} on {row.Consumer}.");
+
+                observed[pair] = offsets;
+            }
         }
 
         static bool IsSha256(string hash) => hash is { Length: 64 } && hash.All(Uri.IsHexDigit);
+    }
+
+    internal static bool HasConsistentDifferences(VerificationEntry row)
+    {
+        var offsets = row.DifferingByteOffsets;
+        if (offsets is null || row.ProducerSize <= 0 || row.ConsumerSize <= 0
+            || row.ByteForByteEquality != (offsets.Count == 0)
+            || row.ByteForByteEquality != string.Equals(row.ProducerWireHash, row.ConsumerLocalWireHash, StringComparison.OrdinalIgnoreCase)
+            || row.FirstDifferingByteOffset != (offsets.Count == 0 ? (int?)null : offsets[0]))
+            return false;
+
+        var length = Math.Max(row.ProducerSize, row.ConsumerSize);
+        var previous = -1;
+        foreach (var offset in offsets)
+        {
+            if (offset <= previous || offset >= length)
+                return false;
+            previous = offset;
+        }
+
+        // Every byte beyond the common prefix must appear in the sorted list.
+        var extra = Math.Abs(row.ProducerSize - row.ConsumerSize);
+        return extra == 0 || (offsets.Count >= extra && offsets[^extra] == length - extra);
     }
 
     internal static void Validate(RuntimeManifest runtime)

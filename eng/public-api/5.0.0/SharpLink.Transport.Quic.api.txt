@@ -1,0 +1,53 @@
+namespace SharpLink.Transport.Quic
+{
+    public sealed class QuicClientTransportFactory : SharpLink.Abstractions.IClientTransportFactory, System.IAsyncDisposable
+    {
+        public QuicClientTransportFactory(System.Net.IPEndPoint endpoint, string targetHost, SharpLink.Transport.Quic.QuicTransportOptions? options = null) { }
+        public int ConnectionsOpened { get; }
+        public int StreamsOpened { get; }
+        public System.Threading.Tasks.ValueTask<SharpLink.Abstractions.ITransportConnection> ConnectAsync(System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Threading.Tasks.ValueTask DisposeAsync() { }
+    }
+    public static class QuicNodeExtensions
+    {
+        public static bool IsSupported { get; }
+        public static SharpLink.SharpLinkNodeBuilder DialQuic(this SharpLink.SharpLinkNodeBuilder builder, string name, System.Net.IPEndPoint address, string serverName, SharpLink.Transport.Quic.QuicTransportOptions? options = null) { }
+        public static SharpLink.SharpLinkNodeBuilder ListenQuic(this SharpLink.SharpLinkNodeBuilder builder, string name, System.Net.IPEndPoint endpoint, System.Security.Cryptography.X509Certificates.X509Certificate2 certificate, SharpLink.Transport.Quic.QuicTransportOptions? options = null) { }
+    }
+    public sealed class QuicServerTransportListener : SharpLink.Abstractions.IServerTransportListener, System.IAsyncDisposable
+    {
+        public int ConnectionsAccepted { get; }
+        public int ConnectionsRejected { get; }
+        public System.Net.EndPoint LocalEndPoint { get; }
+        public System.Threading.Tasks.ValueTask<SharpLink.Abstractions.ITransportConnection> AcceptAsync(System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Threading.Tasks.ValueTask DisposeAsync() { }
+        public static System.Threading.Tasks.ValueTask<SharpLink.Transport.Quic.QuicServerTransportListener> ListenAsync(System.Net.IPEndPoint endpoint, System.Security.Cryptography.X509Certificates.X509Certificate2 certificate, System.Threading.CancellationToken cancellationToken = default, SharpLink.Transport.Quic.QuicTransportOptions? options = null) { }
+    }
+    public sealed class QuicSessionConnection : SharpLink.Abstractions.IHalfCloseTransport, SharpLink.Abstractions.IMultiplexedSessionTransport, SharpLink.Abstractions.ITransportConnection, SharpLink.Abstractions.IVectoredWriteTransport, System.IAsyncDisposable
+    {
+        public string Id { get; }
+        public System.IO.Pipelines.PipeReader Input { get; }
+        public System.Net.EndPoint LocalEndPoint { get; }
+        public System.Net.Security.TlsCipherSuite NegotiatedCipherSuite { get; }
+        public System.Net.Security.SslApplicationProtocol NegotiatedProtocol { get; }
+        public System.IO.Pipelines.PipeWriter Output { get; }
+        public System.Guid PhysicalConnectionId { get; }
+        public System.Net.EndPoint RemoteEndPoint { get; }
+        public System.Security.Authentication.SslProtocols SslProtocol { get; }
+        public long StreamId { get; }
+        public void Abort() { }
+        public System.Threading.Tasks.ValueTask CompleteWritesAsync(System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Threading.Tasks.ValueTask DisposeAsync() { }
+    }
+    public sealed class QuicTransportOptions : System.IEquatable<SharpLink.Transport.Quic.QuicTransportOptions>
+    {
+        public QuicTransportOptions() { }
+        public int DialConnections { get; init; }
+        public System.TimeSpan IdleTimeout { get; init; }
+        public int ListenConnections { get; init; }
+        public System.TimeSpan OpenTimeout { get; init; }
+        public int PendingSessions { get; init; }
+        public System.Security.Cryptography.X509Certificates.X509Certificate2? PrivateRoot { get; init; }
+        public int SessionsPerConnection { get; init; }
+    }
+}

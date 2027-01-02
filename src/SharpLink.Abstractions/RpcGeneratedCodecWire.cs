@@ -29,11 +29,28 @@ public readonly record struct RpcGeneratedLengthToken(int Offset);
 /// <summary>Provides allocation-free primitives used only by source-generated Codecs.</summary>
 public static class RpcGeneratedCodecWire
 {
-    /// <summary>The hard maximum number of items allocated by one generated collection Codec.</summary>
+    /// <summary>The maximum total number of collection entries in one generated payload.</summary>
     public const int MaximumCollectionItems = 1_048_576;
 
     /// <summary>The largest UTF-16 payload, in bytes, accepted by the generated string Codec.</summary>
     public const int MaximumStringPayloadBytes = 64 * 1024 * 1024 - sizeof(int);
+
+    // Concrete generated children bind their own overload directly. Interface-typed
+    // children include built-in codecs and codecs owned by other assemblies.
+    /// <summary>Writes a nested value through its resolved codec, sharing the root budget when supported.</summary>
+    public static void Serialize<T>(this IRpcCodec<T> codec, in T value, IBufferWriter<byte> writer, ref RpcGeneratedCollectionBudget budget)
+    {
+        if (codec is IRpcGeneratedCompositeCodec<T> composite)
+            composite.Serialize(value, writer, ref budget);
+        else
+            codec.Serialize(value, writer);
+    }
+
+    /// <summary>Reads a nested value through its resolved codec, sharing the root budget when supported.</summary>
+    public static T? Deserialize<T>(this IRpcCodec<T> codec, in ReadOnlySequence<byte> buffer, ref RpcGeneratedCollectionBudget budget)
+        => codec is IRpcGeneratedCompositeCodec<T> composite
+            ? composite.Deserialize(buffer, ref budget)
+            : codec.Deserialize(buffer);
 
     /// <summary>Writes one DTO field key.</summary>
     public static void WriteFieldKey(IBufferWriter<byte> writer, uint fieldId, RpcGeneratedWireType wireType)
@@ -436,7 +453,9 @@ public static class RpcGeneratedCodecWire
     /// <summary>Reads a collection count; -1 represents null.</summary>
     public static int ReadCollectionCount(ref SequenceReader<byte> reader)
     {
-        var marker = ReadVarUInt32(ref reader, "collection count");
+        // Unlike extensible DTO keys, counts have one spelling in every
+        // generated backend, including the null and empty markers.
+        var marker = ReadVarUInt32(ref reader, "collection count", canonical: true);
         if (marker == 0)
             return -1;
         var count = marker - 1;
@@ -510,13 +529,15 @@ public static class RpcGeneratedCodecWire
         writer.Advance(written);
     }
 
-    private static uint ReadVarUInt32(ref SequenceReader<byte> reader, string fieldName)
+    private static uint ReadVarUInt32(ref SequenceReader<byte> reader, string fieldName, bool canonical = false)
     {
         uint value = 0;
         for (var index = 0; index < 5; index++)
         {
             if (!reader.TryRead(out var current))
                 throw DataLoss($"Generated {fieldName} is truncated.");
+            if (canonical && index != 0 && current == 0)
+                throw DataLoss($"Generated {fieldName} has a redundant terminal byte.");
             if (index == 4 && (current & 0xF0) != 0)
                 throw DataLoss($"Generated {fieldName} overflows UInt32.");
             value |= (uint)(current & 0x7F) << (index * 7);

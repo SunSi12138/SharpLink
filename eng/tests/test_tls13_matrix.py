@@ -76,7 +76,7 @@ class Tls13PairedTests(unittest.TestCase):
             self.inputs[version] = str(dll)
         self.single = ["--dll", self.inputs["candidate"], "--smoke"]
         self.paired = self.single + ["--baseline-dll", self.inputs["baseline"],
-                                     "--baseline-commit", "a" * 40, "--commit", "b" * 40]
+                                     "--baseline-commit", matrix["BASELINE"], "--commit", "b" * 40]
 
     def invoke(self, args, change=None, at_call=2):
         self.calls = []
@@ -172,7 +172,7 @@ class Tls13PairedTests(unittest.TestCase):
         for at_call, field, value in (
             (2, "shape", "prepared-generated-unary-int32-int32-to-int32"),
             (10, "shape", "prepared-generated-unary-memory-byte-4kib-to-int32"),
-            (17, "commit", "a" * 40),  # Even repetition must start with the candidate.
+            (17, "commit", matrix["BASELINE"]),  # Even repetition must start with the candidate.
             (18, "commit", "b" * 40),
         ):
             with self.subTest(at_call=at_call):
@@ -225,7 +225,7 @@ class Tls13PairedTests(unittest.TestCase):
         plan = matrix["read_json"](self.output / "manifest.json")
         summary = matrix["read_json"](self.output / "summary.json")
         self.assertTrue(summary["passed"])
-        self.assertEqual(summary["commits"], dict(baseline="a" * 40, candidate="b" * 40))
+        self.assertEqual(summary["commits"], dict(baseline=matrix["BASELINE"], candidate="b" * 40))
         self.assertEqual(len(summary["pairs"]), 80)
         self.assertEqual(len(summary["medianDeltas"]), 20)
         self.assertEqual(summary["performanceDecision"], "not-assessed")
@@ -261,7 +261,7 @@ class Tls13PairedTests(unittest.TestCase):
 
         for message, change in [
             ("physical session", lambda report, raw: report.update(physicalSession=str(UUID(int=1)))),
-            ("commit", lambda report, raw: report.update(commit="a" * 40)),
+            ("commit", lambda report, raw: report.update(commit=matrix["BASELINE"])),
             ("runtime", lambda report, raw: report.update(processors=3)),
             ("ciphers", lambda report, raw: report.update(cipher="TLS_AES_256_GCM_SHA384")),
             ("concurrency", lambda report, raw: report.update(concurrency=32)),
@@ -279,10 +279,11 @@ class Tls13PairedTests(unittest.TestCase):
                 self.assertFalse(summary["medianDeltas"])
 
     def test_invalid_paired_options_fail_before_execution(self):
-        for args in (self.paired[:-2], self.paired[:-4], self.single + ["--baseline-commit", "a" * 40],
+        for args in (self.paired[:-2], self.paired[:-4], self.single + ["--baseline-commit", matrix["BASELINE"]],
                      self.paired + ["--repeat", "1"], self.paired + ["--baseline-commit", "abc"],
+                     self.paired + ["--baseline-commit", "a" * 40],
                      self.paired + ["--baseline-dll", self.inputs["candidate"]],
-                     self.paired + ["--commit", "a" * 40]):
+                     self.paired + ["--commit", matrix["BASELINE"]]):
             with self.subTest(args=args), patch("sys.stderr"), self.assertRaises(SystemExit):
                 self.invoke(args)
             self.assertFalse(self.calls)

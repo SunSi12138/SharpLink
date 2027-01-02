@@ -202,6 +202,8 @@ public sealed partial class JsonRpcGatewayTests
             Check(call.Map(failure, false).Code == SharpLinkErrorCode.DeadlineExceeded);
             Check(!call.Token.IsCancellationRequested && !identity.IsExpired() &&
                 !snapshot.LocalRpcDeadline.IsExpired(TimeProvider.System));
+            call.Cancel();
+            Check(call.Map(failure, false).Code == SharpLinkErrorCode.DeadlineExceeded);
         }
         Check(admission.ActivePermits == 0);
     }
@@ -492,31 +494,51 @@ public sealed partial class JsonRpcGatewayTests
                 (code == -32603 ? "Internal" : "ProtocolViolation"));
         }
         await SendAsync(socket, Cancel, token);
-        Check(Error(await ReceiveAsync(socket, token)) == -32001);
+        var waitCancelled = await ReceiveAsync(socket, token);
+        Check(waitCancelled.GetProperty("id").GetInt32() == 8 && Error(waitCancelled) == -32001);
         await CheckPendingCallbackLimitAsync(socket, token);
 
-        await SendAsync(socket, """{"jsonrpc":"2.0","id":4,"method":"IJsonGateway.RangeAsync","params":[4]}""", token);
-        var open = await ReceiveAsync(socket, token);
-        var stream = open.GetProperty("result").GetProperty("streamId").GetString();
-        var first = await ReceiveAsync(socket, token);
-        Check(first.GetProperty("method").GetString() == "$/stream/item" &&
-            first.GetProperty("params").GetProperty("seq").GetInt32() == 0);
+        await NegotiateOutputAsync(socket, token);
+        await SendAsync(socket, OpenRange(4, 4, 1), token);
+        CheckAcceptedOutput(await ReceiveAsync(socket, token), "d:1");
+        Check(OutputParams(await ReceiveAsync(socket, token), "item", "d:1").GetProperty("seq").GetInt32() == 0);
+        await SendAsync(socket, OpenRange(5, 1, 2), token);
+        Check(Error(await ReceiveAsync(socket, token)) == -32004);
+        await SendAsync(socket, """{"jsonrpc":"2.0","method":"$/stream/credit","params":{"call":"d:1","slot":"$out","credit":1}}""", token);
+        Check(OutputParams(await ReceiveAsync(socket, token), "item", "d:1").GetProperty("data").GetInt32() == 1);
+        var admission = GatewayAdmission(gateway);
+        Check(admission.ActivePermits > 0);
         await SendAsync(socket, """{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":4}}""", token);
+        var cancelled = await ReceiveAsync(socket, token);
+        Check(cancelled.GetProperty("id").GetInt32() == 4 && Error(cancelled) == -32001);
         await SendAsync(socket, """{"jsonrpc":"2.0","id":4,"method":"IJsonGateway.AddAsync","params":[20,22]}""", token);
         var reused = await ReceiveAsync(socket, token);
         Check(reused.GetProperty("id").GetInt32() == 4 && reused.GetProperty("result").GetInt32() == 42);
-        await SendAsync(socket, """{"jsonrpc":"2.0","id":5,"method":"IJsonGateway.RangeAsync","params":[1]}""", token);
-        Check(Error(await ReceiveAsync(socket, token)) == -32004);
-        await SendAsync(socket, $$$"""{"jsonrpc":"2.0","method":"$/stream/credit","params":{"streamId":"{{{stream}}}","credit":1}}""", token);
-        Check((await ReceiveAsync(socket, token)).GetProperty("params").GetProperty("data").GetInt32() == 1);
-        await SendAsync(socket, $$$"""{"jsonrpc":"2.0","method":"$/stream/cancel","params":{"streamId":"{{{stream}}}"}}""", token);
+        // The terminal frees ID 4 immediately. Call.Release returns the stream slot
+        // before its admission permit. Both sockets now have no outstanding requests.
+        while (admission.ActivePermits != 0)
+        {
+            token.ThrowIfCancellationRequested();
+            await Task.Yield();
+        }
+        await SendAsync(socket, OpenRange(4, 4, 3), token);
+        var opening = await ReceiveAsync(socket, token);
+        try { CheckAcceptedOutput(opening, "d:3"); }
+        catch (Exception error)
+        {
+            throw new InvalidOperationException($"Expected d:3 acceptance, received {opening.GetRawText()}", error);
+        }
+        Check(OutputParams(await ReceiveAsync(socket, token), "item", "d:3").GetProperty("seq").GetInt32() == 0);
+        await SendAsync(socket, """{"jsonrpc":"2.0","method":"$/stream/cancel","params":{"call":"d:1"}}""", token);
+        await SendAsync(socket, """{"jsonrpc":"2.0","method":"$/stream/credit","params":{"call":"d:3","slot":"$out","credit":1}}""", token);
+        Check(OutputParams(await ReceiveAsync(socket, token), "item", "d:3").GetProperty("data").GetInt32() == 1);
+        await SendAsync(socket, """{"jsonrpc":"2.0","method":"$/stream/cancel","params":{"call":"d:3"}}""", token);
         var complete = await ReceiveAsync(socket, token);
-        Check(complete.GetProperty("method").GetString() == "$/stream/complete" &&
-            Error(complete.GetProperty("params")) == -32001);
+        Check(complete.GetProperty("id").GetInt32() == 4 && Error(complete) == -32001);
         // Disconnect with both kinds of peer-dependent operations outstanding.
-        await SendAsync(other, """{"jsonrpc":"2.0","id":7,"method":"IJsonGateway.RangeAsync","params":[4]}""", token);
-        Check((await ReceiveAsync(other, token)).GetProperty("result").TryGetProperty("streamId", out _));
-        Check((await ReceiveAsync(other, token)).GetProperty("method").ValueEquals("$/stream/item"));
+        await SendAsync(other, OpenRange(7, 4, 2), token);
+        CheckAcceptedOutput(await ReceiveAsync(other, token), "d:2");
+        Check(OutputParams(await ReceiveAsync(other, token), "item", "d:2").GetProperty("seq").GetInt32() == 0);
         await SendAsync(other, """{"jsonrpc":"2.0","id":8,"method":"IJsonGateway.CallbackAsync"}""", token);
         Check((await ReceiveAsync(other, token)).GetProperty("method").ValueEquals("Client.Apply"));
         await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, token);
@@ -529,6 +551,9 @@ public sealed partial class JsonRpcGatewayTests
             return await http.PostAsync("/rpc", body, token);
         }
     }
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_admission")]
+    private static extern ref SharpLinkAdmissionController GatewayAdmission(JsonRpcBridgeDispatcher gateway);
 
     [Test]
     public async Task PreparedProxyShouldPassBinaryArgumentsAndMetadataToTheUpstreamService()
@@ -543,7 +568,7 @@ public sealed partial class JsonRpcGatewayTests
         await client.ConnectAsync(guard.Token);
         var proxy = client.CreateProxy<IJsonGateway>();
         await proxy.PrepareAsync(TimeSpan.FromSeconds(5), guard.Token);
-        await using var gateway = new JsonRpcBridgeDispatcher();
+        await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions { ForwardedMetadataKeys = ["tag"] });
         gateway.RegisterProxy(proxy);
         var response = await CallAsync(gateway, """
             {"jsonrpc":"2.0","id":2,"method":"IJsonGateway.LabelAsync","params":["abc",7],"_meta":{"X-SharpLink-Meta-Tag":"gateway"}}
@@ -568,20 +593,45 @@ public sealed partial class JsonRpcGatewayTests
     {
         await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions { StreamWindow = 1 });
         gateway.RegisterService<IJsonGateway>(new JsonGateway());
-        const string stream = """{"jsonrpc":"2.0","id":7,"method":"IJsonGateway.RangeAsync","params":[2]}""";
         const string callback = """{"jsonrpc":"2.0","id":8,"method":"IJsonGateway.CallbackAsync"}""";
-        using var input = new MemoryStream(Encoding.UTF8.GetBytes($"{stream}\n{callback}\n{Add}"));
-        using var output = new MemoryStream();
+        using var output = new PausedFrameOutput(3);
+        using var input = new HalfCloseAfterPrefix(output, callback);
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         await gateway.RunStdioAsync(input, output, cancellationToken: guard.Token);
         var lines = Encoding.UTF8.GetString(output.ToArray()).Split('\n', StringSplitOptions.RemoveEmptyEntries)
             .Select(line => Parse(Encoding.UTF8.GetBytes(line))).ToArray();
-        var end = lines.Single(line => line.TryGetProperty("method", out var name) && name.ValueEquals("$/stream/complete"));
-        Check(end.GetProperty("params").GetProperty("count").GetInt32() == 1);
-        Check(Error(end.GetProperty("params")) == -32001);
+        CheckOutputCapabilities(lines[0]);
+        CheckAcceptedOutput(lines[1], "d:1");
+        Check(OutputParams(lines[2], "item", "d:1").GetProperty("seq").GetInt32() == 0);
+        Check(lines.Count(line => line.TryGetProperty("method", out var name) && name.ValueEquals("$/stream/item")) == 1);
         var replies = lines.Where(line => line.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.Number)
             .ToDictionary(line => line.GetProperty("id").GetInt32());
-        Check(Error(replies[8]) == -32001 && replies[1].GetProperty("result").GetInt32() == 42);
+        Check(Error(replies[7]) == -32001 && Error(replies[8]) == -32001 && replies[1].GetProperty("result").GetInt32() == 42);
+    }
+
+    private static string OpenRange(int id, int count, int ordinal) => $$$"""
+        {"jsonrpc":"2.0","id":{{{id}}},"method":"IJsonGateway.RangeAsync","params":[{{{count}}}],"_meta":{"streams":{"version":1,"call":"d:{{{ordinal}}}","inputs":[],"outputCredit":1} }}
+        """;
+
+    private sealed class HalfCloseAfterPrefix(PausedFrameOutput output, string callback) : MemoryStream
+    {
+        private int _reads;
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (buffer.IsEmpty) return 0;
+            switch (++_reads)
+            {
+                case 1:
+                    return Encoding.UTF8.GetBytes($"{FlowCapabilities}\n{OpenRange(7, 2, 1)}\n", buffer.Span);
+                case 2:
+                    await output.FrameWritten.Task.WaitAsync(cancellationToken);
+                    output.Resume.TrySetResult();
+                    return Encoding.UTF8.GetBytes($"{callback}\n{Add}\n", buffer.Span);
+                default:
+                    return 0;
+            }
+        }
     }
 
     [Test]
@@ -589,7 +639,7 @@ public sealed partial class JsonRpcGatewayTests
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         await CheckTerminalQueuedBehindItemAsync(guard.Token);
-        using var output = new PausedFrameOutput(2);
+        using var output = new PausedFrameOutput(3);
         using var input = new CancelDuringFlushInput(output);
         await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions
         {
@@ -601,15 +651,11 @@ public sealed partial class JsonRpcGatewayTests
 
         var lines = Encoding.UTF8.GetString(output.ToArray()).Split('\n', StringSplitOptions.RemoveEmptyEntries)
             .Select(line => Parse(Encoding.UTF8.GetBytes(line))).ToArray();
-        Check(lines.Length == 3);
-        var streamId = lines[0].GetProperty("result").GetProperty("streamId").GetString();
-        Check(lines[1].GetProperty("method").ValueEquals("$/stream/item"));
-        var item = lines[1].GetProperty("params");
-        Check(item.GetProperty("streamId").GetString() == streamId && item.GetProperty("seq").GetInt32() == 0);
-        Check(lines[2].GetProperty("method").ValueEquals("$/stream/complete"));
-        var terminal = lines[2].GetProperty("params");
-        Check(terminal.GetProperty("streamId").GetString() == streamId && Error(terminal) == -32001);
-        Check(terminal.GetProperty("count").GetInt32() == 1);
+        Check(lines.Length == 4);
+        CheckOutputCapabilities(lines[0]);
+        CheckAcceptedOutput(lines[1], "d:1");
+        Check(OutputParams(lines[2], "item", "d:1").GetProperty("seq").GetInt32() == 0);
+        Check(lines[3].GetProperty("id").GetInt32() == 7 && Error(lines[3]) == -32001);
         await CheckAdmissionReleasedAsync(gateway, guard.Token);
     }
 
@@ -630,17 +676,16 @@ public sealed partial class JsonRpcGatewayTests
         });
 
         await session.RunAsync(DriveWritesAsync, token);
-        Check(frames.Count == 2 && frames[0].GetProperty("method").ValueEquals("$/stream/item"));
-        Check(frames[1].GetProperty("method").ValueEquals("$/stream/complete"));
-        var terminal = frames[1].GetProperty("params");
-        Check(terminal.GetProperty("count").GetInt32() == 1 && Error(terminal) == -32001);
+        Check(frames.Count == 2 && OutputParams(frames[0], "item", "d:1").GetProperty("seq").GetInt32() == 0);
+        Check(frames[1].GetProperty("id").GetInt32() == 7 && Error(frames[1]) == -32001);
 
         async ValueTask<byte[]?> DriveWritesAsync(CancellationToken transport)
         {
             using var call = new JsonRpcBridgeDispatcher.Call(new SharpLinkCallContextSnapshot("peer", null),
                 options.RequestTimeout, transport, expiresFirst: false);
-            var stream = new JsonRpcBridgeDispatcher.OutputStream(call, "st:1", options, route, session, transport);
-            call.Credit = stream.Credit;
+            var stream = new JsonRpcBridgeDispatcher.OutputStream("d:1", options, route, session, transport,
+                new JsonRpcBridgeDispatcher.Session.StreamLimits(1, 4096, 1), 1);
+            using var credit = stream.Credit;
             await stream.WaitForCreditAsync(call.Token);
             var item = stream.SendItemAsync(new byte[sizeof(int)], call.Token).AsTask();
             Task terminalSend;
@@ -648,10 +693,14 @@ public sealed partial class JsonRpcGatewayTests
             {
                 Check(frames.Count == 1 && !item.IsCompleted);
                 call.Cancel();
-                // CompleteAsync runs synchronously up to the occupied send gate. The item
-                // cannot finish until after the terminal send has reached that wait.
-                var error = new SharpLinkException(SharpLinkErrorCode.Cancelled, "Cancelled.");
-                terminalSend = stream.CompleteAsync(error, transport).AsTask();
+                // Publication of the original id's terminal error must observe
+                // the previous item once, even when cancellation races its flush.
+                terminalSend = session.SendAsync(default, transport, () =>
+                {
+                    Check(stream.Count == 1);
+                    return JsonRpcWire.Error(Parse("7"u8.ToArray()),
+                        new SharpLinkException(SharpLinkErrorCode.Cancelled, "Cancelled."));
+                }).AsTask();
                 Check(!terminalSend.IsCompleted && frames.Count == 1);
             }
             finally { resume.TrySetResult(); }
@@ -685,14 +734,13 @@ public sealed partial class JsonRpcGatewayTests
             switch (++_reads)
             {
                 case 1:
-                    // One item finishes normally at EOF without ever needing another credit.
-                    frame = """{"jsonrpc":"2.0","id":7,"method":"IJsonGateway.RangeAsync","params":[1]}""";
+                    frame = FlowCapabilities + "\n" + OpenRange(7, 1, 1);
                     break;
                 case 2:
                     await output.FrameWritten.Task.WaitAsync(cancellationToken);
-                    var ack = Encoding.UTF8.GetString(output.ToArray()).Split('\n')[0];
-                    var id = Parse(Encoding.UTF8.GetBytes(ack)).GetProperty("result").GetProperty("streamId").GetString();
-                    frame = $$$"""{"jsonrpc":"2.0","method":"$/stream/cancel","params":{"streamId":"{{{id}}}"}}""";
+                    var ack = Encoding.UTF8.GetString(output.ToArray()).Split('\n')[1];
+                    CheckAcceptedOutput(Parse(Encoding.UTF8.GetBytes(ack)), "d:1");
+                    frame = """{"jsonrpc":"2.0","method":"$/stream/cancel","params":{"call":"d:1"}}""";
                     break;
                 default:
                     // The session reads again only after dispatching the cancellation.

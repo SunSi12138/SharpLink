@@ -5,10 +5,10 @@ namespace SharpLink.Interop.JsonRpc;
 public sealed partial class JsonRpcBridgeDispatcher
 {
     private sealed record Publication(byte[] Legacy, byte[] WithEnumMembers, SharpLinkSchemaEntry? Entry,
-        string[] Methods);
+        string[] Methods, Func<SharpLinkAuthenticationContext?, HashSet<long>>? Permitted = null);
 
     private sealed class Catalog(Catalog? source = null, Task? changed = null,
-        SharpLinkClient? client = null, SharpLinkVersionConnection? connection = null)
+        SharpLinkClient? client = null, SharpLinkVersionConnection? connection = null, PeerSession? session = null)
     {
         internal Task? Changed { get; } = changed;
         internal Dictionary<string, Route> Routes { get; } = source is null
@@ -28,19 +28,24 @@ public sealed partial class JsonRpcBridgeDispatcher
         }
 
         internal bool IsCurrent(SharpLinkSchemaEntry? entry)
-            => entry is null || Changed is { IsCompleted: false } ||
-               (_visible?.Contains(entry) != false && client!.StillAdvertises(connection!, entry));
+            => entry is null || (session is not null
+                ? session.IsActive && Changed is { IsCompleted: false }
+                : Changed is { IsCompleted: false } ||
+                  _visible?.Contains(entry) != false && client!.StillAdvertises(connection!, entry));
 
         internal Route? Resolve(string name)
             => Routes.TryGetValue(name, out var route) && IsCurrent(route.Entry) ? route : null;
     }
 
-    private sealed class Mount(SharpLinkClient client, string[] rules)
+    private sealed class Mount(SharpLinkClient? client, PeerSession? session, string[] rules)
     {
-        internal SharpLinkClient Client { get; } = client;
+        internal SharpLinkClient? Client { get; } = client;
+        internal PeerSession? Session { get; } = session;
+        internal Task Changed => Session?.SchemaCatalogChanged ?? Client!.SchemaCatalogChanged;
         internal CancellationTokenSource Stop { get; } = new();
         internal TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal Task Worker { get; set; } = Task.CompletedTask;
+        internal volatile Catalog? Published;
 
         internal bool Allows(string name)
         {
@@ -54,44 +59,62 @@ public sealed partial class JsonRpcBridgeDispatcher
         }
     }
 
-    private Mount? _mount;
-    private volatile Catalog? _publishedCatalog;
+    private volatile Mount? _mount;
 
-    // Capture once per operation. Routes hold their own channels through completion.
-    private Catalog CurrentCatalog => _publishedCatalog ?? _localCatalog;
+    // Each watcher can publish only to its own mount. A previously captured route
+    // retains its channel and cannot be redirected by a later explicit mount.
+    private Catalog CurrentCatalog => _mount?.Published ?? _localCatalog;
 
     /// <summary>
-    /// Mounts the selected fully qualified contract names on one connected, caller-owned native client.
-    /// A rule ending in <c>.*</c> selects a namespace and its children. Other names are exact and case-sensitive.
+    /// Mounts exact contract names or namespace.* rules discovered on one caller-owned session.
+    /// Register local services before mounting. The token covers initial discovery only.
     /// </summary>
     /// <remarks>
-    /// Call once after local registrations and before serving requests. The token covers initial discovery.
-    /// During refresh, only routes with unchanged owners on the original connection remain available.
-    /// Use a separate upstream client for canary routing of a mounted contract. A canary
-    /// can retain an older declaration while discovery follows the current public owner.
-    /// Local routes are never replaced. Dispose this dispatcher before disposing the upstream client.
+    /// An invalidated catalogue is hidden until the replacement has been authorized and validated.
+    /// Active calls keep their selected channel. Disconnecting the session removes all mounted routes
+    /// and allows a new session to be mounted explicitly.
     /// </remarks>
-    public async ValueTask MountSchemasAsync(ISharpLinkClient client, IReadOnlyCollection<string> allowedContracts,
+    public ValueTask MountSchemasAsync(PeerSession session, IReadOnlyCollection<string> allowedContracts,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        return MountAsync(null, session, allowedContracts, cancellationToken);
+    }
+
+    // Isolated contract-version tests still exercise the previous connection implementation.
+    internal ValueTask MountSchemasAsync(ISharpLinkClient client, IReadOnlyCollection<string> allowedContracts,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(client);
-        ArgumentNullException.ThrowIfNull(allowedContracts);
-        cancellationToken.ThrowIfCancellationRequested();
         if (client is not SharpLinkClient native)
             throw new NotSupportedException("Schema mounting requires a native SharpLink client.");
+        return MountAsync(native, null, allowedContracts, cancellationToken);
+    }
+
+    private async ValueTask MountAsync(SharpLinkClient? native, PeerSession? session,
+        IReadOnlyCollection<string> allowedContracts, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(allowedContracts);
+        cancellationToken.ThrowIfCancellationRequested();
         var rules = allowedContracts.Take(513).ToArray();
         if (rules.Length is 0 or > 512 || rules.Any(static rule => !ValidRule(rule)))
             throw new ArgumentException("Specify 1 to 512 contract names or namespace.* rules.", nameof(allowedContracts));
 
         Mount mount;
+        Mount? previous;
         lock (_localCatalog)
         {
             ObjectDisposedException.ThrowIf(_disposed != 0, this);
-            if (_mount is not null) throw new InvalidOperationException("A backend is already mounted.");
-            _mount = mount = new Mount(native, rules);
+            previous = _mount;
+            if (previous is not null && previous.Session is not { IsActive: false })
+                throw new InvalidOperationException("A backend is already mounted.");
+            _mount = mount = new Mount(native, session, rules);
         }
         try
         {
+            // Disconnect can precede the old watcher's continuation. Claim cleanup
+            // in the same critical section as the replacement and join outside it.
+            if (previous is not null) await StopDetachedMountAsync(previous).ConfigureAwait(false);
             using var startup = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, mount.Stop.Token);
             var initial = await RefreshAsync(mount, startup.Token).ConfigureAwait(false);
             using var flow = ExecutionContext.IsFlowSuppressed() ? default : ExecutionContext.SuppressFlow();
@@ -99,15 +122,7 @@ public sealed partial class JsonRpcBridgeDispatcher
         }
         catch
         {
-            lock (_localCatalog)
-            {
-                if (_disposed == 0)
-                {
-                    _publishedCatalog = null;
-                    _mount = null;
-                    mount.Stop.Dispose();
-                }
-            }
+            RetireMount(mount);
             throw;
         }
         finally { mount.Started.TrySetResult(); }
@@ -129,11 +144,13 @@ public sealed partial class JsonRpcBridgeDispatcher
         while (true)
         {
             token.ThrowIfCancellationRequested();
-            var changed = mount.Client.SchemaCatalogChanged;
+            if (mount.Session is { IsActive: false })
+                throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The upstream session has closed.");
+            var changed = mount.Changed;
             var next = await ReadCatalogAsync(mount, changed, token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
             if (changed.IsCompleted) continue;
-            _publishedCatalog = next;
+            mount.Published = next;
             return next;
         }
     }
@@ -141,17 +158,22 @@ public sealed partial class JsonRpcBridgeDispatcher
     private async Task<Catalog> ReadCatalogAsync(Mount mount, Task changed, CancellationToken token)
     {
         var client = mount.Client;
-        var connection = client.CaptureSchemaConnection();
-        var entries = await client.ListSchemasAsync(connection, token).ConfigureAwait(false);
-        _publishedCatalog?.RestrictTo(entries);
-        var next = new Catalog(_localCatalog, changed, client, connection);
+        var session = mount.Session;
+        var connection = client?.CaptureSchemaConnection();
+        var entries = session is not null
+            ? await session.ListSchemasAsync(token).ConfigureAwait(false)
+            : await client!.ListSchemasAsync(connection!, token).ConfigureAwait(false);
+        mount.Published?.RestrictTo(entries);
+        var next = new Catalog(_localCatalog, changed, client, connection, session);
         var codec = new PayloadCodec(_options.MaxJsonPayloadBytes);
         var remaining = 16 * 1024 * 1024;
         foreach (var entry in entries)
         {
             if (changed.IsCompleted) break;
             if (!mount.Allows(entry.ContractName)) continue;
-            var document = await client.GetSchemaAsync(connection, entry.ContractId, token).ConfigureAwait(false);
+            var document = session is not null
+                ? await session.GetSchemaAsync(entry.ContractId, token).ConfigureAwait(false)
+                : await client!.GetSchemaAsync(connection!, entry.ContractId, token).ConfigureAwait(false);
             if (document.Entry != entry)
                 throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "Backend schema identity changed.");
             remaining -= document.Utf8Json.Length;
@@ -160,16 +182,24 @@ public sealed partial class JsonRpcBridgeDispatcher
             if (!ValidSegment(schema.ContractName) || !entry.ContractName.Split('.').All(ValidSegment) ||
                 schema.Methods.Any(static method => !ValidSegment(method.Name)))
                 throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "Invalid backend route name.");
-            var channel = SchemaChannelProjection.Create(client, entry, schema, out var descriptors);
+            if (entry.AssemblyHash != schema.AssemblyHash)
+                throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "Backend schema owner changed.");
+            SchemaChannelProjection.RequireBindings(schema);
+            var descriptors = SchemaChannelProjection.Project(entry, schema);
+            var channel = session is not null
+                ? session.CreateSchemaChannel(entry, Array.AsReadOnly(descriptors))
+                : client!.CreateSchemaChannel(entry.ContractName, entry.ContractId, entry.AssemblyHash, descriptors);
             var methods = descriptors.ToDictionary(static item => item.Invocation.MethodId);
             Register(next, entry.ContractName, schema, document.Utf8Json.ToArray(),
-                method => Forward(channel, codec, methods[method.MethodId].Invocation), forwarded: true, entry: entry);
+                method => Forward(channel, codec, methods[method.MethodId].Invocation, schema, method.ResponseTypeIndex),
+                forwarded: true, entry: entry);
         }
         return next;
     }
 
     private async Task WatchAsync(Mount mount, Task changed)
     {
+        await mount.Started.Task.ConfigureAwait(false);
         var token = mount.Stop.Token;
         try
         {
@@ -187,6 +217,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                     }
                     catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException)
                     {
+                        if (mount.Session is { IsActive: false }) return;
                         // Fail closed on policy or validation failure. Registry churn and
                         // control-slot contention may be retried with the same pinned owners.
                         if (error is not SharpLinkException
@@ -194,8 +225,8 @@ public sealed partial class JsonRpcBridgeDispatcher
                                 Code: SharpLinkErrorCode.ResourceExhausted or
                             SharpLinkErrorCode.Unavailable or SharpLinkErrorCode.NotFound
                             })
-                            _publishedCatalog = null;
-                        var retry = mount.Client.SchemaCatalogChanged;
+                            mount.Published = null;
+                        var retry = mount.Changed;
                         try { await retry.WaitAsync(TimeSpan.FromMilliseconds(delay), token).ConfigureAwait(false); }
                         catch (TimeoutException) { }
                         delay = Math.Min(delay * 2, 30_000);
@@ -204,18 +235,44 @@ public sealed partial class JsonRpcBridgeDispatcher
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        finally { RetireMount(mount); }
+    }
+
+    // Exactly one owner detaches a mount. A stopped or replaced watcher cannot
+    // unpublish its successor or dispose a token source still being cancelled.
+    private void RetireMount(Mount mount)
+    {
+        lock (_localCatalog)
+        {
+            if (!ReferenceEquals(_mount, mount)) return;
+            _mount = null;
+        }
+        mount.Stop.Dispose();
     }
 
     private async ValueTask StopMountAsync()
     {
         Mount? mount;
-        lock (_localCatalog) mount = _mount;
-        if (mount is null) return;
-        await mount.Stop.CancelAsync().ConfigureAwait(false);
-        await mount.Started.Task.ConfigureAwait(false);
-        await mount.Worker.ConfigureAwait(false);
-        _publishedCatalog = null;
-        _mount = null;
-        mount.Stop.Dispose();
+        lock (_localCatalog)
+        {
+            mount = _mount;
+            _mount = null;
+        }
+        if (mount is not null) await StopDetachedMountAsync(mount).ConfigureAwait(false);
+    }
+
+    private static async ValueTask StopDetachedMountAsync(Mount mount)
+    {
+        try
+        {
+            await Task.WhenAll(mount.Stop.CancelAsync(), JoinAsync()).ConfigureAwait(false);
+        }
+        finally { mount.Stop.Dispose(); }
+
+        async Task JoinAsync()
+        {
+            await mount.Started.Task.ConfigureAwait(false);
+            await mount.Worker.ConfigureAwait(false);
+        }
     }
 }

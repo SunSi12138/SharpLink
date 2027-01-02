@@ -8,7 +8,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     [Arguments("shared-memory")]
     public Task NStudyLateApplicationApprovalCannotUndoTwoPublishedGenerations(string transport)
         => WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
-            VerifyNStudyLateApprovalAcrossGenerationsAsync);
+            VerifyNStudyLateApprovalAcrossGenerationsAsync, configureClient: ConfigureNStudyClientClock);
 
     private static async Task VerifyNStudyLateApprovalAcrossGenerationsAsync(
         NStudyCoordinationFixture fixture, NStudyTrace trace, CancellationToken ct)
@@ -20,6 +20,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var participant = new SharpLinkVersionParticipant(
             server.GetVersionPeers().Single(), SharpLinkVersionInitiator.Server);
         var approvals = session.RuntimeContext.VersionApprovals;
+        var clock = NStudyTimerClock(session);
         var initialBinds = session.ContractBindOperationForDiagnostics;
         var entered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
         var answer = new TaskCompletionSource<SharpLinkVersionDecision>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -44,6 +45,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var staleReplace = server.ReplaceAssemblyCoordinatedAsync(oldAssembly, newAssembly, a1.Contract,
                 [participant], TimeSpan.FromSeconds(5), Approve, ct).AsTask();
             var oldApprovalToken = await entered.Task.WaitAsync(ct);
+            await AdvanceNStudyTimerAsync(clock, NStudyApprovalWindow, ct, () =>
+                !oldApprovalToken.IsCancellationRequested && !staleJoin.IsCompleted && !staleReplace.IsCompleted &&
+                !callbackExited.Task.IsCompleted && approvals.ActiveCount == 1);
             var abandoned = await staleJoin.WaitAsync(ct);
             var refusal = await staleReplace.WaitAsync(ct);
             await WaitForNStudyAsync(() => oldApprovalToken.IsCancellationRequested, ct);
