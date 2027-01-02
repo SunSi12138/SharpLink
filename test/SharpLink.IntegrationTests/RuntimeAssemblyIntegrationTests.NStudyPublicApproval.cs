@@ -32,7 +32,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         string transport, bool approvalOnClient, bool waitForTimeout)
         => WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
             (fixture, trace, ct) =>
-                VerifyPublicApprovalFailureAsync(fixture, trace, approvalOnClient, waitForTimeout, ct));
+                VerifyPublicApprovalFailureAsync(fixture, trace, approvalOnClient, waitForTimeout, ct),
+            configureClient: waitForTimeout && approvalOnClient ? ConfigureNStudyClientClock : null,
+            configureServer: waitForTimeout && !approvalOnClient ? ConfigureNStudyServerClock : null);
 
     private static async Task VerifyPublicApprovalFailureAsync(
         NStudyCoordinationFixture fixture, NStudyTrace trace, bool approvalOnClient, bool waitForTimeout,
@@ -47,7 +49,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var contract = publicClient.GetLocalContract(contracts.ContractAssembly, a.Contract);
         var published = publicServer.GetLocalVersionInventory();
         var binds = session.ContractBindOperationForDiagnostics;
-        var approvals = (approvalOnClient ? session : serverConnection.Session).RuntimeContext.VersionApprovals;
+        var endpoint = approvalOnClient ? session : serverConnection.Session;
+        var approvals = endpoint.RuntimeContext.VersionApprovals;
+        var clock = waitForTimeout ? NStudyTimerClock(endpoint) : null;
         var entered = new TaskCompletionSource<(SharpLinkVersionChange Change, CancellationToken Token)>(
             TaskCreationOptions.RunContinuationsAsynchronously);
         var finishCheck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -84,6 +88,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 "the application is checking the expected Session while unrelated business continues");
             if (!waitForTimeout)
                 finishCheck.TrySetResult();
+            else
+                await AdvanceNStudyTimerAsync(clock, NStudyApprovalWindow, ct);
 
             await Task.WhenAll(joining, replacing).WaitAsync(ct);
             await exited.Task.WaitAsync(ct);

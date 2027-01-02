@@ -8,7 +8,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     [Arguments("shared-memory")]
     public Task NStudyUnpairedServerOfferDeclinesBeforeCandidateAndKeepsOldRoutes(string transport)
         => WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
-            VerifyNStudyServerOfferAsync);
+            VerifyNStudyServerOfferAsync, configureClient: ConfigureNStudyClientClock);
 
     private static async Task VerifyNStudyServerOfferAsync(
         NStudyCoordinationFixture fixture, NStudyTrace trace, CancellationToken ct)
@@ -17,6 +17,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var (client, session, connection, a1, b1, receiver, b) = peer;
         var a = receiver.Service;
         var priorBind = session.ContractBindOperationForDiagnostics;
+        var clock = NStudyTimerClock(session);
         var decisions = 0;
         Ensure(session.SupportsVersionOfferAdmission && connection.Session.SupportsVersionOfferAdmission,
             "actual peers negotiate the optional offer entry");
@@ -58,6 +59,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 await WaitForNStudyAsync(() => session.VersionOfferPendingForDiagnostics, ct);
                 Ensure(!pending.IsCompleted && await b.TouchAsync(2, ct) == 102,
                     "the actual receive loop can dispatch B during a bounded offer rendezvous");
+                await AdvanceNStudyTimerAsync(clock, NStudyEnrollmentWindow, ct);
             }
             var denied = await pending.WaitAsync(TimeSpan.FromSeconds(3), ct);
             Ensure(!denied.Replacement.Succeeded && denied.DeclineReason == reason && denied.Change is not null &&
@@ -97,8 +99,17 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     [Arguments("tcp")]
     [Arguments("shared-memory")]
     public Task NStudyPrimaryOfferRefusalDoesNotAbandonEnrolledFollower(string transport)
-        => WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: true,
-            VerifyNStudyOfferCohortAsync);
+    {
+        var firstClient = true;
+        return WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: true,
+            VerifyNStudyOfferCohortAsync, configureClient: builder =>
+            {
+                // The enrolled follower keeps its own ordinary control deadline.
+                if (firstClient)
+                    ConfigureNStudyClientClock(builder);
+                firstClient = false;
+            });
+    }
 
     private static async Task VerifyNStudyOfferCohortAsync(
         NStudyCoordinationFixture fixture, NStudyTrace trace, CancellationToken ct)
@@ -107,10 +118,18 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var follower = followerOrNull ?? throw new InvalidOperationException("Expected a second real peer.");
         static ValueTask<bool> Approve(VersionCoordinationChange _, CancellationToken __) => ValueTask.FromResult(true);
         var followers = follower.Client.NegotiateVersionReplacementAsync(WireVersionInitiator.Server, Approve, ct);
-        var replaced = await server.StageVersionReplacementOnSessionsAsync([
+        var clock = NStudyTimerClock(lead.Session);
+        var replacing = server.StageVersionReplacementOnSessionsAsync([
             new(lead.ServerConnection, WireVersionInitiator.Server, Approve),
             new(follower.ServerConnection, WireVersionInitiator.Server, Approve)
         ], oldAssembly, newAssembly, lead.A.Contract, TimeSpan.FromSeconds(15), ct);
+        if (clock is not null)
+        {
+            await WaitForNStudyAsync(() => lead.Session.VersionOfferPendingForDiagnostics, ct);
+            Ensure(!replacing.IsCompleted, "the primary offer is awaiting enrollment");
+            await AdvanceNStudyTimerAsync(clock, NStudyEnrollmentWindow, ct);
+        }
+        var replaced = await replacing;
         Ensure(await followers.WaitAsync(ct) is null && !replaced.Replacement.Succeeded &&
                replaced.Peers.Count == 2 && replaced.Peers[0].DeclineReason == WireVersionDeclineReason.ApprovalRequired &&
                replaced.Peers[1].DeclineReason == WireVersionDeclineReason.CandidateChanged &&
