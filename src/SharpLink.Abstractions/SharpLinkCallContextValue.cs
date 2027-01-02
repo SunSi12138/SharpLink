@@ -50,15 +50,22 @@ public readonly struct SharpLinkCallContextValue
             .Write(_generation, trailers, metadata);
     }
 
-    /// <summary>Only the remaining lifetime, for an explicitly nested outgoing RPC.</summary>
+    /// <summary>The remaining lifetime and local scope restriction for an explicitly nested RPC.</summary>
     public SharpLinkParentDeadline ParentDeadline => new(Deadline, Clock);
 
     internal RpcDeadline Deadline { get; }
     internal TimeProvider? Clock { get; }
 }
 
-/// <summary>An optional local parent deadline. It never carries identity, metadata or a cancellation token.</summary>
-/// <remarks>Pass <see cref="SharpLinkCallContextValue.ParentDeadline"/> to a child RPC. The default is independent.</remarks>
+/// <summary>An optional local limit on a child RPC's lifetime and eligible peer sessions.</summary>
+/// <remarks>
+/// Pass <see cref="SharpLinkCallContextValue.ParentDeadline"/> to share the remaining budget.
+/// A session-bound deadline can be reused on its original session or within the same authenticated
+/// subject, tenant and scope set. A mismatched scope can fail with <c>AuthorizationDenied</c>
+/// and expired credentials with <c>AuthenticationExpired</c>. These checks are local. The child
+/// still needs its own authorization and receives no parent credentials, metadata or cancellation token.
+/// The default value imposes no parent limit.
+/// </remarks>
 public readonly struct SharpLinkParentDeadline
 {
     internal SharpLinkParentDeadline(RpcDeadline deadline, TimeProvider? clock)
