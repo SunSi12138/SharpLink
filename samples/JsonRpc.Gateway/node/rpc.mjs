@@ -1,4 +1,4 @@
-import { JsonEncodingError, stringifyJson } from './json.mjs';
+import { JsonEncodingError, streamItemBytes, stringifyJson } from './json.mjs';
 
 // Inject a JSON transport with send(message) and async receive().
 export class RpcError extends Error {
@@ -45,7 +45,7 @@ class Stream {
     this.cancelling = false;
     // Reject bad finite inputs before sending the opening request.
     for (const slot of this.slots) {
-      for (const item of this.input(slot, 0)) this.checkSize(item);
+      for (const item of this.input(slot, 0)) this.checkUpload(item);
     }
   }
 
@@ -67,8 +67,12 @@ class Stream {
     this.client.notify('$/stream/' + event, { call: this.call, ...fields });
   }
 
-  checkSize(item) {
-    if (Buffer.byteLength(stringifyJson(item)) > this.client.limits.maxItemBytes) {
+  checkUpload(item) {
+    this.checkSize(Buffer.byteLength(stringifyJson(item)));
+  }
+
+  checkSize(size) {
+    if (size > this.client.limits.maxItemBytes) {
       throw new Error('Stream item exceeds negotiated size');
     }
   }
@@ -80,7 +84,7 @@ class Stream {
     const values = this.input(slot, seq);
     if (seq < values.length) {
       const data = values[seq];
-      this.checkSize(data); // The caller may have mutated a later item while waiting for credit.
+      this.checkUpload(data); // The caller may have mutated a later item while waiting for credit.
       yield ['item', { slot, seq, data }];
       this.positions.set(slot, ++seq);
     }
@@ -125,7 +129,7 @@ class Stream {
     if (slot !== '$out' || !this.output || this.closed) throw new Error('Unexpected stream slot');
     if (method === '$/stream/item') {
       if (!this.credit || params.seq !== this.received) throw new Error('Unexpected stream credit or sequence');
-      this.checkSize(params.data);
+      this.checkSize(streamItemBytes(params));
       this.queue.push(params.data);
       this.received++;
       this.credit = false;

@@ -28,9 +28,11 @@ const total = await peer.upload('IMath.Sum', {}, { y: [22], x: [12, 8] });
 
 Python 提前结束迭代时请显式调用 `close()`，或使用 [contextlib.closing](python/stdio.py)。Node.js 使用 [for await 循环中的 break](node/stdio.mjs)。如果原请求还没有终态，两个模块都会发送一次取消，读到原请求 ID 的结果或错误才释放调用。最后一项和取消相遇时，网关可能已经选定成功。此时仍要核对输入槽已关闭、输出 `complete` 和最终项数。取消后收到的信用不会重新启动上传。
 
-### Python 单项字节数
+### 单项字节数
 
-WebSocket 和两种 stdio 读取器按收到的 `params.data` 原始 JSON 值计算 UTF-8 字节数，保留值内的空格和转义。180 个 `true` 组成的紧凑数组占 901 字节，协商上限为 1024 字节时可以接收。上传同一列表时，样例编码器在逗号后加空格，实际需要 1080 字节，因此在开流前拒绝。每次获取信用后还会复查即将发送的项。网关另行检查二进制大小。
+Node.js 的 [parseJson](node/json.mjs) 和 Python 的 [decode_message](python/rpc.py) 都按收到的原始 JSON 值核对大小。例如，字符串中的转义形式可能比解码后的内容长。自定义 Node.js 传输若直接传入普通对象，客户端只能按示例发送器的编码估算接收大小。
+
+WebSocket 和两种 stdio 读取器按收到的 `params.data` 原始 JSON 值计算 UTF-8 字节数，保留值内的空格和转义。180 个 `true` 组成的紧凑数组占 901 字节，协商上限为 1024 字节时可以接收。用 Python 上传同一列表时，样例编码器在逗号后加空格，实际需要 1080 字节，因此在开流前拒绝。每次获取信用后还会复查即将发送的项。网关另行检查二进制大小。
 
 自定义 Python 传输可在接收时把完整消息的 UTF-8 字节交给 `rpc.decode_message`。只返回普通字典时，客户端只能按紧凑 JSON 估算接收大小。若发送编码与默认 `json.dumps` 不同，请像 [stdio](python/stdio.py) 一样提供 `encode_json(value)`，返回实际发送的 UTF-8 字节。
 
