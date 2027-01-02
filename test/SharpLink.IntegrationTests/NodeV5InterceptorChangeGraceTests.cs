@@ -151,4 +151,52 @@ public sealed partial class NodeV5Tests
         await retired!.WaitAsync(ct);
         Check(entered == 0 && retired.RemainingCalls == 0, "A late budget entered the retired chain.");
     }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task InterceptorGraceCountsAnUploadOnceUntilItsLastOwnerReturns(bool duplex)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using var caller = new CancellationTokenSource();
+        using var resume = new ManualResetEventSlim();
+        var ct = guard.Token;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var source = new MessageSourceProbe(step =>
+        {
+            if (step != "move") return;
+            entered.TrySetResult();
+            resume.Wait(ct);
+        }, throwOnDispose: false);
+        var pipe = "n5-chain-upload-" + Guid.NewGuid().ToString("N");
+        await using var server = SharpLinkNode.CreateBuilder().ListenPipe("api", pipe).AllowAnonymous("api").Build();
+        await using var service = await server.CreateServiceAsync<INodeV5Counter>(new Counter(0), Expose.On("api"), ct);
+        await using var client = SharpLinkNode.CreateBuilder().DialPipe("dial", pipe).AllowAnonymous("dial").Build();
+        await client.ReplaceInterceptorsAsync([
+            SharpLinkInterceptorRegistration.RequestMessages<int>(static (item, _) => item + 1)
+        ], outbound: true);
+        await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
+        var proxy = (await client.OpenSessionAsync("dial", ct)).GetProxy<INodeV5Counter>();
+        await using var reader = duplex ? proxy.Map(source, caller.Token).GetAsyncEnumerator(caller.Token) : null;
+        Task call = reader == null ? proxy.Sum(source, new Counter(0).Count(0, ct), caller.Token).AsTask()
+            : reader.MoveNextAsync().AsTask();
+        ChangeReceipt receipt;
+        try
+        {
+            await entered.Task.WaitAsync(ct);
+            using var registration = source.Token.Register(() => cancelled.TrySetResult());
+            receipt = await client.ReplaceInterceptorsAsync([], outbound: true);
+            CheckInterceptorStream(receipt);
+            Check(!await receipt.Retirement.DrainAsync(TimeSpan.Zero, ct), "Grace released a blocked upload.");
+            await ExpectAsync<SharpLinkException>(() => call.WaitAsync(ct), e => e.Code == SharpLinkErrorCode.Unavailable);
+            await cancelled.Task.WaitAsync(ct);
+            CheckInterceptorStream(receipt);
+            Check(!caller.IsCancellationRequested && source.Disposals == 0, "Cancellation escaped the old pipeline.");
+        }
+        finally { resume.Set(); }
+        await receipt.Retirement.WaitAsync(ct);
+        CheckSingleRelease(receipt);
+        Check(source.Disposals == 1 && source.Reads == 0, "A late upload read Current or skipped disposal.");
+    }
 }
