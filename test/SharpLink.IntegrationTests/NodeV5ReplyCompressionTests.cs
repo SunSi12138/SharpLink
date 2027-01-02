@@ -177,4 +177,53 @@ public sealed partial class NodeV5Tests
             "A terminal leaked input or decoded after abandonment.");
         peer.Abort();
     }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task RemoteCancelDuringDecodePreservesSuccessfulCompressedReply(bool upload)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        using var release = new ManualResetEventSlim();
+        var decoder = new PausedUnaryDecoder(release, ct);
+        var incoming = new Pipe();
+        var outgoing = new Pipe();
+        await using var remote = new DrainPipe(outgoing, incoming);
+        await using var node = SharpLinkNode.CreateBuilder()
+            .ConfigureRuntime(b => b.Configure(o => o.Compression.Providers.Add(decoder)))
+            .Dial("wire", () => new DrainPipeFactory(new DrainPipe(incoming, outgoing))).AllowAnonymous("wire").Build();
+        var wire = new WirePeer(remote, ct);
+        await using var peer = await OpenCompressedWireAsync(node, wire, ct);
+        var proxy = peer.GetProxy<IObservedRead>();
+        var pending = upload ? proxy.Skip(AsyncEnumerable.Empty<int>(), ct).AsTask() : proxy.Read([], ct).AsTask();
+        await wire.GrantAsync(0, 1, node.ResolveContract(typeof(IObservedRead)).Contract, 0x1000001);
+        await wire.ReadAsync(4, 0, 1);
+        if (upload)
+        {
+            await wire.WriteAsync(9, 0, 1, [1, 0]);
+            (await wire.ReadAsync(8, 0, 1)).End([1, 0]);
+        }
+
+        var encoded = new ArrayBufferWriter<byte>();
+        Check(decoder.TryCompress(new ReadOnlySequence<byte>(I32(42)), encoded, 12, ct), "Expected two runs.");
+        var held = new NodeCompressionSnapshot(1, encoded.WrittenCount, sizeof(int), 0, 0, 0);
+        try
+        {
+            await wire.WriteAsync(5, 0, 1, [.. new byte[8], 1, .. I32(sizeof(int)), .. encoded.WrittenSpan]);
+            var token = await decoder.Started.Task.WaitAsync(ct);
+            Check(node.CompressionSnapshot == held, "The running decoder did not hold both byte reservations.");
+            await wire.WriteAsync(6, 0, 1, []);
+            // The Pong confirms that the reader passed Cancel while the provider was still blocked.
+            await wire.WriteAsync(14, 1, 1, [42]);
+            (await wire.ReadAsync(15, 1, 1)).End([42]);
+            Check(!token.IsCancellationRequested && !pending.IsCompleted && node.CompressionSnapshot == held,
+                "A late remote Cancel interrupted the accepted response or released its buffers.");
+        }
+        finally { release.Set(); }
+
+        Check(await pending.WaitAsync(ct) == 42, "The accepted response did not survive a late remote Cancel.");
+        Check(peer.IsActive && node.CompressionSnapshot == default, "Decode leaked capacity or closed the session.");
+        peer.Abort();
+    }
 }
