@@ -1,5 +1,6 @@
 """Single-reader JSON-RPC client for an injected blocking JSON transport."""
 import json
+import math
 from collections import deque
 from collections.abc import Sequence
 from itertools import count
@@ -55,6 +56,20 @@ def decode_message(payload):
     message["params"] = _ItemParams(params)
     message["params"].item_bytes = len(text[start:end].encode("utf-8"))
     return message
+
+
+def _check_finite(item):
+    # json.loads accepts NaN and can overflow a numeric token to infinity.
+    # Check only the selected values, without converting arbitrary integers to float.
+    pending = [item]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, float) and not math.isfinite(value):
+            raise ValueError("Non-finite number in stream item")
 
 
 def _message(method, params):
@@ -190,11 +205,15 @@ class Stream(Pending):
         if method == "$/stream/item":
             if not self.credit or params["seq"] != self.received:
                 raise ValueError("Unexpected stream credit or sequence")
-            # Injected transports returning plain dicts have no original token.
-            size = params.item_bytes if isinstance(params, _ItemParams) else len(
-                json.dumps(params["data"], separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8"))
-            self.check_size(size)
-            self.queue.append(params["data"])
+            item = params["data"]
+            if isinstance(params, _ItemParams):
+                self.check_size(params.item_bytes)
+                _check_finite(item)
+            else:
+                # Injected transports returning plain dicts have no original token.
+                text = json.dumps(item, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+                self.check_size(len(text.encode("utf-8")))
+            self.queue.append(item)
             self.received += 1
             self.credit = False
         elif method == "$/stream/complete" and params == dict(call=self.call, slot=slot, count=self.received):
