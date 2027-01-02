@@ -1,0 +1,104 @@
+namespace SharpLink.IntegrationTests;
+
+public sealed partial class NodeV5Tests
+{
+    [Test, NotInParallel]
+    [Arguments("import", "stop")]
+    [Arguments("import", "writer")]
+    [Arguments("import", "cancel")]
+    [Arguments("dispose", "stop")]
+    [Arguments("dispose", "writer")]
+    public async Task ModuleChangesPreserveTheWithdrawnProxyCall(string operation, string interruption)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = timeout.Token;
+        using var caller = new CancellationTokenSource();
+        using var load = new ModuleLoadContext();
+        var contracts = load.LoadFixture("AotContracts");
+        var contract = contracts.GetType("SharpLink.AotContracts.ISecondAotService", true)!;
+        var multiply = contract.GetMethod("MultiplyAsync")!;
+        Task<int> Call(object proxy, int value) => ((ValueTask<int>)multiply.Invoke(proxy, [value])!).AsTask();
+
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var node = SharpLinkNode.CreateBuilder().UseGeneratedManifests([]).Build();
+        // The generated proxy pins its exact dynamic graph before invoking the
+        // outbound interceptor. Keep that invocation alive even through stop.
+        var policy = await node.ReplaceInterceptorsAsync([SharpLinkInterceptorRegistration.Around<int, int>(
+            (value, _, _) =>
+            {
+                if (value != 21) return new(value * 2);
+                entered.SetResult();
+                return new(resume.Task);
+            })], outbound: true, cancellationToken: ct);
+        await node.StartAsync(ct);
+        await using var original = await node.ImportModuleAsync(contracts, ct);
+        var old = original.Assets!;
+        var peer = node.Peers.GetEndpoint("test");
+        var proxy = ModuleProxy(peer, contract);
+        var call = Call(proxy, 21);
+        RpcModule? imported = null, other = null;
+        ModuleAssets? current = null;
+        Task? disposing = null;
+        try
+        {
+            if (await Task.WhenAny(entered.Task, call).WaitAsync(ct) == call) await call;
+            Check(entered.Task.IsCompletedSuccessfully && !call.IsCompleted, "The old proxy never held its call.");
+            CheckModuleGraph(old, 1, operations: 1);
+            await original.DisposeAsync();
+            CheckProxyWithdrawn(node, contract);
+            CheckModuleGraph(old, 0, operations: 1);
+            if (operation == "import")
+            {
+                imported = await node.ImportModuleAsync(contracts, caller.Token);
+                Check(imported.Assets != old && imported.ReferenceCount == 1, "Reimport revived the old graph.");
+            }
+
+            if (interruption == "writer") other = await node.ImportModuleAsync(contracts, ct);
+            else if (interruption == "cancel") caller.Cancel();
+            else
+            {
+                await node.StopAsync(TimeSpan.Zero, ct);
+                await ExpectAsync<SharpLinkException>(() => call.WaitAsync(ct),
+                    e => e.Code == SharpLinkErrorCode.Unavailable);
+                disposing = node.DisposeAsync().AsTask();
+                Check(!disposing.IsCompleted, "Node disposal escaped the detached interceptor.");
+            }
+
+            await original.DisposeAsync();
+            var live = new[] { imported, other }.OfType<RpcModule>().ToArray();
+            Check(ModuleImports(node).Count == live.Length && ModuleImports(node).SetEquals(live) &&
+                ModuleDirectory(node).Count == 0 && ReferenceEquals(ModuleHistory(node).Single(), policy) &&
+                node.InterceptorRevisionStamp == policy.RevisionStamp, "Module change altered unrelated publications.");
+            if (live.Length != 0)
+            {
+                current = live[0].Assets!;
+                Check(current != old && live.All(m => m.Assets == current && m.ReferenceCount == live.Length),
+                    "Imports redirected or lost the current owner.");
+                CheckModuleGraph(current, live.Length);
+            }
+            if (disposing == null)
+            {
+                await ExpectAsync<SharpLinkException>(() => Call(proxy, 3), e => e.Code == SharpLinkErrorCode.RouteRetired);
+                Check(await Call(ModuleProxy(peer, contract), 3).WaitAsync(ct) == 6 && !call.IsCompleted,
+                    "A new proxy lost its graph or released the old call.");
+            }
+            Check(original.ReferenceCount == 0 && original.Usage.UnloadBlocker == RpcChangeCode.InUse,
+                "Withdrawal lost the physical holder.");
+            CheckModuleGraph(old, 0, operations: 1);
+        }
+        finally { resume.TrySetResult(42); }
+
+        if (disposing == null)
+        {
+            Check(await call.WaitAsync(ct) == 42, "The original proxy lost its result.");
+            CheckModuleGraph(old, 0);
+            CheckModuleGraph(current!, imported != null && other != null ? 2 : 1);
+        }
+        await (disposing ?? node.DisposeAsync().AsTask()).WaitAsync(ct);
+        CheckModuleGraph(old, 0);
+        if (current != null) CheckModuleGraph(current, 0);
+        Check(ModuleImports(node).Count == 0 && original.Usage == default &&
+            imported?.Assets == null && other?.Assets == null, "Node shutdown leaked a module.");
+    }
+}
