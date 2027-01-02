@@ -1,12 +1,48 @@
 namespace SharpLink;
 
-// Timer delivery is not a timestamp. A retryable call may have no physical
-// timer when the original caller cancels. Sample the monotonic clocks once
-// at cancellation, without arming a timer or changing a parent's projection.
+// An unsent attempt can fail before it even has a timer. A retryable
+// rejection opens a window spanning the stop listeners, physical cleanup
+// and backoff, all charged to the one original deadline.
 internal sealed class RetryDeadline(RpcDeadline deadline, TimeProvider clock)
 {
+    private volatile bool _deciding;
+    private volatile DeadlineCancellation? _timer;
+
+    internal void Begin(DeadlineCancellation? timer)
+    {
+        _timer = timer;
+        _deciding = true;
+    }
+
+    internal void End()
+    {
+        _deciding = false;
+        _timer = null;
+    }
+
+    // A provider may itself cancel a call, including from a clock read
+    // holding a transport or circuit lock. Never reenter that provider to
+    // arbitrate an already observed cancellation.
+    [ThreadStatic] private static bool _sampling;
+
+    internal readonly ref struct ClockRead
+    {
+        private readonly bool _previous;
+        public ClockRead()
+        {
+            _previous = _sampling;
+            _sampling = true;
+        }
+        public void Dispose() => _sampling = _previous;
+    }
+
     internal bool Expired()
     {
+        if (!_deciding) return false;
+        var timer = _timer;
+        if (timer?.TimedOut == true) return true;
+        if (_sampling) return false;
+        using var reading = new ClockRead();
         try
         {
             var limit = deadline;
@@ -23,8 +59,8 @@ internal sealed class RetryDeadline(RpcDeadline deadline, TimeProvider clock)
         }
         catch (Exception)
         {
-            // A failed sample cannot prove expiry or prevent cancellation.
-            return false;
+            // Failed samples cannot erase a deadline that actually fired.
+            return timer?.TimedOut == true;
         }
     }
 }

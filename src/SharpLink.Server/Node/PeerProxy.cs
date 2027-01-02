@@ -174,8 +174,10 @@ public sealed partial class PeerSession
             _writer.SendRequest(new(PeerOp.Request, _origin, 0, payload, tail), call.Token, deadline, routes, call, call.Receipt);
             return call;
         }
-        catch
+        catch (Exception failure)
         {
+            if (failure is SharpLinkException { Code: SharpLinkErrorCode.ResourceExhausted or SharpLinkErrorCode.Unavailable })
+                request.Budget?.Retry?.Begin(call.Cancellation);
             if (output == null) request.Interceptor?.ForgetAttempt(call);
             Interlocked.Decrement(ref _pendingCalls);
             // OpenCall failed before the caller could use FinishAsync. Keep
@@ -473,6 +475,7 @@ public sealed partial class PeerSession
                     if (ReferenceEquals(error, failure)) throw;
                     throw failure;
                 }
+                request.Budget?.Retry?.Begin(call?.Cancellation);
                 if (failure is RpcDeliveryException { OutcomeUnknown: true } lost) uncertain = lost;
             }
             finally
@@ -502,6 +505,7 @@ public sealed partial class PeerSession
             CheckRetryBudget(request, ref deadline, session._node.Clock, delay, token);
             await WaitForRetryAsync(delay, deadline, session._node.Clock, request.Budget, token).ConfigureAwait(false);
             CheckRetryBudget(request, ref deadline, session._node.Clock, TimeSpan.Zero, token);
+            request.Budget?.Retry?.End();
             if (pinned && !routes.CanSubmit)
             {
                 // A reverse retry stays on this grant. Its refusal followed
@@ -518,6 +522,7 @@ public sealed partial class PeerSession
         TimeSpan delay, CancellationToken token)
     {
         request.CheckCancellation(token);
+        using var reading = new RetryDeadline.ClockRead();
         if (deadline.Source is ForeignParentDeadline parent) parent.Refresh(ref deadline, clock, out _);
         var remaining = deadline.GetRemaining(clock);
         request.CheckCancellation(token);
@@ -530,6 +535,7 @@ public sealed partial class PeerSession
         DeadlineCancellation? budget, CancellationToken token)
     {
         using var observer = new DeadlineCancellation(Timeout.InfiniteTimeSpan, clock, token);
+        budget?.Retry?.Begin(observer);
         observer.ArmOutbound(ref deadline, clock);
         if (!observer.IsSignalled)
         {
@@ -550,7 +556,10 @@ public sealed partial class PeerSession
             finally { DeadlineCancellation.DisposeTimer(timer); }
         }
 
-        // No private observer token may escape to the logical caller.
+        // The timer can run during cancellation after its timestamp was
+        // sampled. Preserve an earlier caller even when the waiter resumed late.
+        if (budget?.Retry != null && budget.CallerCancellation.IsCancellationRequested)
+            throw new OperationCanceledException(token);
         if (observer.TimedOut) throw Deadline();
         observer.CallerCancellation.ThrowIfCancellationRequested();
     }

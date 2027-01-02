@@ -18,7 +18,7 @@ internal sealed class DeadlineCancellation : IDisposable
     private IDisposable? _timer;
     private readonly CancellationTokenRegistration _callerRegistration, _closedRegistration;
     private readonly CancellationToken _caller;
-    private readonly RetryDeadline? _retry;
+    internal readonly RetryDeadline? Retry;
     private readonly OutputConsumer? _consumer;
 
     // Only an output with two distinct, cancellable tokens needs a second
@@ -60,7 +60,7 @@ internal sealed class DeadlineCancellation : IDisposable
         CancellationToken consumer = default, RetryDeadline? retry = null)
     {
         _caller = caller;
-        _retry = retry;
+        Retry = retry;
         _observer = observer;
         // Interceptors can register a blocking callback after WaitAsync has
         // started. Keep that waiter's token private to the framework.
@@ -170,8 +170,8 @@ internal sealed class DeadlineCancellation : IDisposable
     internal void SignalDeadline() => Signal(Deadline);
     internal void SignalCaller()
     {
-        if (IsSignalled) return;
-        Signal(_retry?.Expired() == true ? Deadline : Caller);
+        if (Volatile.Read(ref _state) is not (0 or Finished)) return;
+        Signal(Retry?.Expired() == true ? Deadline : Caller);
     }
     internal void Stop() => Signal(Stopped);
 

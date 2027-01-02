@@ -17,6 +17,7 @@ internal sealed class TargetDialCircuit(NodeTargetOptions options, TimeProvider 
             lock (_gate)
             {
                 if (_failures < options.DialFailureThreshold) return _generation;
+                using var reading = new RetryDeadline.ClockRead();
                 var remaining = options.CircuitOpenDuration - clock.GetElapsedTime(_openedAt);
                 if (remaining > TimeSpan.Zero) wait = Task.Delay(remaining, clock, token);
                 else if (_probe == null)
@@ -41,6 +42,7 @@ internal sealed class TargetDialCircuit(NodeTargetOptions options, TimeProvider 
             if (success == true) _failures = 0;
             else if (success == false && (_probe != null || ++_failures >= options.DialFailureThreshold))
             {
+                using var reading = new RetryDeadline.ClockRead();
                 _openedAt = clock.GetTimestamp();
                 ++_generation;
             }

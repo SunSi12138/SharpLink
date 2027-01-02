@@ -109,6 +109,7 @@ public sealed partial class SharpLinkNode
     // may have happened much earlier, before the writer acquired its transport turn.
     internal bool CanSubmit(RpcTarget target, BoundRoutes[] cohort, PeerSession selected, IRequestSubmission? submission)
     {
+        using var reading = new RetryDeadline.ClockRead();
         var now = Clock.GetUtcNow();
         lock (_gate)
         {
