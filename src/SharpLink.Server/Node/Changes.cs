@@ -219,9 +219,12 @@ public sealed class Retirement
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(gracePeriod, TimeSpan.Zero);
         cancellationToken.ThrowIfCancellationRequested();
+        // A custom clock can throw while creating the observer's timer.
+        // Registration failure does not mean that the grace period elapsed.
+        var observation = WhenReleased.WaitAsync(gracePeriod, _clock, cancellationToken);
         try
         {
-            await WhenReleased.WaitAsync(gracePeriod, _clock, cancellationToken).ConfigureAwait(false);
+            await observation.ConfigureAwait(false);
             return true;
         }
         catch (TimeoutException)

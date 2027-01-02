@@ -479,7 +479,10 @@ public sealed partial class SharpLinkNode
                 // keep the generation selected for this attempt.
                 selected = generation;
                 resamples = 0;
-                try { await wait.WaitAsync(delay, Clock, token).ConfigureAwait(false); }
+                // Keep timer creation outside the timeout handler. A failed
+                // clock must release the queue entry, not start a new window.
+                var wake = wait.WaitAsync(delay, Clock, token);
+                try { await wake.ConfigureAwait(false); }
                 catch (TimeoutException) { /* A rate window opened. Recheck all quotas and identity. */ }
             }
         }
