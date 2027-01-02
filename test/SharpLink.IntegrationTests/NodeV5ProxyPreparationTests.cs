@@ -73,10 +73,10 @@ public sealed partial class NodeV5Tests
         await Reject(() => peer.CreateProxy<INodeV5Counter>(new() { WaitForReconnect = true }));
         await Reject(() => peer.CreateProxy<INodeV5Counter>(new() { BalancePreparedEndpoints = true }));
         await Reject(() => peer.CreateProxy<INodeV5Counter>(new()
-            { BalancePreparedEndpoints = true, AutoPrepareNewConnections = true }));
+        { BalancePreparedEndpoints = true, AutoPrepareNewConnections = true }));
         await Reject(() => endpoint.CreateProxy<INodeV5Counter>(new() { AutoPrepareNewConnections = true }));
         await Reject(() => endpoint.CreateProxy<INodeV5Counter>(new()
-            { RequireExplicitPreparation = true, WaitForReconnect = true }));
+        { RequireExplicitPreparation = true, WaitForReconnect = true }));
 
         // Default construction on either target also leaves the wire idle until first use.
         _ = peer.GetProxy<INodeV5Counter>();
