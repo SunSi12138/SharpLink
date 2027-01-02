@@ -243,7 +243,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             // Only now select the caller's already-original 2s local deadline. A normal
             // client Cancel emitted afterwards cannot have caused the prior receiver phase.
             if (!callerCancel) clientClock.Advance(TimeSpan.FromTicks(20_000_000));
-            try { await call.WaitAsync(TerminalBudget()); }
+            var callerBudget = TerminalBudget();
+            try { await call.WaitAsync(callerBudget); }
             catch (Exception error) { terminal = error; }
             Ensure(callerCancel ? terminal is OperationCanceledException : terminal is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded },
                 $"caller local deadline must finish before user gate release, actual {terminal}");
@@ -327,10 +328,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         catch (Exception error)
         {
             primaryFailure = error;
-            if (serverClock is not null)
-                harness.PendingTimerWork = Task.WhenAll(
-                    terminal is null or TimeoutException ? call ?? Task.CompletedTask : Task.CompletedTask,
-                    warmup ?? Task.CompletedTask, retirement ?? Task.CompletedTask, unregister ?? Task.CompletedTask);
+            harness.PendingTimerWork = Task.WhenAll(
+                terminal is null or TimeoutException ? call ?? Task.CompletedTask : Task.CompletedTask,
+                warmup ?? Task.CompletedTask, retirement ?? Task.CompletedTask, unregister ?? Task.CompletedTask);
             throw;
         }
         finally
@@ -352,7 +352,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 observations.Add(Snapshot("released-user-gates"));
                 if (removal is null)
                 {
-                    var cleanup = serverClock is null || retirement is null
+                    var cleanup = retirement is null
                         ? harness.Server.UnregisterAssemblyAsync(plugin.ServiceAssembly, TimeSpan.FromSeconds(2))
                         : new ValueTask<SharpLinkAssemblyUnregisterResult>(retirement);
                     observations.Add(new { phase = "cleanup-service", result = await AwaitTimerUnregisterAsync(cleanup, serverClock) });
@@ -366,8 +366,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                     observations.Add(new { phase = "cleanup-server-contract", result });
                 }
                 var clientRemoval = await AwaitTimerUnregisterAsync(
-                    harness.Client.UnregisterAssemblyAsync(plugin.ContractAssembly, TimeSpan.FromSeconds(2)),
-                    serverClock is null ? null : clientClock);
+                    harness.Client.UnregisterAssemblyAsync(plugin.ContractAssembly, TimeSpan.FromSeconds(2)), clientClock);
                 observations.Add(new { phase = "cleanup-client-contract", result = clientRemoval });
                 observations.Add(Snapshot("contract-codecs-cleaned"));
             }

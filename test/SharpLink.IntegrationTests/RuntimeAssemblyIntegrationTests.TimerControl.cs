@@ -25,7 +25,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     // Only failed cleanup may move a paused clock. Even if advancing it releases
     // the operation, the original wall-clock watchdog must still fail the test.
     private static async Task AwaitTimerCleanupAsync(
-        Task operation, ManualTimeProvider? clock, string phase, int watchdogSeconds = 5)
+        Task operation, ManualTimeProvider? clock, string phase, int watchdogSeconds = 5,
+        ManualTimeProvider? otherClock = null)
     {
         if (operation.IsCompletedSuccessfully)
             return;
@@ -40,8 +41,11 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var timeout = new TimeoutException($"{phase} exceeded its {watchdogSeconds}s cleanup watchdog.", error);
             try
             {
+                var recovery = TimeSpan.FromSeconds(watchdogSeconds);
                 if (!operation.IsCompleted)
-                    clock?.Advance(TimeSpan.FromSeconds(watchdogSeconds));
+                    clock?.Advance(recovery);
+                if (!operation.IsCompleted && !ReferenceEquals(otherClock, clock))
+                    otherClock?.Advance(recovery);
                 await operation.WaitAsync(TimeSpan.FromSeconds(2));
             }
             catch (Exception cleanupError)

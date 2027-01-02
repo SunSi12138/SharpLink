@@ -417,7 +417,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             SharpLink.UnitTests.Runtime.ManualTimeProvider? serverClock,
             SharpLink.UnitTests.Runtime.ManualTimeProvider? clientClock = null)
         {
-            if (serverClock is null)
+            // The output tests keep the caller paused even during the system receiver replay.
+            if (serverClock is null && clientClock is null)
             {
                 await using var harness = this;
                 await exercise();
@@ -438,12 +439,19 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 await AwaitTimerCleanupAsync(Server.StopAsync(TimeSpan.FromSeconds(2)).AsTask(),
                     serverClock, "Server stop", watchdogSeconds: 9);
             }
+            // Only the held-tail Stop case can expect this exact terminal failure.
+            // Never match a nested failure inside a watchdog or cleanup aggregate.
+            catch (SharpLinkException error) when (error.Message == _expectedServerStopFailure) { }
             catch (Exception error) { failures.Add(error); }
             try { await FinishShutdownAsync(); }
             catch (Exception error) { failures.Add(error); }
             if (PendingTimerWork is { } pending)
             {
-                try { await AwaitTimerCleanupAsync(pending, serverClock, "Interrupted test operations"); }
+                try
+                {
+                    await AwaitTimerCleanupAsync(pending, serverClock, "Interrupted test operations",
+                        otherClock: clientClock);
+                }
                 catch (Exception error)
                 {
                     failures.Add(error);
