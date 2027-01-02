@@ -79,6 +79,9 @@ internal sealed partial class ContractSource
                 result = new($"{map}<string, {value.Display(type.ElementNullable)}>", $"{map}<string, {value.Clr}>", true);
                 break;
             case K.Array:
+                // The SDK always describes SharpPack byte sequences as Bytes, including List<byte>.
+                Require(schema.Types[type.ElementTypeIndex].Kind != K.UInt8,
+                    "A SharpPack byte sequence requires the Bytes layout.", $"types[{index}].kind");
                 var item = Packed(type.ElementTypeIndex);
                 var name = item.Display(type.ElementNullable);
                 const string list = "global::System.Collections.Generic.List";
