@@ -177,6 +177,11 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
     private int _bytes, _burst, _next, _pending;
     internal int ResidentBytes { get { lock (_gate) return _bytes; } }
     private bool _closed;
+    private Exception? _interruptedBatch;
+
+    // Only the session takes this cause, after joining RunAsync. Neither
+    // cancellation while idle nor a failure before selection dirties the pipe.
+    internal Exception? TakeInterruptedBatch() => Interlocked.Exchange(ref _interruptedBatch, null);
 
     private int Limit(int lane) => limits.SendBytes - (lane == 0 ? 0 :
         limits.ControlReserve + (lane == 1 ? 0 : limits.ResponseReserve));
@@ -626,13 +631,17 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                 }
                 catch (Exception error)
                 {
+                    failure = error;
+                    // Earlier entries may already be buffered, even if the
+                    // next entry fails validation before we start the flush.
+                    if (count != 0) _interruptedBatch = error;
+
                     // The entry under validation never reached the pipe.
                     if (current != null)
                     {
                         Release(1, current.Size, failed: true);
                         current.Fail(new RpcDeliveryException(false, error));
                     }
-                    failure = error;
                     throw;
                 }
                 finally

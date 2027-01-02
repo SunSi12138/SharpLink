@@ -207,7 +207,16 @@ public sealed partial class PeerSession : IPeerSession
             }
             foreach (var call in outgoing) call.Fail(call.Disconnected());
             foreach (var call in incoming) call.Fail(Unavailable());
-            try { await _transport.DisposeAsync().ConfigureAwait(false); }
+            try
+            {
+                // Both loops have exited. Normal stream completion could resend
+                // bytes from a partially delivered or cancelled physical batch.
+                if (_writer.TakeInterruptedBatch() is { } failure &&
+                    _transport is IQuiescentPumpFaultDisposal output)
+                    await output.DisposeAfterPumpFaultAsync(failure).ConfigureAwait(false);
+                else
+                    await _transport.DisposeAsync().ConfigureAwait(false);
+            }
             finally
             {
                 try
