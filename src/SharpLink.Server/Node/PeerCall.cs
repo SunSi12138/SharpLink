@@ -478,6 +478,7 @@ public sealed partial class PeerSession
     private void AcceptCall(PeerFrame frame)
     {
         bool reserved = false;
+        long started = 0;
         (long Contract, long Generation, RpcMethodDescriptor Method) target = default;
         SharpLinkNode.CompressedInput? compressed = null;
         ReadOnlyMemory<byte> body = frame.Tail == null ? frame.Body : frame.Tail.Bytes;
@@ -509,6 +510,7 @@ public sealed partial class PeerSession
                 if (!Routes.TryGetValue(route, out target))
                     throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The route was retired.");
             EnsureBusinessAllowed(target.Contract);
+            started = NodeTelemetry.Routed();
             reserved = true;
             if (Interlocked.Add(ref _buffered, body.Length) > _node.Limits.ReceiveBytes)
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Request buffer capacity exhausted.");
@@ -530,9 +532,10 @@ public sealed partial class PeerSession
         }
         catch (Exception error)
         {
+            if (reserved) NodeTelemetry.Scope.RejectInbound(target.Method.Kind, TransportRole, started, error, RpcFailureStage.Decode);
             compressed?.Dispose();
             if (reserved) Interlocked.Add(ref _buffered, -body.Length);
-            _ = RejectBeforeDispatchAsync(frame.Id, error, method: reserved ? target.Method : null);
+            _ = RejectBeforeDispatchAsync(frame.Id, error);
         }
     }
 
@@ -559,8 +562,10 @@ public sealed partial class PeerSession
         {
             if (!call.Token.IsCancellationRequested)
             {
+                NodeTelemetry.Scope.RejectInbound(call.Method.Kind, TransportRole, request.Timing?.Started ?? 0,
+                    error, RpcFailureStage.Admission);
                 request.Compressed?.Dispose();
-                return new(RejectBeforeDispatchAsync(call.Id, error, request.Input, request.Bytes, call.Method));
+                return new(RejectBeforeDispatchAsync(call.Id, error, request.Input, request.Bytes));
             }
             // A Cancel, disconnect or inline timer tick already won. Preserve
             // the normal cancelled admission path, including OneWay semantics.
@@ -571,26 +576,11 @@ public sealed partial class PeerSession
         return ExecuteInboundAsync(call, request with { Pending = pending, Deadline = deadline }, dispatch);
     }
 
-    private async Task ReportRejectionAsync(RpcMethodDescriptor method, Exception error, RpcFailureStage stage)
-    {
-        // A listener can block or reenter the node. Publish on a worker, never
-        // under the reader's send lock, without delaying the rejection frame.
-        var started = System.Diagnostics.Stopwatch.GetTimestamp();
-        await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
-        var trace = NodeTelemetry.Begin(true, method, TransportRole, started: started);
-        trace?.Failure?.Stage(stage);
-        trace?.Complete(error);
-    }
-
-    private async Task RejectBeforeDispatchAsync(long id, Exception error, PeerPayload? input = null, int bytes = 0,
-        RpcMethodDescriptor? method = null)
+    private async Task RejectBeforeDispatchAsync(long id, Exception error, PeerPayload? input = null, int bytes = 0)
     {
         // The reader registers the rejection under _send. A deferred clock
         // failure already holds the call itself until this flush completes.
         using var pending = bytes == 0 ? BeginControl() : default;
-        var report = method is { } target && NodeTelemetry.CallsEnabled
-            ? ReportRejectionAsync(target, error, bytes == 0 ? RpcFailureStage.Decode : RpcFailureStage.Admission)
-            : null;
         try
         {
             if (bytes != 0) Interlocked.Add(ref _buffered, -bytes);
@@ -598,7 +588,6 @@ public sealed partial class PeerSession
             await _writer.SendError(Remote, id, error).ConfigureAwait(false);
         }
         catch (Exception) { Abort(); }
-        if (report != null) await report.ConfigureAwait(false);
     }
 
     private readonly record struct InboundInvocation(ValueTask<RpcServiceCall<object>> Pending,

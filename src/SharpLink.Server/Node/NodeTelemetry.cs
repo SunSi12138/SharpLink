@@ -27,13 +27,13 @@ public static class NodeTelemetry
         private string? _role;
         internal RpcFailureTrace? Failure { get; }
 
-        internal Scope(bool inbound, RpcMethodDescriptor method, PeerTransportRole? role, bool attempt, long started,
+        internal Scope(bool inbound, RpcMethodKind kind, PeerTransportRole? role, bool attempt, long started,
             RpcFailureTrace? shared)
         {
             _started = started != 0 ? started : Stopwatch.GetTimestamp();
             _attempt = attempt;
             _direction = inbound ? "inbound" : "outbound";
-            _kind = method.Kind switch
+            _kind = kind switch
             {
                 RpcMethodKind.Unary => nameof(RpcMethodKind.Unary),
                 RpcMethodKind.OneWay => nameof(RpcMethodKind.OneWay),
@@ -87,18 +87,49 @@ public static class NodeTelemetry
             var expired = budgetCancelled && interceptor?.TimedOut == true;
             var stopped = interceptor?.StoppedByOwner == true && (budgetCancelled || !_attempt &&
                 error is SharpLinkException { Code: SharpLinkErrorCode.Unavailable, FromPeerResult: false } and not RpcDeliveryException);
-            var result = abandoned ? "abandoned" : stopped ? "unavailable" : expired ? "deadline" : error switch
-            {
-                null => "ok",
-                OperationCanceledException or SharpLinkException { Code: SharpLinkErrorCode.Cancelled } => "cancelled",
-                SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded } => "deadline",
-                SharpLinkException { Code: SharpLinkErrorCode.ResourceExhausted } => "capacity",
-                SharpLinkException { Code: SharpLinkErrorCode.Unavailable } => "unavailable",
-                _ => "error"
-            };
+            var result = abandoned ? "abandoned" : stopped ? "unavailable" : expired ? "deadline" : Outcome(error);
             Publish(result, _attempt ? 0 : Stopwatch.GetTimestamp(), submitted,
                 error == null || Failure == null ? null : (progress ?? Failure).Capture(error, _attempt, caller, expired,
                     !_attempt && interceptor?.TimedOut == true, stopped));
+        }
+
+        private static string Outcome(Exception? error) => error switch
+        {
+            null => "ok",
+            OperationCanceledException or SharpLinkException { Code: SharpLinkErrorCode.Cancelled } => "cancelled",
+            SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded } => "deadline",
+            SharpLinkException { Code: SharpLinkErrorCode.ResourceExhausted } => "capacity",
+            SharpLinkException { Code: SharpLinkErrorCode.Unavailable } => "unavailable",
+            _ => "error"
+        };
+
+        // Neither the reader's control receipt nor a deferred dispatch should
+        // wait for diagnostics. Copy only bounded values, never a session,
+        // exception, application clock or ambient execution context.
+        internal static void RejectInbound(RpcMethodKind kind, PeerTransportRole role, long started, Exception error,
+            RpcFailureStage stage)
+        {
+            if (!CallsEnabled) return;
+            var ended = Stopwatch.GetTimestamp();
+            if (started == 0) started = ended;
+            var code = error switch
+            {
+                SharpLinkException sharp => sharp.Code,
+                OperationCanceledException => SharpLinkErrorCode.Cancelled,
+                _ => SharpLinkErrorCode.RemoteError
+            };
+            var deadline = code == SharpLinkErrorCode.DeadlineExceeded;
+            var failure = new RpcFailureTrace.Snapshot(code, (error as SharpLinkException)?.DetailCode ?? 0, stage,
+                deadline ? "deadline" : "framework", 1, true, deadline && stage != RpcFailureStage.Admission);
+            ThreadPool.UnsafeQueueUserWorkItem(static report =>
+            {
+                try
+                {
+                    var trace = new Scope(true, report.kind, report.role, false, report.started, null);
+                    trace.Publish(report.result, report.ended, false, trace.Failure == null ? null : report.failure);
+                }
+                catch (Exception) { /* Observer failures cannot interrupt the session. */ }
+            }, (kind, role, started, ended, result: Outcome(error), failure), preferLocal: false);
         }
 
         private void Publish(string result, long ended, bool submitted, RpcFailureTrace.Snapshot? failure)
@@ -134,12 +165,14 @@ public static class NodeTelemetry
         }
     }
 
-    internal static bool CallsEnabled => Calls.Enabled || Duration.Enabled || ActivitySource.HasListeners();
+    internal static long Routed() => Duration.Enabled ? Stopwatch.GetTimestamp() : 0;
+
+    private static bool CallsEnabled => Calls.Enabled || Duration.Enabled || ActivitySource.HasListeners();
 
     internal static Scope? Begin(bool inbound, RpcMethodDescriptor method, PeerTransportRole? role = null,
         bool attempt = false, long started = 0, RpcFailureTrace? shared = null)
         => (attempt ? Attempts.Enabled : Calls.Enabled || Duration.Enabled) || ActivitySource.HasListeners()
-            ? new(inbound, method, role, attempt, started, shared) : null;
+            ? new(inbound, method.Kind, role, attempt, started, shared) : null;
 
     // Capture both endpoints on the admission path. The synchronous fast
     // path can run on the sole session reader, so publish only on dispatch.
