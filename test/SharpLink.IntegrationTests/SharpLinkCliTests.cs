@@ -618,6 +618,18 @@ public sealed class SharpLinkCliTests
         Check(!await accepted.Task.WaitAsync(guard.Token));
     }
 
+    private sealed class ReplaceAfterList(RpcService<ICliCalculator> calculator, CancellationToken token) : StringWriter
+    {
+        public override async Task WriteLineAsync(string? value)
+        {
+            await base.WriteLineAsync(value);
+            // The selection is printed after list and before the first get.
+            // Replacing only the implementation keeps all schema identities unchanged.
+            if (value?.StartsWith("Contract ", StringComparison.Ordinal) == true)
+                await calculator.ReplaceServiceAsync(new CliCalculator(), cancellationToken: token);
+        }
+    }
+
     [Test]
     [Arguments(false)]
     [Arguments(true)]
@@ -683,6 +695,16 @@ public sealed class SharpLinkCliTests
                 Check(diagnostic.Contains($"Contract {id} owner {schema.AssemblyHash}", StringComparison.Ordinal));
                 Check(diagnostic.TrimEnd().EndsWith("Check assemblyHash.", StringComparison.Ordinal));
                 Check(!diagnostic.Contains("cli-test", StringComparison.Ordinal));
+                Check(await File.ReadAllTextAsync(path, guard.Token) == "original" && folder.GetFiles().Length == 1);
+
+                var firstId = json.RootElement.EnumerateArray()
+                    .First(e => e.GetProperty("assemblyHash").GetString() == schema.AssemblyHash.ToString())
+                    .GetProperty("contractId").GetString();
+                using var changed = new ReplaceAfterList(calculator, guard.Token);
+                exit = await CliProgram.RunAsync(["pull", endpoint, contract, "--assembly", "--verbose",
+                    "--output", path, "--force", .. auth], stdout, changed, guard.Token);
+                Check(exit == 2 && stdout.ToString().Length == 0);
+                Check(changed.ToString().TrimEnd().EndsWith($"Check catalogRevision. Contract {firstId}.", StringComparison.Ordinal));
                 Check(await File.ReadAllTextAsync(path, guard.Token) == "original" && folder.GetFiles().Length == 1);
             }
             finally { folder.Delete(recursive: true); }
