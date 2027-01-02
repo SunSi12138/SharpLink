@@ -55,7 +55,7 @@ public sealed partial class NodeV5Tests
                     await release.Task.WaitAsync(ct);
                     codec.SerializeSized(dto, writer, size, snapshot);
                     var decoded = runtime.Codecs.GetCodec<SnapshotParent>().Deserialize(new ReadOnlySequence<byte>(writer.WrittenMemory));
-                    Check(writer.WrittenCount == size && decoded.Text == dto.Text && decoded.Child.Text == dto.Child.Text,
+                    Check(writer.WrittenCount == size && decoded is { Text: "parent", Child.Text: "child" },
                         "The detached producer lost its captured DTO.");
                 }
                 finally
