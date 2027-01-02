@@ -498,12 +498,23 @@ public sealed partial class PeerSession
             trace?.Failure?.Stage(RpcFailureStage.Backoff);
             var delay = TimeSpan.FromMilliseconds(10 * number);
             if (deadline.Source is ForeignParentDeadline parent) parent.Refresh(ref deadline, session._node.Clock);
-            if (deadline.WouldExpireBeforeOrAt(delay, session._node.Clock)) throw Deadline();
+            // An attempt observer may have cancelled the caller with time
+            // still left. An unaffordable delay has not yet expired the call.
+            bool cannotWait = deadline.WouldExpireBeforeOrAt(delay, session._node.Clock);
             request.CheckCancellation(token);
+            if (cannotWait) throw Deadline();
             await WaitForRetryAsync(delay, deadline, session._node.Clock, request.Budget, token).ConfigureAwait(false);
             if (deadline.Source is ForeignParentDeadline resumed) resumed.Refresh(ref deadline, session._node.Clock);
             if (deadline.IsExpired(session._node.Clock)) throw Deadline();
-            if (pinned && !routes.CanSubmit) throw Unavailable();
+            if (pinned && !routes.CanSubmit)
+            {
+                // A reverse retry stays on this grant. Its refusal followed
+                // by withdrawal cannot settle a prior submitted attempt.
+                request.CheckCancellation(token);
+                if (uncertain == null) throw Unavailable();
+                trace?.Failure?.PreserveLost(uncertain);
+                throw uncertain;
+            }
         }
     }
 
