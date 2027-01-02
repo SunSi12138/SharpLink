@@ -47,4 +47,39 @@ public sealed partial class NodeV5Tests
         failure?.Throw();
         return result;
     }
+
+    // Keep the two API surfaces distinct, including the interval between
+    // returning the synchronous ValueTask and the caller reading its result.
+    private sealed class ChangeWrite<T>(bool useTry, Func<ValueTask<T>> direct,
+        Func<ValueTask<ChangeResult<T>>> attempt) where T : class
+    {
+        internal async Task<T> PublishAsync(Func<Task>? beforeRead = null)
+        {
+            if (useTry)
+            {
+                var pending = attempt();
+                if (beforeRead != null) await beforeRead();
+                var result = await pending;
+                Check(result.Succeeded && result.Value != null && result.Code == null, "Try lost a committed result.");
+                return result.Value!;
+            }
+            var committed = direct();
+            if (beforeRead != null) await beforeRead();
+            return await committed;
+        }
+
+        internal async Task RejectAsync(RpcChangeCode? code, CancellationToken token)
+        {
+            if (code == null)
+                await ExpectAsync<OperationCanceledException>(() => PublishAsync(), e => token.IsCancellationRequested && e.CancellationToken == token);
+            else if (!useTry)
+                await ExpectAsync<RpcChangeException>(() => direct().AsTask(), e => e.Code == code);
+            else
+            {
+                var result = await attempt();
+                Check(!result.Succeeded && result.Value == null && result.Code == code,
+                    $"Expected {code}, got {result.Code}.");
+            }
+        }
+    }
 }
