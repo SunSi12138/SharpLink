@@ -104,7 +104,7 @@ public sealed record ChangeReceipt(Guid OperationId, Guid PublisherEpoch, Guid R
     public RpcChangeRevision RevisionStamp => new(PublisherEpoch, RegistrationId, Revision);
 }
 
-internal sealed class DrainCounter
+internal sealed class DrainCounter(Lock? initialGate = null)
 {
     internal int Calls;
     internal int Streams;
@@ -113,7 +113,8 @@ internal sealed class DrainCounter
     // Admission and return already hold the node gate. Keep one inline slot
     // for serial calls and reuse a table only when calls overlap. The lease
     // itself stays the same size and no extra cancellation source is needed.
-    private Lock? _gate;
+    private Lock? _gate = initialGate;
+    private bool _cancelled;
     private object? _first;
     private DeadlineCancellation? _source;
     private Dictionary<object, DeadlineCancellation>? _others;
@@ -132,6 +133,26 @@ internal sealed class DrainCounter
         else _others?.Remove(lease);
     }
 
+    // An outbound call captures the pipeline before constructing its
+    // deadline. A grace expiry can win even before the first source exists.
+    internal void TrackBudget(DeadlineCancellation source)
+    {
+        lock (_gate!)
+        {
+            if (!_cancelled)
+            {
+                Track(_gate!, source, source);
+                return;
+            }
+        }
+        source.Stop();
+    }
+
+    internal void UntrackBudget(DeadlineCancellation source)
+    {
+        lock (_gate!) Untrack(source);
+    }
+
     // No new admissions can occur after retirement. Detach under the same
     // gate as return, then signal outside it so callbacks can reenter the node.
     internal void RequestCancellation()
@@ -141,6 +162,7 @@ internal sealed class DrainCounter
         Dictionary<object, DeadlineCancellation>? others;
         lock (gate)
         {
+            _cancelled = true;
             first = _source;
             others = _others;
             _first = null;
@@ -191,7 +213,7 @@ public sealed class Retirement
     public Task WaitAsync(CancellationToken cancellationToken = default) => WhenReleased.WaitAsync(cancellationToken);
 
     /// <summary>Waits for physical release during the grace period. At expiry, requests cooperative
-    /// cancellation of remaining service calls and returns false. A canceled observer never requests
+    /// cancellation of remaining calls and returns false. A canceled observer never requests
     /// cancellation. Uncooperative calls retain their leases until <see cref="WhenReleased"/> completes.</summary>
     public async Task<bool> DrainAsync(TimeSpan gracePeriod, CancellationToken cancellationToken = default)
     {

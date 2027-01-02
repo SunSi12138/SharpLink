@@ -20,6 +20,15 @@ internal sealed class DeadlineCancellation : IDisposable
     private readonly CancellationToken _caller;
     private readonly ICallCancellationObserver? _observer;
     private readonly CancellationTokenSource? _wait;
+    private NodePipeline? _pipeline;
+
+    // The call owns this source through setup. A token callback may outlive
+    // the interceptor that registered it and even the disposal of the call.
+    internal void HoldPipeline(NodePipeline pipeline)
+    {
+        pipeline.Retain();
+        _pipeline = pipeline;
+    }
 
     private readonly CancellationTokenSource _source = new();
     internal CancellationToken Token => _source.Token;
@@ -202,5 +211,7 @@ internal sealed class DeadlineCancellation : IDisposable
     {
         _wait?.Dispose();
         _source.Dispose();
+        _pipeline?.Release();
+        _pipeline = null;
     }
 }

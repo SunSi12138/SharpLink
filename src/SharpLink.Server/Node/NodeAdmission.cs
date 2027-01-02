@@ -646,10 +646,12 @@ public sealed partial class SharpLinkNode
         var lease = slot ?? new RpcServiceCall<T>(this);
         lease.Initialize(service, method, key.Subject, key.Tenant, sessionId, stream, _inbound.Enter(stream), sample);
         service.Drain.Track(_gate, lease, cancellation);
+        _inbound.TrackInbound(_gate, lease, cancellation);
         return lease;
     }
 
-    internal void Return(ServiceGeneration service, long methodId, string identity, string? tenant, string sessionId, bool stream, object lease)
+    internal void Return(ServiceGeneration service, long methodId, string identity, string? tenant, string sessionId,
+        bool stream, object lease, NodePipeline pipeline)
     {
         lock (_gate)
         {
@@ -679,6 +681,7 @@ public sealed partial class SharpLinkNode
                 if (_queued != 0 && _waitingByIdentity!.Get(key) != 0) (_idleIdentities ??= []).Add(key);
                 else if (_capacitySamples != 0 || _sampledPartitions != null) ReleasePartition(key);
             }
+            pipeline.LeaveInbound(lease, stream);
             service.Drain.Untrack(lease);
             service.Release(stream);
         }

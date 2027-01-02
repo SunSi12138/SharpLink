@@ -4,7 +4,7 @@ namespace SharpLink;
 
 internal sealed class NodePipeline(IEnumerable<SharpLinkInterceptorRegistration> registrations, bool outbound)
 {
-    private readonly DrainCounter _counter = new();
+    private readonly DrainCounter _counter = new(outbound ? new Lock() : null);
     private int _references = 1;
     internal readonly RpcGeneratedUnaryInterceptors? Chain = new SharpLinkInterceptorRegistry(
         registrations.Select(item => (item ?? throw new ArgumentException("Null interceptor.")).Stage).ToArray(),
@@ -12,7 +12,7 @@ internal sealed class NodePipeline(IEnumerable<SharpLinkInterceptorRegistration>
 
     internal NodePipeline Enter(bool streaming)
     {
-        Interlocked.Increment(ref _references);
+        Retain();
         Interlocked.Increment(ref _counter.Calls);
         if (streaming) Interlocked.Increment(ref _counter.Streams);
         return this;
@@ -25,15 +25,39 @@ internal sealed class NodePipeline(IEnumerable<SharpLinkInterceptorRegistration>
         Release();
     }
 
-    internal Retirement Retire()
+    internal void TrackInbound(Lock gate, object lease, DeadlineCancellation? source)
     {
-        Release();
-        return new([_counter]);
+        if (Chain != null) source?.HoldPipeline(this);
+        _counter.Track(gate, lease, source);
     }
 
-    private void Release()
+    internal void LeaveInbound(object lease, bool stream)
     {
-        if (Interlocked.Decrement(ref _references) == 0) _counter.Completion.TrySetResult();
+        _counter.Untrack(lease);
+        Leave(stream);
+    }
+
+    internal void TrackBudget(DeadlineCancellation source)
+    {
+        source.HoldPipeline(this);
+        _counter.TrackBudget(source);
+    }
+
+    internal void UntrackBudget(DeadlineCancellation source) => _counter.UntrackBudget(source);
+
+    internal Retirement Retire(TimeProvider? clock = null)
+    {
+        Release();
+        return new([_counter], clock);
+    }
+
+    internal void Retain() => Interlocked.Increment(ref _references);
+
+    internal void Release()
+    {
+        if (Interlocked.Decrement(ref _references) != 0) return;
+        _counter.Clear();
+        _counter.Completion.TrySetResult();
     }
 }
 
@@ -64,7 +88,7 @@ public sealed partial class SharpLinkNode
             var prior = outbound ? _outbound : _inbound;
             if (outbound) _outbound = candidate;
             else _inbound = candidate;
-            return new(RecordChange(_pipelineOwner, ++_pipelineRevision, prior.Retire()));
+            return new(RecordChange(_pipelineOwner, ++_pipelineRevision, prior.Retire(Clock)));
         }
     }
 
@@ -172,6 +196,7 @@ internal sealed partial class PeerChannel
 
             trace?.Failure?.Stage(RpcFailureStage.Interceptor);
             budget = new(deadline, Node.Clock, token, Node.InterceptorShutdown);
+            pipeline.TrackBudget(budget.Cancellation);
             return await InterceptScalarAsync(method, deadline, request, codec, response, streams, metadata,
                 pipeline, budget, trace).ConfigureAwait(false);
         }
@@ -271,6 +296,7 @@ internal sealed partial class PeerChannel
                 {
                     trace?.Failure?.Stage(RpcFailureStage.Interceptor);
                     budget = new(deadline, Node.Clock, token, Node.InterceptorShutdown);
+                    pipeline.TrackBudget(budget.Cancellation);
                     output = InterceptOutputAsync(method, deadline, request, codec, response, streams,
                         metadata, pipeline, trace, owner, budget);
                 }
@@ -563,6 +589,7 @@ internal sealed class InterceptorBudget : ICallCancellationObserver
         _pending = null;
         if (_deadline.Source is ForeignParentDeadline parent) parent.StopObserving();
         _stop.Dispose();
+        pipeline.UntrackBudget(_stop);
         pipeline.Leave(streaming);
     }
 }

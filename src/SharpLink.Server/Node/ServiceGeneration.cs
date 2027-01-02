@@ -323,8 +323,7 @@ internal sealed class RpcServiceCall<T>(SharpLinkNode node) : IAsyncDisposable
         }
         finally
         {
-            _pipeline.Leave(_stream);
-            node.Return(_service, _method.Descriptor.MethodId, _identity, _tenant, _session, _stream, this);
+            node.Return(_service, _method.Descriptor.MethodId, _identity, _tenant, _session, _stream, this, _pipeline);
             // A retired service, pipeline or method may own a collectible module.
             // Drop all generation references before waiting for the transport.
             _service = null!;
