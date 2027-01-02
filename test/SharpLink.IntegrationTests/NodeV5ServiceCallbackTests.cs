@@ -63,11 +63,22 @@ public sealed partial class NodeV5Tests
             retired = (await service.ReplaceServiceAsync(new Counter(2), cancellationToken: ct)).Retirement;
             Check(!await retired.DrainAsync(TimeSpan.Zero, ct), "Grace expiry released a live handler.");
             await ExpectAsync<SharpLinkException>(() => pending.WaitAsync(ct), e => e.Code == SharpLinkErrorCode.Cancelled);
-            while (server.AdmissionSnapshot.Active != 0) await Task.Delay(1, ct);
+            // A shared instance has no call-owned cleanup. A per-call owner
+            // must keep its permit through disposal, even after replacement.
+            if (lifetime != RpcLifetime.Call)
+                while (server.AdmissionSnapshot.Active != 0) await Task.Delay(1, ct);
             Check(retired.RemainingCalls == 1 && !retired.WhenReleased.IsCompleted && old.Released == 0,
-                "Returning admission released the instance under its running callback.");
+                "The instance was released under its running callback.");
             var next = await client.OpenSessionAsync("hub", ct);
-            Check(await next.GetProxy<INodeV5Counter>().Add(40, ct) == 42, "The callback held the only permit.");
+            var proxy = next.GetProxy<INodeV5Counter>();
+            if (lifetime == RpcLifetime.Call)
+            {
+                await ExpectAsync<SharpLinkException>(() => proxy.Add(40, ct).AsTask(),
+                    e => e.Code == SharpLinkErrorCode.ResourceExhausted &&
+                        e.DetailCode == SharpLinkErrorDetails.ResourceExhausted.AdmissionConcurrency);
+                Check(server.AdmissionSnapshot.Active == 1, "The pending call disposal lost its permit.");
+            }
+            else Check(await proxy.Add(40, ct) == 42, "The callback held the only permit.");
             await server.StopAsync(TimeSpan.Zero, ct);
             disposing = server.DisposeAsync().AsTask();
             Check(!retired.WhenReleased.IsCompleted && old.Released == 0 && !disposing.IsCompleted,
