@@ -1,0 +1,162 @@
+namespace SharpLink.IntegrationTests;
+
+public sealed partial class NodeV5Tests
+{
+    [Test, MatrixDataSource]
+    public async Task TargetCreationKeepsTheNameAndItsOriginalHandle(
+        [Matrix("before", "copy", "published", "immediate")] string phase,
+        [Matrix("stop", "writer", "cancel")] string race, [Matrix(false, true)] bool useTry)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = guard.Token;
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        await using var node = SharpLinkNode.CreateBuilder().Build();
+        await node.StartAsync(ct);
+        using var copy = new TargetCopyBarrier(node, phase == "copy", ct);
+        var write = new ChangeWrite<RpcTarget>(useTry,
+            () => node.CreateTargetAsync("owner", new(copy), caller.Token),
+            () => node.TryCreateTargetAsync("owner", new(copy), caller.Token));
+        Task stop = Task.CompletedTask;
+        RpcTarget? owner = null;
+        var published = phase is "published" or "immediate";
+
+        void Interrupt()
+        {
+            if (published) owner = node.GetTarget("owner");
+            else Check(!node.TryGetTarget("owner", out _), "Preparation already owned the target name.");
+            if (race == "cancel") caller.Cancel();
+            else if (race == "stop") stop = node.StopAsync(TimeSpan.Zero, ct);
+            else if (!published) owner = node.CreateTargetAsync("owner", new([]), ct).GetAwaiter().GetResult();
+            else
+            {
+                var duplicate = node.TryCreateTargetAsync("owner", new([]), ct).GetAwaiter().GetResult();
+                Check(!duplicate.Succeeded && duplicate.Value == null && duplicate.Code == RpcChangeCode.AlreadyExists,
+                    "The competing creator took the published name.");
+            }
+        }
+
+        if (published)
+        {
+            var created = await write.PublishAsync(phase == "published" ? () =>
+            {
+                Interrupt();
+                return Task.CompletedTask;
+            } : null);
+            if (phase == "immediate") Interrupt();
+            Check(ReferenceEquals(owner, created) && created.Name == "owner" && copy.Copies == 1,
+                "Creation delivered the wrong target handle.");
+        }
+        else
+        {
+            Task Reject() => write.RejectAsync(race switch
+            {
+                "stop" => RpcChangeCode.InvalidState,
+                "writer" => RpcChangeCode.AlreadyExists,
+                _ => null
+            }, caller.Token);
+            if (phase == "copy") await copy.InterruptAsync(Reject, Interrupt);
+            else
+            {
+                Interrupt();
+                await Reject();
+            }
+        }
+
+        await stop.WaitAsync(ct);
+        var active = node.TryGetTarget("owner", out var current);
+        Check(active == (owner != null && race != "stop") && (!active || current == owner),
+            "Target lookup disagrees with the winning creator.");
+        if (owner == null) return;
+        var original = new RpcChangeRevision(node.PublisherEpoch, owner.RegistrationId, 1);
+        Check(owner.RegistrationId != Guid.Empty && owner.RevisionStamp == (original with { Revision = active ? 1 : 2 }),
+            "Unexpected initial revision or removal.");
+        var withdrawal = await owner.RemoveAsync(owner.RevisionStamp, ct);
+        CheckTargetReceipt(node, withdrawal, original with { Revision = 2 });
+        await owner.DisposeAsync().AsTask().WaitAsync(ct);
+        Check(withdrawal.Retirement.ReferencesReleased && !node.TryGetTarget("owner", out _),
+            "Withdrawing the successful creator leaked a target.");
+    }
+
+    [Test, MatrixDataSource]
+    public async Task TargetWritersDiscardSupersededSnapshotsBeforePublication(
+        [Matrix("replaceStamp", "replaceNumber", "replaceImplicit", "refreshStamp", "refreshImplicit",
+            "removeStamp", "removeNumber", "removeImplicit")] string operation,
+        [Matrix("before", "prepared")] string phase, [Matrix("stop", "writer", "cancel")] string race,
+        [Matrix(false, true)] bool useTry)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = guard.Token;
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        await using var node = SharpLinkNode.CreateBuilder().Build();
+        await node.StartAsync(ct);
+        await using var target = await node.CreateTargetAsync("owner", new([]), ct);
+        var stamp = target.RevisionStamp;
+        var original = target.Current;
+        var publication = new TargetPublication(target, stamp, operation, useTry, caller.Token);
+        var before = phase == "before";
+        using var copy = new TargetCopyBarrier(node, !before, ct);
+        var write = publication.Write(new(copy), Timeout.InfiniteTimeSpan);
+        Task stop = Task.CompletedTask;
+        ChangeReceipt? winner = null;
+        RpcTarget? successor = null;
+        var withdraw = before && publication.Implicit && race == "writer";
+
+        void Interrupt()
+        {
+            Check(target.RevisionStamp == stamp && target.Current == original && node.GetTarget("owner") == target,
+                "The interrupted writer already changed the target.");
+            if (race == "cancel") caller.Cancel();
+            else if (race == "stop") stop = node.StopAsync(TimeSpan.Zero, ct);
+            else if (withdraw)
+            {
+                winner = target.RemoveAsync(stamp, ct).GetAwaiter().GetResult();
+                successor = node.CreateTargetAsync("owner", new([]), ct).GetAwaiter().GetResult();
+            }
+            else
+            {
+                var other = target.ReplaceAsync(new([]), Timeout.InfiniteTimeSpan, stamp, ct);
+                Check(other.IsCompletedSuccessfully, "An empty replacement needed asynchronous warm-up.");
+                winner = other.GetAwaiter().GetResult();
+            }
+        }
+
+        Task Reject() => write.RejectAsync(race == "cancel" ? null : RpcChangeCode.Conflict, caller.Token);
+        if (before)
+        {
+            Interrupt();
+            // An implicit removal started after a withdrawal joins its receipt.
+            if (publication.Removes && publication.Implicit && race != "cancel")
+            {
+                var joined = await write.PublishAsync();
+                Check(ReferenceEquals(joined, target.Removed), "Implicit removal lost the earlier withdrawal.");
+            }
+            else await Reject();
+        }
+        else if (publication.Removes) await AtNodeChangeGate(node, Reject, Interrupt).WaitAsync(ct);
+        else await copy.InterruptAsync(Reject, Interrupt);
+        await stop.WaitAsync(ct);
+
+        Check(copy.Copies == (!before && !publication.Removes ? 1 : 0) &&
+            publication.Resolutions == (!before && publication.Refreshes ? 1 : 0) && target.SourceRevision == -1,
+            "Preparation ran out of order or a lost resolution was published.");
+        var next = stamp with { Revision = 2 };
+        Check(target.RevisionStamp == (race == "cancel" ? stamp : next) &&
+            (original != target.Current) == (race == "writer" && !withdraw),
+            "A rejected change rewrote the target snapshot or revision.");
+        if (race == "stop") winner = await target.RemoveAsync(next, ct);
+        if (race != "cancel")
+        {
+            CheckTargetReceipt(node, winner!, next);
+            await winner!.Retirement.WaitAsync(ct);
+        }
+        if (withdraw)
+        {
+            await target.DisposeAsync().AsTask().WaitAsync(ct);
+            Check(successor != null && successor.RegistrationId != target.RegistrationId &&
+                successor.Revision == 1 && node.GetTarget("owner") == successor,
+                "The displaced writer affected a new owner of the name.");
+        }
+        else if (race == "stop") Check(!node.TryGetTarget("owner", out _), "A stopped target reappeared.");
+        else Check(node.GetTarget("owner") == target, "The original target disappeared.");
+    }
+}
