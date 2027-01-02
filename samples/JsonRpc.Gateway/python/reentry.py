@@ -1,5 +1,6 @@
 """Exercise the blocking client's nested reader with a fixed duplex frame order."""
 from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 from socket import socketpair
 from types import SimpleNamespace
 
@@ -160,7 +161,27 @@ def exercise_final_item():
         check(incoming, [])
 
 
+def exercise_idle_close():
+    from wire import Peer
+
+    def frame(body):
+        return bytes((0x81, len(body))) + body
+
+    notice = frame(b'{"jsonrpc":"2.0","method":"Client.Accepted"}')
+    ack = bytes((0x88, 2, 3, 232))
+    stream = BytesIO(notice + notice + ack)
+    check(Peer(None, stream).receive(closing=True), None)
+    check(stream.read(), b"")
+    duplicate = frame(b'{"jsonrpc":"2.0","id":1,"result":42}')
+    try:
+        Peer(None, BytesIO(duplicate + ack)).receive(closing=True)
+        raise AssertionError("Accepted a second result while closing")
+    except RuntimeError as error:
+        check(str(error), "Expected a notification or WebSocket close")
+
+
 if __name__ == "__main__":
+    exercise_idle_close()
     exercise_final_item()
     exercise_input_failure()
     exercise_mutation("item", lambda inputs: inputs.update(x=[1, OVERSIZED]), BufferError)

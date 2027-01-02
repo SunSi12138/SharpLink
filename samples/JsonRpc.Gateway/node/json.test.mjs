@@ -410,3 +410,41 @@ test('closing an idle WebSocket drains in-flight notifications before the close 
   assert.deepEqual(writes, [1, 8]);
   assert.equal(ws.buffer.length, 0);
 });
+
+test('a notification cannot take a callback permit or hide a cancellation', async () => {
+  const notice = { jsonrpc: '2.0', method: 'Client.Accepted' };
+  const cancel = { jsonrpc: '2.0', method: '$/cancelRequest', params: { id: ready.id } };
+  const incoming = [ready, notice, notice, cancel, response(1, 42), notice, response(2, 43)];
+  const sent = [];
+  const peer = new RpcClient({ send: message => sent.push(message), receive: async () => incoming.shift() }, 1);
+  let finish;
+  const wait = new Promise(resolve => { finish = resolve; });
+  let calls = 0;
+  let cancellation;
+  peer.on('Client.Ready', () => wait);
+  peer.on('Client.Accepted', async () => {
+    calls++;
+    if (calls === 1) await wait;
+    else throw new Error('Notification handler failed');
+  });
+  peer.on('$/cancelRequest', ({ id }) => {
+    cancellation = id;
+    finish(true);
+  });
+  assert.equal(await peer.call('IQuotes.TotalAsync', [6, 7]), 42);
+  assert.equal(cancellation, ready.id);
+  assert.equal(await peer.call('IQuotes.TotalAsync', [1, 43]), 43);
+  assert.equal(calls, 2);
+  assert.deepEqual(sent.filter(m => !m.method), [response(ready.id, true)]);
+  assert.deepEqual(peer.notifications, { active: 0, dropped: 1, failed: 1 });
+  assert.deepEqual(peer.cancellations, { active: 0, dropped: 0, failed: 0 });
+  assert.equal(peer.activeCallbacks, 0);
+  assert.equal(peer.pending.size, 0);
+});
+
+test('an idle WebSocket still rejects an unexpected result while closing', async () => {
+  const { ws } = closingSocket(response(1, 42), response(1, 42));
+  const peer = new RpcClient(ws);
+  assert.equal(await peer.call('IQuotes.TotalAsync', [6, 7]), 42);
+  await assert.rejects(ws.close(), /notification or WebSocket close/);
+});
