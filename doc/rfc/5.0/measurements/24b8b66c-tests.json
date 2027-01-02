@@ -1,0 +1,184 @@
+{
+  "commit": "24b8b66c2edfa77fa7ee9afef344fc124153ae77",
+  "testIndex": "2690d7f2bb641dea53abc88f6f7098bab064403367d2ac190406297e3223cda4",
+  "scope": "Linux x64 .NET 10.0.16 local, no CI run or attempt",
+  "suiteTotals": {
+    "SharpLink.UnitTests": 3553,
+    "SharpLink.Generator.Tests": 362,
+    "SharpLink.LoadTest.Tests": 77,
+    "SharpLink.StreamLoadTest.Tests": 23,
+    "SharpLink.IntegrationTests": 4821
+  },
+  "directlyReferenced": {
+    "total": 1017,
+    "sha256": "29458c764a541f5c7154ef2c23fe5e5a47f375464d937338df428ceb9376afb2"
+  },
+  "default": {
+    "total": 8836,
+    "sha256": "aaf72c20e351812fb756b048e73d950bb2a9fed52b8dea44209f485e18bb393b"
+  },
+  "byRFC": {
+    "501": {
+      "total": 29,
+      "sha256": "7abcc84fdaf3b42f2861339ffa8bca3eee6090e73c24fe089b70fa3efcabda35"
+    },
+    "502": {
+      "total": 20,
+      "sha256": "f2e3abf7e1e9838a9f0670d0fd971eabb0b65c67aff4082dfa7d8b76452dd44a"
+    },
+    "503": {
+      "total": 26,
+      "sha256": "955c9d4840617e8dc1f4d6cd85cac0fb2d7f2c13b5782140ecc94c8bd571945b"
+    },
+    "504": {
+      "total": 12,
+      "sha256": "847bd23613ca7a3eb65f1a204bdfcf10b00179682017b5b8e78377c71b9d3029"
+    },
+    "505": {
+      "total": 45,
+      "sha256": "80e1b9526580f652f9db1e5f5d9a1dd93f5604c89423da08df2555ef61872f71"
+    },
+    "506": {
+      "total": 45,
+      "sha256": "fa48a7c372bc7ac570f871c3d1a7d05e7f0a4299ad49f6738b29ad1dab4cc1b4"
+    },
+    "507": {
+      "total": 34,
+      "sha256": "be676238eaad5a54e3459da390036e4409218183d2bd094e9057b350a34895ba"
+    },
+    "508": {
+      "total": 26,
+      "sha256": "ab1551a818a5b743574923049ed6702e1fe1f72e5465656a83bdffa68520163b"
+    },
+    "509": {
+      "total": 167,
+      "sha256": "22e8481d1704f2f03406e3486a646543bc1139e4b47fbd42b2ceebd229a1f996"
+    },
+    "510": {
+      "total": 91,
+      "sha256": "507ccfff4fdf787d02c27168e4e18ddfc8fa2a4e980d612163505a23a9f0dba0"
+    },
+    "511": {
+      "total": 22,
+      "sha256": "b7ec96f7298f65189d942e64de0ce20a0cbd145aaf7d13b740f05d28af4d2b4c"
+    },
+    "512": {
+      "total": 94,
+      "sha256": "cf848977c99a803e65ae0727a44b0ad531092300cb731a5ee97c6aad9c213a8b"
+    },
+    "513": {
+      "total": 27,
+      "sha256": "9c8aa6b6dafbef01b0ac980e61e48e3b22f796ce1c0017a3c828fd8763356f21"
+    },
+    "514": {
+      "total": 78,
+      "sha256": "e4753fbd134e7650f9411a7da86de5d9b235cf3bad11dfd80389e0d201767a20"
+    },
+    "515": {
+      "total": 50,
+      "sha256": "36ff2c8792d87b7d13cb2356f28e04f5a29bfa13c0e542878d740ac811298673"
+    },
+    "516": {
+      "total": 38,
+      "sha256": "6376cf2ae0d5c92d26fca1bbd00523cfae04bc7e18e6043f9ffd2b3e9c9b473c"
+    },
+    "517": {
+      "total": 13,
+      "sha256": "4801726e9d8123cb56296acd35463281213d6391458c330a8c73cdf34c7915fc"
+    },
+    "518": {
+      "total": 13,
+      "sha256": "e792f35ab577cec468d8ee9cc8654f873d2bebbdbae70c0b26208d3511ce9129"
+    },
+    "519": {
+      "total": 13,
+      "sha256": "67b0ee092e08e777a885fa77cb1a013a7aa200bd1f96db59874660d79e48cc0d"
+    },
+    "520": {
+      "total": 7,
+      "sha256": "a784d0c029bba3dc7ed66816b19897b82661e25ffd17343ab6966b6dc1d3ccb5"
+    },
+    "521": {
+      "total": 20,
+      "sha256": "78c979eaeabb8d19038abe7a46a2b4d0f17b309ea4e714b135b35c838c81ff08"
+    },
+    "522": {
+      "total": 30,
+      "sha256": "5432ff4fd0aa7fae55c7c049e5c775183a94ab0026db4110c5831a3e9c48a724"
+    },
+    "523": {
+      "total": 46,
+      "sha256": "85867ff214a5be74cf0ac18ad508059f9ccfe4602e39ddaeb1e74840e14d4ff2"
+    },
+    "524": {
+      "total": 12,
+      "sha256": "98f204ef18ba43208b4b4381e992685522489a95109c389e8c70946bbf7afede"
+    },
+    "525": {
+      "total": 0,
+      "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+    },
+    "526": {
+      "total": 47,
+      "sha256": "814a45073b762b2ed4aba9c6f5e35df4df71fd94de3104ed7593a3a948f1e60b"
+    },
+    "527": {
+      "total": 0,
+      "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+    },
+    "528": {
+      "total": 22,
+      "sha256": "b23beffe33c117c2e0bad37ffbc91d29d6ba2fbcb0f46e7630c4a68a28ead97f"
+    },
+    "529": {
+      "total": 48,
+      "sha256": "2e964d91d9bc2e95bd973ec1dd1c1abb743e49ada2957aab89a4c6ffed877637"
+    },
+    "530": {
+      "total": 0,
+      "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+    }
+  },
+  "reports": {
+    "tunit/timer-control/SharpLink.IntegrationTests-linux-net10.0.tunit-report.json": "d32553ae0e03385d819057ad1a909369b957a974163121a3d9025f5094d27438",
+    "timer-local-controls/SharpLink.IntegrationTests-linux-net10.0.tunit-report.json": "ac659ecdce193dcc1d734f715e74e2537e56e1133d7e6715d9d9ee4cd4dc3b6a",
+    "tunit/IntegrationTests/SharpLink.IntegrationTests-linux-net10.0.tunit-report.json": "ee318ec1e1a6b50e5d6444e4172ddfafc04aa1b6d24e4f16b65263d39006961a",
+    "tunit/UnitTests/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "ce2ce54ecafa2bf5759c40f8e2ba76018e12632d251ab8c699c90feb4ad4e08b",
+    "tunit/Generator.Tests/SharpLink.Generator.Tests-linux-net10.0.tunit-report.json": "75315593e47c48d4974ae6eff16e424a381ce40e95ecc6ea73c5500bc3e22069",
+    "tunit/LoadTest.Tests/SharpLink.LoadTest.Tests-linux-net10.0.tunit-report.json": "54385dc6ee7ddd052ac6466c5f21b3b62c6255acd15b056a2c8462645f59fb8e",
+    "tunit/StreamLoadTest.Tests/SharpLink.StreamLoadTest.Tests-linux-net10.0.tunit-report.json": "c386cbb167a4f7f538c77750a7fcd4f2098f4d6d1ad0195e51918795dbfc8184",
+    "isolated/offset/performance/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "49b3f9d7130fe1ad11b690e3bf6501d554e4ae05347e570a196188714bb7ba9a",
+    "isolated/integration/CollectibleSnapshotPoolShouldReleaseBudgetWhileHostStaysAlive/SharpLink.IntegrationTests-linux-net10.0.tunit-report.json": "7cabcd1eeb56368f905fd1b4c7fcbf102da7f6846bc73ade1e64aced67b5f98d",
+    "isolated/integration/GeneratedDtoSnapshotPoolsReturnToIdleAndReleaseTheirOwners/SharpLink.IntegrationTests-linux-net10.0.tunit-report.json": "21dc29ae576a4eae207b5942b4fd2ad379b7d5084c58a3d24b73c87ebd16d479",
+    "isolated/codec/Asia-Tokyo-Utc-write/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "f282bcacb897f4083f163331aa1280d875e08078e43fde8d74e8fd6a90cf5c3c",
+    "isolated/codec/Etc-UTC-Utc-to-Etc-UTC/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "fd5ef6426b99ded2584062fb27507dd8cd1c0bb19775f5d9e7df3c34162e1494",
+    "isolated/codec/Etc-UTC-Local-write/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "749e539626bdd97d45079fa32eb877dfa164c3b72431cfff4730bd6e49c2ee33",
+    "isolated/codec/Etc-UTC-Unspecified-write/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "912be079a1086092e056647ff19da12819b9474b4fac9b52ff15f1f5cb5241ca",
+    "isolated/codec/Asia-Tokyo-Utc-to-Asia-Tokyo/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "d5009114c05e252cfb6d53ca3264f803259aaebfddf35cf91f7eb9b9a58eb758",
+    "isolated/codec/Asia-Tokyo-Local-to-Etc-UTC/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "b3011e310a1fe22dfc282cc44855a103143e0086db159871a9f9accf34e2a199",
+    "isolated/codec/Asia-Tokyo-Unspecified-to-Asia-Tokyo/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "4c8a247f6a680bc4ba27e154ae5e00af48955d067a0c1926a955d104c6e32719",
+    "isolated/codec/Asia-Tokyo-Utc-to-Etc-UTC/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "e2a7905f8cdbc3c3f7ec99c9767f7408c1c68988ff2ad09f8f5ef37efbef204b",
+    "isolated/codec/Etc-UTC-Utc-to-Asia-Tokyo/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "bd7446c5b2cfcd01c150acef04cb55e16292b8d2f5a5d99a51430dd0739361ef",
+    "isolated/codec/Etc-UTC-Unspecified-to-Etc-UTC/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "d9cbddc3b6768d5bee877c30b6ca6732cc61531dcda2e08e7b5e8e3f4710d7d4",
+    "isolated/codec/datetimeoffset-fragmentation/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "6e05e0d996f3e1279da27240e0676895840a0d8fe56a2dd65e26a7a7063363ad",
+    "isolated/codec/Etc-UTC-Local-to-Etc-UTC/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "873234a111e2bc79d2e2bb48fc5d8e0d0b09a3d6688d00cf0f8c10ece4f02a92",
+    "isolated/codec/Asia-Tokyo-Local-to-Asia-Tokyo/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "f0c9e696207f0d2542af536d149b834d0a5b1e5532bee3331b3d069b7e48620a",
+    "isolated/codec/Asia-Tokyo-Unspecified-to-Etc-UTC/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "d060c838e2f335d02c2e2307e54a159a2e49a4e3800cd6b39af65abccd44ff6f",
+    "isolated/codec/Etc-UTC-Unspecified-to-Asia-Tokyo/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "ee353dc3d55ee42a637ab7580a9c44c58c199198df43dc8cb0807d4135d9c3f5",
+    "isolated/codec/Etc-UTC-Utc-write/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "d57cdafe2d0df4b8265ee770c6ebc6bc7f932569c199d09273295743bcf106a9",
+    "isolated/codec/boundary-max-local-to-Asia-Tokyo/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "00b37ffefba787647c92a4164db2e4c337a043c4e66415203a287bbf4f7bf270",
+    "isolated/codec/Etc-UTC-Local-to-Asia-Tokyo/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "3918d8648dcde49049b036d979cc3ffe20a0c1648c1001d680f85a47d169770b",
+    "isolated/codec/Asia-Tokyo-Unspecified-write/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "d824c6b2984d3407c7215a7553cd500b41a458317218b9a7c923856bf1e3d023",
+    "isolated/codec/Asia-Tokyo-Local-write/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "e3f889193ccbae591675119bcc020dee8b78cbcf4d87e107991825cd6ed3adca",
+    "isolated/codec/boundary-max-local-write/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "54d351f3517761b11e3dfdd99fc66876b1855c2b3694dc4bbda62701daad3917",
+    "isolated/pending/deadline-response/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "8d157e910143983b93a042270356b3d8bd354cc460257c040981991370cf6c1c",
+    "isolated/pending/logger-control/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "1d87b25a074154c8d45b30e5512a90a1bb287f13700f8a4de97fafe3ef06f708",
+    "isolated/pending/metric-plus/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "73015f23118d342b53b97916da2277bdd40f99c11c25d2ff8b81d8f92d70542b",
+    "isolated/pending/metric-minus/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "c1c81cd925dc0f07d33c453d3d26c74de89a9b9ff6e56406080cfb81ff10926d",
+    "isolated/pending/deadline-disconnect/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "deb88c1ad3ea97f4bcad2d442417ec201c497ac9f96a370a835236ca71323e4a",
+    "isolated/pending/logger-throw/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "edb8a1f5c3ccb46485fe8f655ec93e0f80981d9b9eeb560b81fbfb8667a8ec5d",
+    "isolated/pending/metric-control/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "3338f4788fcc0e6824a3cb64f3e10bb4425d23400a182d915c201dc0f68636e1",
+    "isolated/pending/deadline-cancel/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "6afb5202034287581031085e8ed055e0c195d94ad33e24cdd3d9d3fcbb730359",
+    "isolated/pending/no-listener/SharpLink.UnitTests-linux-net10.0.tunit-report.json": "584001bad693118298dfbc26ee3f1bd7a49c1ba70d6e8cf5536bad84b836028b"
+  }
+}
