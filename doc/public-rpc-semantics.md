@@ -1,5 +1,68 @@
 # Public RPC semantics
 
+以下说明适用于 5.0 候选版的 `SharpLinkNode` 与 [协议 v4](protocol-v4.md)。调用示例见[调用、流式与取消](calls-and-streaming.md)。4.x 应用请查阅[旧版语义](#4x-公开语义)，两个版本的端点需分开部署。
+
+## 5.0 会话与代理
+
+先启动节点。需要独立会话用 `OpenSessionAsync`，复用活跃会话或共享拨号用 `ConnectAsync`。需要在端点发布会话前确认远端契约时，用构建器的 `RequireContract<T>(endpoint)`。业务代理用 `GetProxy<T>()`，需要预热或自定义选项时用 `CreateProxy<T>(options)`。
+
+| 代理来源 | 准备和断线后的行为 |
+| --- | --- |
+| `session.CreateProxy<T>()` | 固定这条物理会话。断线后重新取得会话和代理。固定代理不接受连接池或等待重连选项 |
+| `node.Peers.GetEndpoint(peerId, tenantId, requiredScope).CreateProxy<T>()` | 在符合条件的会话中准备，至少一条成功即可使用，后到的成功绑定可加入。新调用只在当前仍合格的已准备会话中选择 |
+| `target.CreateProxy<T>()`，其中 `target` 是 `RpcTarget` | 按该目标的就绪条件检查候选会话。已提交的尝试和已开始的流留在原会话 |
+
+默认按需绑定。并发等待者可共享一次绑定，每个等待者的取消令牌和截止时间独立生效。显式准备模式下，当活跃会话上缺少可用的准备结果时，调用返回 `NotPrepared`。逻辑目标可在自动绑定模式下启用 `WaitForReconnect`，只允许尚未提交过的调用在原预算内等待替代会话。
+
+## 一次调用的时间预算
+
+1. 代理调用时开始计时。所有调用形态都受 `NodeLimits.CallTimeout` 限制，默认 30 秒。方法指定的正超时和显式传入的 `call.ParentDeadline` 只能缩短期限。跨时钟传递剩余时长。之前单独执行的建连、握手和 `PrepareAsync` 各有自己的等待边界。
+2. 按需绑定、重选会话、排队、发送、等待响应、输入和输出流以及重试退避共享这个截止时间。输出流延迟到首次读取才启动，等待首次读取的时间已经计入预算。
+3. 发送器在提交请求前刷新剩余时长。此时已经过期或成功撤回的请求不会提交。接收节点在自己的单调时钟上按剩余时长和本地上限中较短者计时，等待服务准入也消耗这段时间。
+4. 调用方取消获胜时抛出 `OperationCanceledException`，框架超时获胜时抛出代码为 `DeadlineExceeded` 的 `SharpLinkException`。请求一旦提交，取消、超时或断线都不能证明远端没有执行。处理器应主动观察取消令牌。
+
+子调用需分别传入父期限和取消令牌。父期限可沿原会话使用，跨会话时要求主体、租户和权限集合相同，匿名来源仅限原会话。父期限不复制上游请求头或身份。参见[父期限适用范围测试](../test/SharpLink.IntegrationTests/NodeV5ParentScopeTests.cs)。
+
+## 单向调用和流何时结束
+
+- **单向调用**使用 `[Oneway]`。成功表示初始请求已在本地完成写入和刷新，有输入时还需完成本地生产。对端没有业务响应，应用无法据此判断远端是否准入、执行或提交。
+- **输入流**在初始请求写出后按接收方授予的额度生产。每路输入独立结束。ClientStreaming 的响应可能在输入启动前就到达，也可能在上传中到达。提前响应会停止剩余上传，调用方可能先得到结果，生产者随后才退出。
+- **输出流**只有读到正常结束才能确认成功。协议上先结束输出方向，再收到成功响应。错误可以终止已有输出，已交付的前缀不会重放。提前释放枚举器会放弃本次消费。重连和服务换代都不会迁移这条流。
+
+## 何时允许重试
+
+只有标记 `[Idempotent]` 的 Unary 可以自动重试。`NodeLimits.MaxIdempotentAttempts` 是包含首次的总次数，默认 1，可设为 1 至 10。单向调用和各类流都不自动重试。
+
+- 本地尝试遇到 `ResourceExhausted` 或 `Unavailable` 时可能重试。已收到远端结果时，只有协议明确标记的执行前准入拒绝才允许重试。远端业务抛出同名错误、本地响应容量不足或解压、反序列化失败都不会因此重发。
+- 退避前后检查原期限和取消。拨号端的逻辑目标可在重试时重新选择合格会话。固定代理和监听端发起的回调一旦提交，后续重试只能使用原会话的原绑定。绑定撤销后不能转到另一条连接继续该次回调。
+- 传输失败时检查 `RpcDeliveryException.OutcomeUnknown`。值为 `true` 时，请求可能已经执行。替代会话准备失败或后一次准入被拒，仍无法确定前一次结果。涉及写入时，应按业务请求标识核对或去重。
+
+## 已接收的压缩响应与取消
+
+Unary 和 ClientStreaming 都可能返回一个压缩结果。处理取消时，要区分三个时间点。
+
+| 时间点 | 可观察行为 |
+| --- | --- |
+| 结果尚未确定 | 取消先结束调用时，迟到的响应不会启动解压 |
+| 已选定完整响应，等待解压 | 框架保留压缩输入，迟到的远端取消或断线不会中止处理。若等待方恢复执行时本地取消已发生，仍继续处理先选定的响应 |
+| 正在本地解压 | 迟到的远端取消或断线仍不打断解压。调用方此时取消或原期限到期可中断解压。即使应用的取消回调阻塞了通知，框架也会在交出解压结果前复查原调用方令牌 |
+
+可通过 `node.CompressionSnapshot` 检查节点两个方向的占用。`CompressedBytes` 包含等待解压的输入，`ActiveDecoders` 和 `ExpandedBytes` 分别反映正在解压的数量和保留的展开字节。提供程序尚未退出时，取消不会提前归还这些额度。成功后，展开缓冲区由读取方使用完再释放。若解压提供程序本身停止工作而调用没有取消，解压失败可报告 `DataLoss`。
+
+结果可见、传输写入完成、服务释放可能发生在不同时间。服务端存在延后的清理时，框架等到服务清理和物理写入回执都结束才释放共享的取消令牌源。应用应让取消回调及时返回，避免在回调中同步等待本次调用的清理。
+
+## 5.0 相关测试
+
+- [准备与会话选择](../test/SharpLink.IntegrationTests/NodeV5PreparedCohortTests.cs)、[提交前取消](../test/SharpLink.IntegrationTests/NodeV5QueuedCallerTests.cs)、[准备、准入和退避共用预算](../test/SharpLink.IntegrationTests/NodeV5RetryBudgetTests.cs)
+- [准入拒绝与提前响应](../test/SharpLink.IntegrationTests/NodeV5ObserverRetryTests.cs)、[重试选路与结果未知](../test/SharpLink.IntegrationTests/NodeV5RetryRouteTests.cs)、[流与换代](../test/SharpLink.IntegrationTests/NodeV5Tests.cs)
+- [响应保留、断线和阻塞的取消回调](../test/SharpLink.IntegrationTests/NodeV5ReplyCompressionTests.cs)、[解压期间的取消和超时](../test/SharpLink.IntegrationTests/NodeV5ResponseDecodeTests.cs)、[服务清理和写入回执](../test/SharpLink.IntegrationTests/NodeV5ServiceCallbackTests.cs)
+
+---
+
+## 4.x 公开语义
+
+以下内容记录旧版客户端、服务端和协议 v3 的评审依据。5.0 项目请查阅上面的[会话与代理](#50-会话与代理)。
+
 从 SharpLink 4.1.0 起，代码评审按本文核对公开 RPC 行为。若实现、测试与本文出现冲突，先确认是否需要改变公开语义。语义变化必须在同一 PR 中更新测试和本文。
 
 ## Review quick reference
