@@ -58,7 +58,7 @@ public sealed partial class NodeV5Tests
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
-        var delivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delivered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
         var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var wire = new RecoveryWire();
         wire.WriteBatch = async (direction, output, bytes, token) =>
@@ -67,7 +67,7 @@ public sealed partial class NodeV5Tests
             var ready = direction == 1 && bytes.Length == 22 && bytes.Span[1] == (byte)PeerOp.Control &&
                 bytes.Span[16..] is [3, 0, 0, 0, 0, 0];
             var result = await output.WriteAsync(bytes, token);
-            if (ready && delivered.TrySetResult()) await resume.Task.WaitAsync(token);
+            if (ready && delivered.TrySetResult(token)) await resume.Task.WaitAsync(token);
             return result;
         };
         await using var server = SharpLinkNode.CreateBuilder()
@@ -81,9 +81,10 @@ public sealed partial class NodeV5Tests
         var pending = client.ConnectAsync("hub", ct);
         PeerSession peer;
         BoundRoutes grant;
+        CancellationToken readyToken;
         try
         {
-            await delivered.Task.WaitAsync(ct);
+            readyToken = await delivered.Task.WaitAsync(ct);
             peer = await pending.WaitAsync(ct);
             var contract = client.ResolveContract(typeof(INodeV5Counter)).Contract;
             grant = await peer.Bind(new(contract.ContractId, default, contract.Methods)).WaitAsync(ct);
@@ -96,6 +97,8 @@ public sealed partial class NodeV5Tests
         if (withdrawBeforePublish)
         {
             await peer.Completion.WaitAsync(ct);
+            Check(readyToken.CanBeCanceled && !readyToken.IsCancellationRequested,
+                "The handshake timed out or was cancelled before the listener rechecked its grant.");
             Check(peer.State == PeerSessionState.Closed && client.RegisteredSessionCount == 0 &&
                 server.RegisteredSessionCount == 0 && !wire.Accepted.Reader.TryPeek(out _),
                 "The listener kept a grant withdrawn during its final flush.");
