@@ -236,6 +236,13 @@ public sealed partial class NodeV5Tests
         var hash = await CheckWirePromotionAsync(wire, local, remote, contract, candidate, service.Revision);
         Check(service.GetPrimaryGeneration(contract.ContractId) == candidate, "Commit published a different generation.");
         await CheckWireSchemaAsync(wire, remote, catalogContract, candidate.PublisherEpoch, hash);
+        // Refresh and health queries are reserved, with no success payload
+        // or negotiated capability. Both must reject with the same operation
+        // and transaction number, without displacing the live session.
+        await wire.WriteAsync(16, remote, 15, [14, 0, 0, 0, 0, 0], fragment: true);
+        (await wire.ReadAsync(16, remote, 15)).End([14, 0, 8, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0]);
+        await wire.WriteAsync(16, remote, 16, [15, 0, 1, 0, 0, 0, 1], fragment: true);
+        (await wire.ReadAsync(16, remote, 16)).End([15, 0, 8, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0]);
         await CheckWireDrainAsync(wire, local, remote, node, peer, ct);
     }
 
