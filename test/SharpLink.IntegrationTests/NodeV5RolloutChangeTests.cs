@@ -97,7 +97,7 @@ public sealed partial class NodeV5Tests
                     "A new call did not reach the surviving singleton.");
             }
             var displaced = operation == "promote" ? old : candidate!;
-            await CheckRolloutObservers(retirement, displaced);
+            await CheckRolloutObservers(retirement, displaced, ct);
             await (operation == "promote" ? first : second!).DisposeAsync();
             await retirement.WaitAsync(ct);
             Check(await retirement.DrainAsync(TimeSpan.Zero, ct) && displaced.Released == 1 &&

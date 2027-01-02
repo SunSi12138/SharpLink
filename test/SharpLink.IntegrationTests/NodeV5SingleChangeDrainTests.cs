@@ -82,7 +82,7 @@ public sealed partial class NodeV5Tests
 
         var cleanup = stopped ? node.DisposeAsync().AsTask() : remove ? service.DisposeAsync().AsTask() : null;
         var retirement = receipt.Retirement;
-        await CancelSingleObserversAsync(retirement, ct);
+        await CancelChangeObserversAsync(retirement, ct);
         Check(cleanup?.IsCompleted != true && !retirement.WhenReleased.IsCompleted &&
             retirement.RemainingCalls == (remove ? 2 : 1) && retirement.RemainingStreams == 1 &&
             ReferenceEquals(held.Instance, old) && old.Released == 0 && candidate.Released == 0,
@@ -156,7 +156,7 @@ public sealed partial class NodeV5Tests
         Check(ReferenceEquals(await service.RemoveServiceAsync(receipt.RevisionStamp, ct), receipt),
             "Explicit withdrawal did not join disposal.");
         var shutdown = stop == null ? null : node.DisposeAsync().AsTask();
-        await CancelSingleObserversAsync(receipt.Retirement, ct);
+        await CancelChangeObserversAsync(receipt.Retirement, ct);
         Check(!disposing.IsCompleted && !repeated.IsCompleted && shutdown?.IsCompleted != true &&
             receipt.Retirement is { RemainingCalls: 1, RemainingStreams: 1, ReferencesReleased: false } &&
             ReferenceEquals(held.Instance, old) && old.Released == 0, "One disposer abandoned its physical tail.");
@@ -197,18 +197,5 @@ public sealed partial class NodeV5Tests
         var rollout = await service.StageServiceAsync(_ => candidate, RpcLifetime.Singleton, service.RevisionStamp, ct);
         await rollout.SetWeightAsync(100, rollout.RevisionStamp, ct);
         return await service.AcquireGatewayAsync("api", manifest.Add, new("candidate", null), ct);
-    }
-
-    private static async Task CancelSingleObserversAsync(Retirement retirement, CancellationToken ct)
-    {
-        using var wait = new CancellationTokenSource();
-        using var drain = new CancellationTokenSource();
-        var waiting = retirement.WaitAsync(wait.Token);
-        var draining = retirement.DrainAsync(TimeSpan.FromMinutes(1), drain.Token);
-        wait.Cancel();
-        await ExpectAsync<OperationCanceledException>(() => waiting.WaitAsync(ct), e => e.CancellationToken == wait.Token);
-        Check(!draining.IsCompleted, "Canceling WaitAsync affected another observer.");
-        drain.Cancel();
-        await ExpectAsync<OperationCanceledException>(() => draining.WaitAsync(ct), e => e.CancellationToken == drain.Token);
     }
 }

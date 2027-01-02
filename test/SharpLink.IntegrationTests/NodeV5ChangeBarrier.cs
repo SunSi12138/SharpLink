@@ -48,6 +48,22 @@ public sealed partial class NodeV5Tests
         return result;
     }
 
+    // Independent observer tokens must not release the lease or interrupt
+    // one another. Bound both observations even if cancellation regresses.
+    private static async Task CancelChangeObserversAsync(Retirement retirement, CancellationToken ct)
+    {
+        using var wait = new CancellationTokenSource();
+        using var drain = new CancellationTokenSource();
+        var observer = retirement.WaitAsync(wait.Token);
+        var grace = retirement.DrainAsync(TimeSpan.FromMinutes(1), drain.Token);
+        Check(!observer.IsCompleted && !grace.IsCompleted, "The observer did not enter the pending retirement.");
+        wait.Cancel();
+        await ExpectAsync<OperationCanceledException>(() => observer.WaitAsync(ct), e => e.CancellationToken == wait.Token);
+        Check(!grace.IsCompleted, "Canceling one observer interrupted another.");
+        drain.Cancel();
+        await ExpectAsync<OperationCanceledException>(() => grace.WaitAsync(ct), e => e.CancellationToken == drain.Token);
+    }
+
     // Keep the two API surfaces distinct, including the interval between
     // returning the synchronous ValueTask and the caller reading its result.
     private sealed class ChangeWrite<T>(bool useTry, Func<ValueTask<T>> direct,

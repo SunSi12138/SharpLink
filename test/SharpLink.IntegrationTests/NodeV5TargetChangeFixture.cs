@@ -118,12 +118,7 @@ public sealed partial class NodeV5Tests
         {
             await ExpectAsync<RpcChangeException>(() => _writer!.WaitAsync(guard), e => e.Code == RpcChangeCode.Conflict);
             var retired = receipt.Retirement;
-            using var observer = CancellationTokenSource.CreateLinkedTokenSource(guard);
-            var wait = retired.WaitAsync(observer.Token);
-            var drain = retired.DrainAsync(TimeSpan.FromMinutes(1), observer.Token);
-            await observer.CancelAsync();
-            await ExpectAsync<OperationCanceledException>(() => wait, e => e.CancellationToken == observer.Token);
-            await ExpectAsync<OperationCanceledException>(() => drain, e => e.CancellationToken == observer.Token);
+            await CancelChangeObserversAsync(retired, guard);
             Check(Volatile.Read(ref _exits) == 0 && !retired.WhenReleased.IsCompleted && !retired.ReferencesReleased,
                 "Retirement lost the resolver or followed the cancellation of an observer.");
         }

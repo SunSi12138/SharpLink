@@ -95,18 +95,9 @@ public sealed partial class NodeV5Tests
                 receipt.Retirement.WhenReleased.IsCompletedSuccessfully, "An empty retirement retained work.");
     }
 
-    private static async Task CheckRolloutObservers(Retirement retirement, Counter held)
+    private static async Task CheckRolloutObservers(Retirement retirement, Counter held, CancellationToken ct)
     {
-        using var wait = new CancellationTokenSource();
-        using var drain = new CancellationTokenSource();
-        var waiting = retirement.WaitAsync(wait.Token);
-        var draining = retirement.DrainAsync(TimeSpan.FromMinutes(1), drain.Token);
-        Check(!waiting.IsCompleted && !draining.IsCompleted, "The old call was missing from retirement.");
-        wait.Cancel();
-        await ExpectAsync<OperationCanceledException>(() => waiting, e => e.CancellationToken == wait.Token);
-        Check(!draining.IsCompleted, "Canceling WaitAsync ended another observation.");
-        drain.Cancel();
-        await ExpectAsync<OperationCanceledException>(() => draining, e => e.CancellationToken == drain.Token);
+        await CancelChangeObserversAsync(retirement, ct);
         Check(retirement is { RemainingCalls: 1, RemainingStreams: 0, ReferencesReleased: false } &&
             !retirement.WhenReleased.IsCompleted && held.Released == 0, "An observer released the old call.");
     }
