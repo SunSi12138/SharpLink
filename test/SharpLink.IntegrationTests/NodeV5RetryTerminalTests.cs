@@ -5,7 +5,18 @@ namespace SharpLink.IntegrationTests;
 public sealed partial class NodeV5Tests
 {
     [Test, NotInParallel]
-    public async Task CallerCancellationWinsBeforeRejectingAnUnaffordableBackoff()
+    public Task CallerCancellationWinsBeforeRejectingAnUnaffordableBackoff()
+        => CheckRetryDecisionAsync(91, 0);
+
+    [Test, NotInParallel]
+    [Arguments(91, 10)]
+    [Arguments(100, 0)]
+    [Arguments(101, 0)]
+    public Task RetryDecisionKeepsTheFirstCauseWhenBothCancellationAndDeadlineAreVisible(
+        int beforeCancellation, int afterCancellation)
+        => CheckRetryDecisionAsync(beforeCancellation, afterCancellation);
+
+    private static async Task CheckRetryDecisionAsync(int beforeCancellation, int afterCancellation)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
@@ -25,22 +36,31 @@ public sealed partial class NodeV5Tests
         var proxy = session.GetProxy<IObservedRead>();
         await proxy.Load(ct);
 
-        // The refusal is final for this attempt. Cancel the logical call while
-        // nine milliseconds remain, before the ten millisecond retry decision.
+        // The refusal is final for this attempt. Cross the logical cutoff on
+        // either side of cancellation, before the ten millisecond retry decision.
         using var samples = new FailureSamples(activity =>
         {
             if (activity.OperationName != "rpc.attempt" || caller.IsCancellationRequested) return;
-            clock.Advance(TimeSpan.FromMilliseconds(91));
+            clock.Advance(TimeSpan.FromMilliseconds(beforeCancellation));
             caller.Cancel();
+            clock.Advance(TimeSpan.FromMilliseconds(afterCancellation));
         });
-        await ExpectAsync<OperationCanceledException>(() => proxy.Load(caller.Token).AsTask().WaitAsync(ct),
-            error => error.CancellationToken == caller.Token);
-        Check(caller.IsCancellationRequested && clock.GetTimestamp() == TimeSpan.FromMilliseconds(91).Ticks &&
+        bool expiredFirst = beforeCancellation >= 100;
+        if (expiredFirst)
+            await ExpectAsync<SharpLinkException>(() => proxy.Load(caller.Token).AsTask().WaitAsync(ct),
+                error => error.Code == SharpLinkErrorCode.DeadlineExceeded);
+        else
+            await ExpectAsync<OperationCanceledException>(() => proxy.Load(caller.Token).AsTask().WaitAsync(ct),
+                error => error.CancellationToken == caller.Token);
+        Check(caller.IsCancellationRequested &&
+            clock.GetTimestamp() == TimeSpan.FromMilliseconds(beforeCancellation + afterCancellation).Ticks &&
             handler.Executions == 1 && server.AdmissionRejections.Rate == 1,
-            "The caller did not cancel before the deadline or a retry reached the service.");
+            "The clock missed the decision boundary or a retry reached the service.");
         CheckFailureEvent(samples.Attempts.Single(), SharpLinkErrorCode.ResourceExhausted, "Admission", "remote",
             false, SharpLinkErrorDetails.ResourceExhausted.AdmissionRate);
-        CheckFailureEvent(samples.Calls.Single(), SharpLinkErrorCode.Cancelled, "Backoff", "caller", false);
+        CheckFailureEvent(samples.Calls.Single(),
+            expiredFirst ? SharpLinkErrorCode.DeadlineExceeded : SharpLinkErrorCode.Cancelled,
+            "Backoff", expiredFirst ? "deadline" : "caller", false);
     }
 
     [Test, NotInParallel]
