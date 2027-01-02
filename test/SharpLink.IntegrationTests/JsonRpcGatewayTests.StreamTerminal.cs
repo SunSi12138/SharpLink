@@ -255,6 +255,58 @@ public sealed partial class JsonRpcGatewayTests
             => Check(await session.DispatchAsync(Encoding.UTF8.GetBytes(frame), ct) is null);
     }
 
+    [Test]
+    [Arguments(true, -32001)]
+    [Arguments(false, -32603)]
+    public async Task RequestCancellationAndAnUnreadUploadFailureHaveOneWinner(bool reserve, int expected)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var service = new HeldIncoming(ct) { IgnoreInputs = true };
+        await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions
+        {
+            ConfigureAdmission = static policy => policy.Global.UseConcurrency(1)
+        });
+        gateway.RegisterService<IJsonInboundLifetime>(service);
+        gateway.RegisterService<IJsonGateway>(new JsonGateway());
+        var frames = new List<JsonElement>();
+        var session = new JsonRpcBridgeDispatcher.Session(gateway, "cancel-and-fail", null, send: (bytes, _) =>
+        {
+            frames.Add(Parse(bytes));
+            return default;
+        });
+        await NegotiateOutputAsync(session, ct);
+        var response = session.DispatchAsync(Encoding.UTF8.GetBytes(SaveOpen), ct).AsTask();
+        JsonRpcBridgeDispatcher.Call? reserved = null;
+        try
+        {
+            await service.Entered.Task.WaitAsync(ct);
+            Check(await session.DispatchAsync(Encoding.UTF8.GetBytes(FlowItem), ct) is null);
+            Check(session.BufferedStreamBytes == sizeof(int));
+            var call = Active(session).Single().Value;
+            if (reserve)
+            {
+                // Hold the request-ID cancellation between winning the decision and
+                // waking the waiter. The unread handler now finishes with its own error.
+                Check(call.Cancellation.TryReserveStop());
+                reserved = call;
+            }
+            service.Release.SetResult();
+            var terminal = Parse((await response.WaitAsync(ct))!);
+            Check(terminal.GetProperty("id").GetInt32() == 8 && Error(terminal) == expected);
+            Check(!call.Token.IsCancellationRequested);
+            Check(await session.DispatchAsync(Encoding.UTF8.GetBytes(Cancel), ct) is null);
+            Check(Active(session).IsEmpty && ActiveStreams(session) == 0 && session.BufferedStreamBytes == 0);
+            Check(frames.Single().GetProperty("method").ValueEquals("$/stream/accepted"));
+        }
+        finally
+        {
+            reserved?.Cancellation.PublishCancellation();
+            service.Release.TrySetResult();
+        }
+        await CheckAdmissionReleasedAsync(gateway, ct);
+    }
+
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_active")]
     private static extern ref ConcurrentDictionary<string, JsonRpcBridgeDispatcher.Call> Active(JsonRpcBridgeDispatcher.Session session);
 
