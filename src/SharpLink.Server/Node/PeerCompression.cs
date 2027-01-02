@@ -211,7 +211,10 @@ public sealed partial class PeerSession
         caller.ThrowIfCancellationRequested();
         var remaining = deadline.GetRemaining(_node.Clock);
         if (remaining <= TimeSpan.Zero) throw Deadline();
-        using var budget = new DeadlineCancellation(remaining, _node.Clock, caller, _closed.Token);
+        var customClock = !ReferenceEquals(_node.Clock, TimeProvider.System);
+        using var budget = new DeadlineCancellation(customClock ? Timeout.InfiniteTimeSpan : remaining,
+            _node.Clock, caller, _closed.Token);
+        if (customClock) budget.ArmOutbound(ref deadline, _node.Clock);
         try
         {
             budget.Token.ThrowIfCancellationRequested();

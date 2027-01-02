@@ -424,9 +424,16 @@ internal sealed class InterceptorBudget : ICallCancellationObserver
 
     internal InterceptorBudget(RpcDeadline deadline, TimeProvider clock, CancellationToken caller, CancellationToken shutdown)
     {
-        _deadline = deadline;
         _clock = clock;
-        _stop = new(deadline.GetRemaining(clock), clock, caller, shutdown, separateWait: true, observer: this);
+        var customClock = !ReferenceEquals(clock, TimeProvider.System);
+        var due = customClock ? Timeout.InfiniteTimeSpan : deadline.GetRemaining(clock);
+        _stop = new(due, clock, caller, shutdown, separateWait: true, observer: this);
+        if (customClock)
+        {
+            try { _stop.ArmOutbound(ref deadline, clock); }
+            catch { _stop.Dispose(); throw; }
+        }
+        _deadline = deadline;
         Token = _stop.Token;
         if (deadline.Source is ForeignParentDeadline parent) parent.Observe(_stop);
     }

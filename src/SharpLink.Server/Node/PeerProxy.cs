@@ -114,16 +114,25 @@ public sealed partial class PeerSession
         // Reserve physical capacity, but leave the wire identity unassigned
         // until the writer has checked the final route, deadline and cancellation.
         observation?.Failure?.Stage(RpcFailureStage.Admission);
+        // Custom timer factories can spend part of the budget before the
+        // timer starts. Arm under the same cleanup as any other setup failure.
+        var customClock = !ReferenceEquals(_node.Clock, TimeProvider.System);
+        var due = customClock ? Timeout.InfiniteTimeSpan : remaining;
         WireCall call = output == null && method.Kind == RpcMethodKind.Unary &&
             !method.HasClientStreams && method.ClientStreamCount == 0
-            ? new UnaryCall(this, remaining, token)
-            : new PeerCall(this, _origin, 0, method, remaining, token, policy);
+            ? new UnaryCall(this, due, token)
+            : new PeerCall(this, _origin, 0, method, due, token, policy);
         var reserved = Interlocked.Increment(ref _pendingCalls);
         try
         {
             // Publish before rechecking the budget. Either the observer
             // withdraws this attempt or cancellation prevents its enqueue.
             if (output == null) request.Interceptor?.ObserveAttempt(call);
+            if (customClock)
+            {
+                call.Cancellation.ArmOutbound(ref deadline, _node.Clock);
+                if (call.TimedOut) throw Deadline();
+            }
             token.ThrowIfCancellationRequested();
             EnsureBusinessAllowed(method.ContractId);
             if (!IsActive || routes.Binding.Retired) throw Unavailable();
