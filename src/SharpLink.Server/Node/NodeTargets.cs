@@ -173,10 +173,13 @@ public sealed partial class SharpLinkNode
     }
 
     internal ChangeReceipt PublishTarget(RpcTarget target, long? revision, TargetSet? candidate, long? sourceRevision,
-        CancellationToken token, DateTimeOffset now = default)
+        CancellationToken token, DateTimeOffset now = default, CancellationToken caller = default)
     {
         lock (_gate)
         {
+            // A later application registration can still be blocking the
+            // transfer from the caller's token to the private change budget.
+            caller.ThrowIfCancellationRequested();
             token.ThrowIfCancellationRequested();
             if (revision.HasValue && target.Revision != revision) throw Conflict();
             if (candidate == null && target.Removed != null) return target.Removed;
@@ -343,6 +346,7 @@ public sealed class RpcTarget : IAsyncDisposable
         TargetSet? next = null;
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             NodeTargetResolution? snapshot = null;
             if (resolver != null)
             {
@@ -355,16 +359,19 @@ public sealed class RpcTarget : IAsyncDisposable
                     change.Tail = ObserveAsync(pending);
                     throw;
                 }
+                cancellationToken.ThrowIfCancellationRequested();
                 token.ThrowIfCancellationRequested();
                 if (snapshot.Revision <= Volatile.Read(ref SourceRevision)) return null;
                 options = snapshot.Options;
             }
             if (deadline.IsExpired(_node.Clock)) throw TimedOut();
+            cancellationToken.ThrowIfCancellationRequested();
             token.ThrowIfCancellationRequested();
             next = _node.PrepareTarget(options!, snapshot?.ExpiresAt, Current.Pool);
             // Copying endpoint and contract lists can re-enter the node. Do
             // not reserve capacity or start dials for an obsolete change.
             var expired = deadline.IsExpired(_node.Clock);
+            cancellationToken.ThrowIfCancellationRequested();
             token.ThrowIfCancellationRequested();
             if (expired) throw TimedOut();
             if (Revision != change.Revision) throw SharpLinkNode.Conflict();
@@ -374,7 +381,7 @@ public sealed class RpcTarget : IAsyncDisposable
             // before ownership checks and share one instant across all sessions.
             var now = _node.Clock.GetUtcNow();
             if (deadline.IsExpired(_node.Clock)) throw TimedOut();
-            var receipt = _node.PublishTarget(this, change.Revision, next, snapshot?.Revision, token, now);
+            var receipt = _node.PublishTarget(this, change.Revision, next, snapshot?.Revision, token, now, cancellationToken);
             next = null; // Ownership moved to this target.
             return receipt;
         }
