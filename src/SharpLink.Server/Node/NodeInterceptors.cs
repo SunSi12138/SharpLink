@@ -428,6 +428,7 @@ internal sealed class InterceptorBudget : ICallCancellationObserver
         _clock = clock;
         _stop = new(deadline.GetRemaining(clock), clock, caller, shutdown, separateWait: true, observer: this);
         Token = _stop.Token;
+        if (deadline.Source is ForeignParentDeadline parent) parent.Observe(_stop);
     }
 
     internal CancellationToken WaitToken => _stop.WaitToken;
@@ -470,6 +471,11 @@ internal sealed class InterceptorBudget : ICallCancellationObserver
     internal void Check()
     {
         if (Token.IsCancellationRequested || _deadline.IsExpired(_clock)) throw Failure();
+        if (_deadline.Source is ForeignParentDeadline parent)
+        {
+            var local = _deadline;
+            parent.Refresh(ref local, _clock);
+        }
     }
 
     internal async ValueTask<T> RunAsync<T>(Func<ValueTask<T>> action)
@@ -546,6 +552,7 @@ internal sealed class InterceptorBudget : ICallCancellationObserver
     private void Finish(NodePipeline pipeline, bool streaming)
     {
         _pending = null;
+        if (_deadline.Source is ForeignParentDeadline parent) parent.StopObserving();
         _stop.Dispose();
         pipeline.Leave(streaming);
     }

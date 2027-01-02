@@ -161,7 +161,15 @@ internal sealed class DeadlineCancellation : IDisposable
         if ((prior & Disposed) != 0) return;
         // Disposed already excludes late ticks. A custom timer must not strand
         // the registrations, the outbound call slot or a disconnect waiter.
-        try { _timer?.Dispose(); }
+        DisposeTimer(_timer);
+        _callerRegistration.Unregister();
+        _closedRegistration.Unregister();
+        if ((prior & CauseMask) == 0 || (prior & CallbacksDone) != 0) Release();
+    }
+
+    internal static void DisposeTimer(IDisposable? timer)
+    {
+        try { timer?.Dispose(); }
         catch (Exception error)
         {
             ThreadPool.UnsafeQueueUserWorkItem(static name =>
@@ -170,9 +178,6 @@ internal sealed class DeadlineCancellation : IDisposable
                 catch (Exception) { /* A failing listener cannot interfere with cleanup. */ }
             }, error.GetType().Name, preferLocal: false);
         }
-        _callerRegistration.Unregister();
-        _closedRegistration.Unregister();
-        if ((prior & CauseMask) == 0 || (prior & CallbacksDone) != 0) Release();
     }
 
     private void Release()

@@ -2,54 +2,6 @@ using System.Runtime.CompilerServices;
 
 namespace SharpLink;
 
-// A one-time projection cannot track independently advancing clocks.
-// Retain the original budget for this call, never the session or its credentials.
-internal sealed class ForeignParentDeadline(SharpLinkParentDeadline parent) : IRpcDeadlineSource
-{
-    private readonly SharpLinkParentDeadline _parent = parent;
-    public RpcDeadlineOrigin? Origin { get; } = parent.Deadline.Origin;
-
-    // The writer and retry loop each receive a copy of the local deadline.
-    // Publish only earlier limits. A saved interceptor context can concurrently
-    // supply this call as an ancestor, but its children have their own slot.
-    private sealed class Cutoff(RpcDeadline deadline)
-    {
-        internal readonly RpcDeadline Deadline = deadline;
-    }
-    private volatile Cutoff? _cutoff;
-    internal RpcDeadline Current(in RpcDeadline original) => _cutoff?.Deadline ?? original;
-
-    internal bool Refresh(ref RpcDeadline local, TimeProvider clock)
-    {
-        // Anchor before sampling foreign clocks so a slow callback spends
-        // local time too. An interceptor can pass its own projection onward.
-        var now = clock.GetTimestamp();
-        var frequency = clock.TimestampFrequency;
-        var limit = local.GetRemainingAt(now, frequency);
-        if (_cutoff is { } saved && saved.Deadline.IsEarlierOrEqual(local, now)) local = saved.Deadline;
-        var projected = local.GetRemainingAt(now, frequency);
-        var budget = projected;
-        for (ForeignParentDeadline? source = this; source != null;
-             source = source._parent.Deadline.Source as ForeignParentDeadline)
-        {
-            var parent = source._parent.Deadline;
-            if (parent.Source is ForeignParentDeadline ancestor) parent = ancestor.Current(parent);
-            var remaining = ReferenceEquals(source._parent.Clock, clock)
-                ? parent.GetRemainingAt(now, frequency) : parent.GetRemaining(source._parent.Clock!);
-            if (remaining < budget) budget = remaining;
-        }
-        // Record even a zero budget before reporting expiry. Retry arbitration
-        // distinguishes this deadline from a replacement binding's timeout.
-        if (budget < projected)
-        {
-            local = RpcDeadline.Create(budget, now, frequency) with { Source = this };
-            _cutoff = new(local);
-        }
-        if (local.IsExpired(clock)) throw PeerSession.Deadline();
-        return budget < limit;
-    }
-}
-
 internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]> snapshot, ContractView contract,
     RpcProxyOptions? options) : IRpcContractChannel
 {
