@@ -171,6 +171,6 @@ Node.js 复用 WebSocket 的 RPC 客户端，在折扣回调内向同一子进�
 - [Program.cs](Program.cs) 显式配置凭据提取、SharpLink 认证、契约可见范围、准入和窗口。仅监听 `127.0.0.1`。示例令牌只适合本机开发。
 - [Quotes.cs](Quotes.cs) 使用 `[RpcContract]`、`[SharpLinkDiscoverable]` 和生成的服务桩。项目关闭了默认的 JSON 反射序列化。
 - [Python RPC 模块](python/rpc.py) 和 [Node.js RPC 模块](node/rpc.mjs) 接收实现 `send` 和 `receive` 的 JSON 传输对象。它们按原请求 ID 和 `call` 分派消息，在首次调用 `stream` 或 `upload` 时协商 `streams/1`。需要先查询可用的流方法时，显式调用 `negotiate()`。可分别传入同步或异步的 `post` 函数进行 HTTP 调用。
-- 在等待调用结果和迭代流时，模块会读取并处理回调。Node.js 的 `Client.Discount` 在同一连接上再次请求 `TotalAsync`，得到折扣价后才答复网关。外层和内层请求各占一个准入名额。Node.js 默认最多允许 64 个尚未结束的回调。Python 客户端使用单线程阻塞读取。两个模块都请求每连接最多 2 个流调用、每项 1024 字节、每槽窗口为 1。每个输出槽最多缓存 1 项，消费后才补充信用。输入示例接受有限数组，异步生产者可参考 [逐帧轨迹](streams.md)。
+- 在等待调用结果和迭代流时，模块会读取并处理回调。Node.js 的 `Client.Discount` 在同一连接上再次请求 `TotalAsync`，得到折扣价后才答复网关。外层和内层请求各占一个准入名额。Node.js 的回调也可以等待已有的报价 Promise。请求等待期间，同一读取器会继续分派消息，直接调用 `await peer.read()` 则会等本帧回调处理完。默认最多允许 64 个尚未结束的回调，超额的反向请求得到 `-32004`。若写回调响应时连接出错，等待中的调用会收到该错误，后续请求需要新建连接和客户端。Python 客户端使用单线程阻塞读取。两个模块都请求每连接最多 2 个流调用、每项 1024 字节、每槽窗口为 1。每个输出槽最多缓存 1 项，消费后才补充信用。输入示例接受有限数组，异步生产者可参考 [逐帧轨迹](streams.md)。
 - [Python 嵌套回调用例](python/reentry.py) 使用一对本地套接字和现有分帧模块，验证回调等待内层报价期间收到的开流确认和首项。客户端在发出请求前登记队列，收到原 ID 的最终响应后才结束迭代。Node.js 的同类场景见 [客户端测试](node/json.test.mjs)。可单独运行 `python3 -B python/reentry.py`，也可通过 `smoke.py` 一并检查。
 - [Python 逐帧检查](python/client.py) 和 [Node.js 逐帧检查](node/client.mjs) 保留固定顺序的协议断言。各自的 `wire` 文件提供带认证头的本机 HTTP 与 WebSocket 文本传输。生产环境应替换成支持 TLS 的完整传输库。

@@ -137,7 +137,7 @@ class Stream {
   }
 
   async result() {
-    while (!this.reply) await this.client.read();
+    while (!this.reply) await this.client.read(false);
     if ('failure' in this) throw this.failure;
     const value = result(this.reply, this.id);
     if (!this.accepted || this.positions.size) throw new Error('Premature stream result');
@@ -169,21 +169,26 @@ export class RpcClient {
     this.handlers.set(method, { handler, afterReply });
   }
 
+  send(message) {
+    if ('failure' in this) throw this.failure;
+    this.transport.send(message);
+  }
+
   notify(method, params) {
-    this.transport.send(request(method, params));
+    this.send(request(method, params));
   }
 
   start(method, params) {
     const id = this.nextId++;
     const pending = {};
-    this.transport.send(request(method, params, id));
+    this.send(request(method, params, id));
     this.pending.set(id, pending);
     return {
       cancel: () => {
         if (!pending.reply) this.notify('$/cancelRequest', { id });
       },
       result: async () => {
-        while (!pending.reply) await this.read();
+        while (!pending.reply) await this.read(false);
         return result(pending.reply, id);
       },
     };
@@ -224,7 +229,7 @@ export class RpcClient {
     this.pending.set(opening.id, opening);
     this.streams.set(opening.call, opening);
     try {
-      this.transport.send({ ...request(method, params, opening.id), _meta: { streams: descriptor } });
+      this.send({ ...request(method, params, opening.id), _meta: { streams: descriptor } });
     } catch (error) {
       opening.release();
       throw error;
@@ -232,20 +237,43 @@ export class RpcClient {
     return opening;
   }
 
-  // A shared in-flight read lets Promise.all wait for out-of-order replies.
-  read() {
-    this.reading ??= this.dispatch();
-    return this.reading;
+  // Explicit read() awaits a callback's reply. Requests share just the frame
+  // dispatch: the callback itself may await any of their existing promises.
+  async read(waitForCallback = true) {
+    if ('failure' in this) throw this.failure;
+    const frame = await (this.reading ??= this.dispatch());
+    if (waitForCallback) await frame?.callback;
+    if ('failure' in this) throw this.failure;
+  }
+
+  fail(error) {
+    if ('failure' in this) return;
+    this.failure = error;
+    this.pending.clear();
+    this.streams.clear();
+    // A delayed callback write can fail while the reader waits for its parent.
+    this.rejectRead?.(error);
+    this.rejectRead = undefined;
+    this.reading = undefined;
   }
 
   async dispatch() {
-    let message;
     try {
-      message = await this.transport.receive();
-    } finally {
-      // Only the transport read is exclusive. A callback may await a new call on this peer.
+      const message = await new Promise((resolve, reject) => {
+        this.rejectRead = reject;
+        Promise.resolve(this.transport.receive()).then(resolve, reject);
+      });
+      this.rejectRead = undefined;
       this.reading = undefined;
+      if ('failure' in this) throw this.failure;
+      return this.route(message);
+    } catch (error) {
+      this.fail(error);
+      throw error;
     }
+  }
+
+  route(message) {
     if (message.jsonrpc !== '2.0') throw new Error('Expected JSON-RPC 2.0');
     const { id, method, params = {} } = message;
     if (!('method' in message)) {
@@ -255,45 +283,50 @@ export class RpcClient {
       pending.reply = message;
       return;
     }
-    const { handler, afterReply } = this.handlers.get(method) ?? {};
-    if ('id' in message) {
-      const reply = { jsonrpc: '2.0', id };
-      if (!handler) {
-        reply.error = { code: -32601, message: 'Method not found' };
-      } else if (this.activeCallbacks >= this.maxBuffered) {
-        reply.error = { code: -32004, message: 'Too many callbacks' };
-      } else {
-        try {
-          reply.result = (await this.invoke(handler, params)) ?? null;
-        } catch {
-          reply.error = { code: -32603, message: 'Callback failed' };
-        }
-      }
-      try {
-        this.transport.send(reply);
-      } catch (error) {
-        if (!(error instanceof JsonEncodingError) || !('result' in reply)) throw error;
-        this.transport.send({ jsonrpc: '2.0', id, error: { code: -32603, message: 'Cannot encode callback result' } });
-        return;
-      }
-      // Sending the parent cancellation before answering would cancel the callback too.
-      if ('result' in reply && afterReply) await afterReply();
-    } else if (method.startsWith('$/stream/')) {
+    if (!('id' in message) && method.startsWith('$/stream/')) {
       const opening = this.streams.get(params.call);
       if (opening && !opening.reply && !opening.cancelling) {
         // Write outside validation. A failed transport may already have sent bytes.
         for (const [event, fields] of opening.responses(method, params)) opening.send(event, fields);
       }
-    } else if (handler) {
-      if (this.activeCallbacks >= this.maxBuffered) throw new Error('Too many callbacks');
-      await this.invoke(handler, params);
+      return;
     }
+    const callback = this.handle(message).catch(error => this.fail(error));
+    return { callback };
   }
 
-  async invoke(handler, params) {
+  async handle({ id, method, params = {} }) {
+    const { handler, afterReply } = this.handlers.get(method) ?? {};
+    if (!handler) {
+      if (id !== undefined) this.send({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found' } });
+      return;
+    }
+    if (this.activeCallbacks >= this.maxBuffered) {
+      if (id === undefined) throw new Error('Too many callbacks');
+      this.send({ jsonrpc: '2.0', id, error: { code: -32004, message: 'Too many callbacks' } });
+      return;
+    }
     this.activeCallbacks++;
     try {
-      return await handler(params);
+      if (id === undefined) {
+        await handler(params);
+        return;
+      }
+      const reply = { jsonrpc: '2.0', id };
+      try {
+        reply.result = (await handler(params)) ?? null;
+      } catch {
+        reply.error = { code: -32603, message: 'Callback failed' };
+      }
+      try {
+        this.send(reply);
+      } catch (error) {
+        if (!(error instanceof JsonEncodingError) || !('result' in reply)) throw error;
+        this.send({ jsonrpc: '2.0', id, error: { code: -32603, message: 'Cannot encode callback result' } });
+        return;
+      }
+      // Sending the parent cancellation before answering would cancel the callback too.
+      if ('result' in reply && afterReply) await afterReply();
     } finally {
       this.activeCallbacks--;
     }
@@ -312,7 +345,7 @@ export class RpcClient {
     const opening = await this.open(method, params, inputs, true);
     try {
       while (true) {
-        while (!opening.queue.length && !opening.reply) await this.read();
+        while (!opening.queue.length && !opening.reply) await this.read(false);
         if (!opening.queue.length) {
           await opening.result();
           return;
@@ -331,6 +364,9 @@ export class RpcClient {
             }
           }
         }
+        // Give callbacks with buffered replies a turn before granting more
+        // credit. Never wait for one that may itself depend on the next item.
+        if (this.activeCallbacks) await new Promise(resolve => setImmediate(resolve));
         if (!opening.closed && !opening.cancelling && !opening.reply) {
           opening.send('credit', { slot: '$out', credit: 1 });
           opening.credit = true;
