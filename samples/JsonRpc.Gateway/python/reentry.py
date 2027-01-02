@@ -259,6 +259,22 @@ def exercise_wire_item(mode, raw, accepted):
     check(reader.read(), b"")
 
 
+def exercise_selected_data():
+    from rpc import decode_message
+
+    # The selected value and its original byte count must always agree, including
+    # when equivalent member names have different spellings in the input.
+    for body, token in [
+        (r'{"params":{"data":1,"d\u0061ta": [ "价", 2 ] }}', '[ "价", 2 ]'),
+        (r'{"params":{"data":12345}, "p\u0061rams":{"data":0}}', '0'),
+        (r'{"params":null, "params":{"data":"\u0061","more":{"data":42}}}', r'"\u0061"'),
+    ]:
+        raw = '{"jsonrpc":"2.0","method":"$/stream/item",' + body[1:]
+        params = decode_message(raw.encode("utf-8"))["params"]
+        check(params["data"], json.loads(token))
+        check(params.item_bytes, len(token.encode("utf-8")))
+
+
 def exercise_upload_size():
     from io import BytesIO
     from wire import Peer
@@ -299,6 +315,7 @@ def exercise_upload_size():
 
 
 if __name__ == "__main__":
+    exercise_selected_data()
     exercise_failed_notice()
     exercise_upload_size()
     for mode in ("ws", "framed", "ndjson"):
