@@ -35,6 +35,7 @@ public sealed partial class PeerSession
         private sealed class UploadCancellation : CancellationTokenSource
         {
             internal Task? Callbacks;
+            internal PeerChannel.TrackedInputs? Inputs;
         }
 
         private readonly UploadCancellation? _upload;
@@ -43,7 +44,18 @@ public sealed partial class PeerSession
         internal Task? StopUpload()
         {
             if (_upload == null) return null;
-            lock (_gate) return _upload.Callbacks ??= _upload.CancelAsync();
+            Task callbacks;
+            lock (_gate) callbacks = _upload.Callbacks ??= _upload.CancelAsync();
+            // Stop wire production first. A later application registration
+            // can block every earlier callback on that token indefinitely.
+            // Signal hooks directly, outside the call lock. Clear only after
+            // publication so a concurrent reader cannot return EOF too soon.
+            if (Volatile.Read(ref _upload.Inputs) is { } inputs)
+            {
+                inputs.StopRemainingInputs();
+                Volatile.Write(ref _upload.Inputs, null);
+            }
+            return callbacks;
         }
 
         // Allocate slot state only for active streams. Never await under _gate.
@@ -122,7 +134,8 @@ public sealed partial class PeerSession
         internal Task? FirstCredit => HasOutput ? _streams?[0].FirstCredit : null;
 
         internal PeerCall(PeerSession session, byte origin, long id, RpcMethodDescriptor method,
-            TimeSpan remaining, CancellationToken token, CompressionSendPolicySnapshot? policy)
+            TimeSpan remaining, CancellationToken token, CompressionSendPolicySnapshot? policy,
+            PeerChannel.TrackedInputs? inputs = null)
             : base(session, origin, id)
         {
             _policy = policy;
@@ -131,7 +144,7 @@ public sealed partial class PeerSession
             {
                 _result = new();
                 // The cancellation observer can run during construction.
-                if (method.HasClientStreams) _upload = new();
+                if (method.HasClientStreams) _upload = new() { Inputs = inputs };
             }
             _stop = new(remaining, session._node.Clock, token, session._closed.Token,
                 separateWait: _outgoing && method.HasClientStreams,

@@ -188,11 +188,17 @@ internal sealed partial class PeerChannel
             stop.HoldPipeline(pipeline);
             Interlocked.Exchange(ref _messages, stop);
             // Pair publication with the budget's cancellation observer.
-            if (context.CancellationToken.IsCancellationRequested) stop.Stop();
+            if (context.CancellationToken.IsCancellationRequested) StopMessages();
             return new(context.Method, context.Call, stop.Token) { DeadlineSink = context.DeadlineSink };
         }
 
-        internal void StopMessages() => Volatile.Read(ref _messages)?.Stop();
+        internal void StopMessages()
+        {
+            // A competing stop may already have claimed its cause without
+            // publishing it yet. Join only publication, never user callbacks.
+            if (Volatile.Read(ref _messages) is { } messages)
+                lock (messages) messages.Stop();
+        }
 
         internal void StopRemainingInputs()
         {
@@ -208,18 +214,14 @@ internal sealed partial class PeerChannel
         public async ValueTask WriteAsync(IRpcClientStreamSink sink, long requestId, CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref _owners);
-            CancellationTokenRegistration registration = default;
             try
             {
-                if (_messages != null)
-                    registration = cancellationToken.UnsafeRegister(static state => ((DeadlineCancellation)state!).Stop(), _messages);
+                // The remote result can stop the physical upload before
+                // this writer acquires its share of the lease.
+                if (cancellationToken.IsCancellationRequested) StopMessages();
                 await _inner.WriteAsync(sink, requestId, cancellationToken).ConfigureAwait(false);
             }
-            finally
-            {
-                registration.Unregister();
-                Leave();
-            }
+            finally { Leave(); }
         }
 
         internal void Leave()

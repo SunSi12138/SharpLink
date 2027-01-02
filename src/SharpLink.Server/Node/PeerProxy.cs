@@ -132,7 +132,7 @@ public sealed partial class PeerSession
         WireCall call = output == null && method.Kind == RpcMethodKind.Unary &&
             !method.HasClientStreams && method.ClientStreamCount == 0
             ? new UnaryCall(this, due, token)
-            : new PeerCall(this, _origin, 0, method, due, token, policy);
+            : new PeerCall(this, _origin, 0, method, due, token, policy, request.Interceptor?.Upload);
         var reserved = Interlocked.Increment(ref _pendingCalls);
         try
         {
@@ -550,6 +550,9 @@ public sealed partial class PeerSession
         }
         finally
         {
+            // An early response can wake this reader before Complete stops
+            // the upload. Inner disposal also returns straight to a wrapper.
+            if (request.Interceptor?.Upload != null) _ = call.StopUpload();
             owner.ObserveOutput(null);
             failure ??= owner.Failure;
             progress?.FinishAttempt(failure);
