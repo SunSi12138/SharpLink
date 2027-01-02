@@ -35,6 +35,43 @@ EXPLICIT = {
             "isolated forced-GC probe",
     },
 }
+# RFC-512, CHANGE-MATRIX.md. Pin the reviewed method arguments independently
+# of the surrounding suite. A missing journal cannot remove a row from the gate.
+CHANGE_MATRIX = dict(total=2227, sha256="98e3c371e6149c9063ceda856a9b85f8418af953a06df393eb289819ae5ef450")
+CHANGE_STEPS = {
+    "AdmissionChangePreservesTheBusyUnaryAndStreamUntilPhysicalReturn": "busyPolicy decision history verified",
+    "CompressionChangePreservesBothDirectionsOfAnAdmittedDuplexAttempt": "busyPolicy decision history verified",
+    "CoordinatedPromotionAtPublicationBarrier": "localResult remoteResult directory released resources",
+    "FinishRolloutAtPublicationBarrier": "current currentRetirement rolloutHandle released withdrawal",
+    "GroupCreationKeepsOneOwnerAcrossPublication": "winner eventObserved nodeDisposed",
+    "GroupDisposalJoinsTheSamePhysicalWithdrawal": "held disposeReturned withdrawal released nodeDisposed",
+    "GroupReplacementChecksTheOriginalRevisionBeforeExchange": "original current released nodeDisposed",
+    "GroupReplacementKeepsItsReceiptAndStreamUntilRelease": "original published held released withdrawal nodeDisposed",
+    "GroupWithdrawalKeepsOneReceiptForPrimaryAndCandidate": "original held withdrawal released nodeDisposed",
+    "ImplicitServiceWriteFollowsReplacementOnTheSameOwner": "writerA writerB releasedA releasedB ownership",
+    "InterceptorReplacementKeepsOneSharedRevisionAndRetiresOnlyItsDirection": "attempts initialOpposite settled cleanup",
+    "ModuleChangesPreserveTheWithdrawnProxyCall": "withdrawn held attempt resumeProxy cleanup",
+    "ModuleDisposalReturnsOnlyItsOwnReference": "retained writerA settled",
+    "ModuleImportKeepsIndependentOwnersAcrossPublication": "dependency releasedDependency settled",
+    "PeerPreferenceChecksStopCancellationAndRevisionBeforeSending": "eventResult writerA",
+    "PeerPreferenceDistinguishesAnInFlightControlFromLocalAcknowledgement": "preferenceRequest preferenceReply resumeWire writerA",
+    "PeerPreferenceKeepsTheAcknowledgedResultAndExistingDownload": "preferenceRequest preferenceReply eventResult writerA",
+    "PolicyChangeChecksPreexistingWritersAndImmediateRetirement": "policy settled",
+    "RolloutPolicyAtPublicationBarrier": "current currentRetirement rolloutHandle released withdrawal",
+    "RolloutPolicyControlsDefaultAdmissionAtPublication": "policy selection health released",
+    "SingleServiceChangeKeepsTheCommittedReceipt": "published held released finalWithdrawal",
+    "SingleServiceChangeRechecksBeforeCommit": "original currentRetirement released",
+    "SingleServiceCreationKeepsOneOwner": "interruptionObserved winner",
+    "SingleServiceDisposalJoinsOneWithdrawal": "disposeRequested disposeReturned withdrawal released",
+    "StageServiceAtPublicationBarrier": "atBarrier original current currentRetirement released",
+    "SynchronousPolicyUpdatesRecheckInsideTheGateAndDeliverTheWinningReceipt": "policy settled",
+    "TargetCreationKeepsTheNameAndItsOriginalHandle": "copy lookup",
+    "TargetDisposalJoinsOneWithdrawalAcrossThePublicationGate": "joining disposed released resolverExits",
+    "TargetPoolChangeRetainsTheSubmittedStreamAndCancelledHandshakeUntilBothExit": "oldPool published held streamExited released",
+    "TargetPublicationRetainsItsReceiptAndPendingResolver": "eventResult published held released resolverExits",
+    "TargetWritersDiscardSupersededSnapshotsBeforePublication": "preparation",
+    "TargetWritersWithoutAConditionObserveTheLastCommittedSnapshot": "writerA writerB released secondReleased",
+}
 INVENTORY = Path(__file__).with_name("release-tests.json")
 
 
@@ -128,6 +165,102 @@ def check_cases(report, expected):
     summary(report["summary"], len(expected), suite)
 
 
+def change_journal(test, required):
+    uid = test["id"]
+    prefix = "RPC_CHANGE_V1 "
+    require(type(test.get("output")) is str, f"Missing output for {uid}")
+    lines = [s for s in test["output"].splitlines() if prefix in s]
+    require(len(lines) == 1 and lines[0].startswith(prefix), f"Missing or duplicate change journal for {uid}")
+
+    def invalid_number(number):
+        raise ValueError(f"Invalid number {number} in change journal for {uid}")
+
+    events = json.loads(lines[0][len(prefix):], object_pairs_hook=unique, parse_constant=invalid_number)
+    require(type(events) is list and events, f"Empty change journal for {uid}")
+    steps = []
+    receipts = {}
+    for i, event in enumerate(events, start=1):
+        require(isinstance(event, dict) and set(event) == {"Order", "Step", "Data"}
+                and type(event["Order"]) is int and event["Order"] == i
+                and isinstance(event["Step"], str) and event["Step"].strip(), f"Invalid observation {i} for {uid}")
+        step, data = event["Step"], event["Data"]
+        steps.append(step)
+        if step == "case":
+            require(data == dict(TestId=uid, DisplayName=test["displayName"]), f"Misattributed change journal for {uid}")
+        elif step in ("before", "after"):
+            require(isinstance(data, dict) and data, f"Missing {step} snapshot for {uid}")
+        elif step == "interrupt":
+            require(isinstance(data, (str, dict)) and data, f"Missing interruption for {uid}")
+        if step == "expectedError":
+            require(isinstance(data, dict) and isinstance(data.get("Type"), str) and data["Type"]
+                    and type(data.get("Cancelled")) is bool and "Code" in data, f"Missing rejection for {uid}")
+        if not isinstance(data, dict):
+            continue
+        if "AffectedContracts" in data or ("Retirement" in data and "RevisionStamp" in data):
+            operation = data.get("OperationId")
+            require(change_id(operation) and type(data.get("AffectedContracts")) is list
+                    and all(type(c) is int for c in data["AffectedContracts"]), f"Invalid receipt for {uid}")
+            require("RevisionStamp" in data and "Retirement" in data, f"Incomplete receipt for {uid}")
+            identity = data["RevisionStamp"], data["AffectedContracts"]
+            require(receipts.setdefault(operation, identity) == identity, f"Inconsistent operation for {uid}")
+            require(isinstance(data["RevisionStamp"], dict)
+                    and set(data["RevisionStamp"]) == {"PublisherEpoch", "RegistrationId", "Revision"}
+                    and isinstance(data["Retirement"], dict)
+                    and set(data["Retirement"]) == {"RemainingCalls", "RemainingStreams", "ReferencesReleased", "Status"},
+                    f"Incomplete receipt for {uid}")
+        stamp = data.get("RevisionStamp", data)
+        if isinstance(stamp, dict) and "PublisherEpoch" in stamp and "RegistrationId" in stamp:
+            require(change_id(stamp["PublisherEpoch"]) and change_id(stamp["RegistrationId"])
+                    and type(stamp.get("Revision")) is int and stamp["Revision"] >= 0, f"Invalid revision for {uid}")
+        drain = data.get("Retirement", data)
+        if isinstance(drain, dict) and "ReferencesReleased" in drain and "Status" in drain:
+            require(type(drain["ReferencesReleased"]) is bool and isinstance(drain["Status"], str) and drain["Status"]
+                    and all(type(drain.get(k)) is int and drain[k] >= 0 for k in ("RemainingCalls", "RemainingStreams")),
+                    f"Invalid retirement for {uid}")
+    require(steps[0] == "case" and steps[-1] == "after"
+            and all(steps.count(s) == 1 for s in ("case", "before", "interrupt", "after"))
+            and steps.index("before") < steps.index("interrupt") and set(required.split()) <= set(steps),
+            f"Missing or out-of-order change observations for {uid}")
+    for index, step in enumerate(steps):
+        if step == "observersStarting":
+            observers = []
+            for item in events[index + 1:]:
+                if item["Step"] == "observersStarting":
+                    break
+                if item["Step"] == "expectedError":
+                    observers.append(item["Data"]["Cancelled"])
+                    if len(observers) == 2:
+                        break
+            require(observers == [True, True], f"Missing observer cancellation for {uid}")
+    if test["methodName"].startswith("PeerPreference"):
+        writer = [e["Data"] for e in events if e["Step"] == "writerA"]
+        revisions = [e["Data"] for e in events if e["Step"] == "writerARevision"]
+        # TaskStatus.RanToCompletion is 5. A remote acknowledgement can
+        # arrive even if the local control task was already cancelled.
+        require(len(writer) == 1 and writer[0]["Status"] in (5, 6, 7)
+                and len(revisions) == int(writer[0]["Status"] == 5)
+                and all(type(r["revision"]) is int and r["revision"] > 0 for r in revisions),
+                f"Missing or unexpected preference result for {uid}")
+
+
+def change_id(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value) \
+        and value != "00000000-0000-0000-0000-000000000000"
+
+
+def check_change_matrix(report):
+    rows = {}
+    for group in report["groups"]:
+        for test in group["tests"]:
+            method = test["methodName"]
+            if method in CHANGE_STEPS:
+                uid = test["id"]
+                require(uid not in rows and f".{method}(" in uid, f"Duplicate or inconsistent change test {uid}")
+                change_journal(test, CHANGE_STEPS[method])
+                rows[uid] = test["displayName"]
+    require(fingerprint(rows) == CHANGE_MATRIX, "Incomplete or mismatched RFC-512 change matrix")
+
+
 def receipt(directory, platform, commit, run, attempt, generations):
     reviewed = read(INVENTORY)
     require(set(reviewed) == set(SUITES), "Incomplete suite inventory")
@@ -157,6 +290,8 @@ def receipt(directory, platform, commit, run, attempt, generations):
             require(uid in cases, f"Missing explicit probe {uid}")
             del cases[uid]
         check_cases(report, cases)
+        if suite == "SharpLink.IntegrationTests":
+            check_change_matrix(report)
         starts = [s["startTimeMs"] for s in report["spans"] if s["source"] == "TUnit" and s["spanType"] == "test body"]
         results[suite] = dict(**observed, publication=generation, summary=report["summary"],
                               firstMs=min(starts), lastMs=max(starts), explicitNotRun=explicit,

@@ -55,6 +55,15 @@ class ReleaseTests(unittest.TestCase):
                                   steps=[dict(name=s, conclusion="success") for s in gate["SUITES"].values()]))
             for number, suite in enumerate(gate["SUITES"]):
                 listing, report = fixture(suite, generation * 10 + number + 1, systems[0] + "15")
+                if suite == "SharpLink.IntegrationTests":
+                    # These two synthetic rows stand in only for this miniature offline fixture.
+                    change_inventory = gate["fingerprint"]({t["uid"]: t["displayName"] for t in listing["tests"]})
+                    for row in report["groups"][0]["tests"]:
+                        data = dict(TestId=row["id"], DisplayName=row["displayName"])
+                        events = [("case", data), ("before", {"Revision": 0}), ("interrupt", "writer"),
+                                  ("settled", {"Revision": 1}), ("after", {"Revision": 1})]
+                        row["output"] = "RPC_CHANGE_V1 " + json.dumps([
+                            dict(Order=i, Step=step, Data=data) for i, (step, data) in enumerate(events, 1)])
                 for key in gate["EXPLICIT"].get(suite, {}):
                     listing["tests"].append(dict(uid=f"{suite}.{key}", displayName="Probe",
                                                  type=dict(assemblyFullName=suite)))
@@ -64,7 +73,8 @@ class ReleaseTests(unittest.TestCase):
                 inventory[suite] = gate["fingerprint"](gate["discovered"](path, suite))
         baseline = self.root / "inventory.json"
         write(baseline, inventory)
-        patched = patch.dict(gate["receipt"].__globals__, INVENTORY=baseline)
+        patched = patch.dict(gate["receipt"].__globals__, INVENTORY=baseline,
+                             CHANGE_MATRIX=change_inventory, CHANGE_STEPS={"Read": "settled"})
         patched.start()
         self.addCleanup(patched.stop)
         for os in gate["PLATFORMS"]:
@@ -100,6 +110,75 @@ class ReleaseTests(unittest.TestCase):
         write(path, report)
         with self.assertRaisesRegex(ValueError, "Unexpected"):
             self.receipt()
+
+    def test_receipt_and_replay_reject_missing_duplicated_or_foreign_journals(self):
+        path = self.root / "Linux" / "SharpLink.IntegrationTests-net10.0.tunit-report.json"
+        original = gate["read"](path)
+        first, second = original["groups"][0]["tests"]
+        body = first["output"]
+        for output in (None, "", "RPC_CHANGE_V1 []", body + "\n" + body, second["output"],
+                       body.replace("Read(1)", "Read(2)"), body.replace("RPC_CHANGE_V1 ", "RPC_CHANGE_V2 "),
+                       body.replace('"Order": 1', '"Order": 1, "Order": 1'),
+                       body.replace('"Order": 1', '"Order": true'),
+                       body.replace('"Order": 3', '"Order": 5'),
+                       body.replace('"interrupt"', '"before"'),
+                       body.replace('"before"', '"wrong"').replace('"interrupt"', '"before"')
+                       .replace('"wrong"', '"interrupt"'), body.replace('"settled"', '"pending"')):
+            with self.subTest(output=output):
+                report = gate["read"](path)
+                report["groups"][0]["tests"][0]["output"] = output
+                write(path, report)
+                with self.assertRaises(ValueError):
+                    self.receipt()
+                with self.assertRaises(ValueError):
+                    self.replay()
+        write(path, original)
+        self.replay()
+
+    def test_change_matrix_requires_the_reviewed_membership_and_two_cancelled_observers(self):
+        path = self.root / "Linux" / "SharpLink.IntegrationTests-net10.0.tunit-report.json"
+        report = gate["read"](path)
+        first, second = report["groups"][0]["tests"]
+        check = gate["check_change_matrix"]
+        check(report)
+        for tests in ([first], [second, second], [], [first, dict(second, methodName="Other")]):
+            with self.subTest(tests=tests), self.assertRaises(ValueError):
+                check(dict(groups=[dict(tests=tests)]))
+
+        events = json.loads(first["output"].split(" ", 1)[1])
+        error = dict(Type="OperationCanceledException", Cancelled=True, Code=None)
+        events[-1:-1] = [dict(Step="observersStarting", Data={}), dict(Step="expectedError", Data=error),
+                         dict(Step="expectedError", Data=error.copy())]
+        for i, event in enumerate(events, 1):
+            event["Order"] = i
+        first["output"] = "RPC_CHANGE_V1 " + json.dumps(events)
+        check(report)
+        events[-2]["Data"]["Cancelled"] = False
+        first["output"] = "RPC_CHANGE_V1 " + json.dumps(events)
+        with self.assertRaisesRegex(ValueError, "observer cancellation"):
+            check(report)
+
+    def test_changed_revision_invalid_contracts_or_impossible_retirement_fail_the_receipt(self):
+        path = self.root / "Linux" / "SharpLink.IntegrationTests-net10.0.tunit-report.json"
+        report = gate["read"](path)
+        test = report["groups"][0]["tests"][0]
+        epoch, owner, operation = (f"00000000-0000-0000-0000-{n:012d}" for n in (1, 2, 3))
+        stamp = dict(PublisherEpoch=epoch, RegistrationId=owner, Revision=1)
+        drain = dict(ReferencesReleased=True, Status="RanToCompletion", RemainingCalls=0, RemainingStreams=0)
+        receipt = dict(OperationId=operation, RevisionStamp=stamp, AffectedContracts=[42], Retirement=drain)
+        events = json.loads(test["output"].split(" ", 1)[1])
+        events[3]["Data"] = receipt
+        events[-1]["Data"] = receipt
+        test["output"] = "RPC_CHANGE_V1 " + json.dumps(events)
+        gate["check_change_matrix"](report)
+        for changed in (dict(AffectedContracts=[False]), dict(AffectedContracts=[]),
+                        dict(RevisionStamp=dict(stamp, Revision=2)), dict(OperationId=""),
+                        dict(Retirement=dict(drain, RemainingCalls=-1)),
+                        dict(Retirement=dict(drain, ReferencesReleased=1))):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                events[-1]["Data"] = dict(receipt, **changed)
+                test["output"] = "RPC_CHANGE_V1 " + json.dumps(events)
+                gate["check_change_matrix"](report)
 
     def test_full_replay_requires_the_original_attempt_and_real_steps(self):
         self.replay()
