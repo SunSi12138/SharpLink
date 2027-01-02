@@ -1,6 +1,8 @@
 // Cross-process acceptance for live prices, expiring identities and bounded streams.
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
+import { stringifyJson } from './json.mjs';
+import { RpcClient, RpcError } from './rpc.mjs';
 import { withGateway } from './stdio-wire.mjs';
 
 const jsonrpc = '2.0';
@@ -241,9 +243,77 @@ async function bounded(wire) {
   failed(replies.find(m => m.id === 'eof'), 'eof', -32003, 'Unavailable');
 }
 
+async function slowReaders(wire) {
+  // Keep both queues observable after the iterators release their registrations.
+  // Measure UTF-8 JSON payloads, excluding framing, runtime overhead and RSS.
+  const queues = [];
+
+  function buffered() {
+    let items = 0, bytes = 0;
+    for (const queue of queues) {
+      items += queue.length;
+      for (const item of queue) bytes += Buffer.byteLength(stringifyJson(item));
+    }
+    return [items, bytes];
+  }
+
+  async function consume(start) {
+    const prices = peer.stream('IQuotes.WatchAsync', [start, 2]);
+    const first = await prices.next();
+    assert(!first.done && first.value === start, 'Lost buffered output');
+    await assert.rejects(prices.next(), error =>
+      error instanceof RpcError && error.code === -32001 && error.data.code === 'Cancelled');
+  }
+
+  class SlowReader extends RpcClient {
+    async read() {
+      await super.read();
+      if (!this.streams.size) return; // Negotiation
+      const stream = [...this.streams.values()].at(-1);
+      if (!stream.queue.length) return; // Acceptance
+      assert.deepEqual([stream.accepted, stream.received, stream.credit], [true, 1, false]);
+      queues.push(stream.queue);
+      if (queues.length === 1) {
+        // Let a nested reader run before the outer iterator can dequeue.
+        assert.deepEqual(buffered(), [1, 3]);
+        await consume(1_000_000);
+        assert.deepEqual(buffered(), [1, 3]);
+        return;
+      }
+
+      assert.deepEqual([this.limits.maxActiveStreams, this.limits.window], [2, 1]);
+      assert.deepEqual(queues.map(queue => queue.length), [1, 1]);
+      this.peak = [this.streams.size, this.pending.size, ...buffered()];
+      assert.deepEqual(this.peak, [2, 2, 2, 10]);
+      await assert.rejects(this.stream('IQuotes.WatchAsync', [1, 2]).next(), /Too many active streams/);
+
+      // EOF with both output credits exhausted. Route one terminal per ID
+      // in either order before resuming either consumer.
+      wire.writer.end();
+      for (const remaining of [1, 0]) {
+        await super.read();
+        assert.equal(this.pending.size, remaining);
+        assert.deepEqual(buffered(), this.peak.slice(2));
+      }
+    }
+  }
+
+  const peer = new SlowReader(wire);
+  await consume(100);
+  const final = [peer.streams.size, peer.pending.size, ...buffered()];
+  assert.deepEqual(final, [0, 0, 0, 0]);
+  console.log('Node', wire.framed ? 'Content-Length' : 'NDJSON',
+    '(streams, pending, queuedItems, queuedJsonBytes) peak', peer.peak, 'final', final);
+}
+
 for (const [mode, scenario] of [
   ['--stdio', rollover], ['--stdio', expiry], ['--stdio', bounded], ['--stdio-content-length', bounded],
 ]) {
   await withGateway([mode, ...process.argv.slice(2), '--' + scenario.name], scenario);
   console.log('Node', mode, scenario.name, 'streams/1 passed');
+}
+
+for (const mode of ['--stdio', '--stdio-content-length']) {
+  await withGateway([mode, ...process.argv.slice(2), '--bounded'], slowReaders);
+  console.log('Node', mode, 'slowReaders streams/1 passed');
 }

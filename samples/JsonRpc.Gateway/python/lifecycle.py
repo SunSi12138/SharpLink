@@ -1,7 +1,9 @@
 """Cross-process acceptance for live prices, expiring identities and bounded streams."""
+import json
 import sys
 import time
 
+from rpc import RpcClient, RpcError
 from streams import check, request, run
 from wire import require
 
@@ -230,7 +232,70 @@ def bounded(wire):
     failed(replies[1], "eof", -32003, "Unavailable")
 
 
+def slow_readers(wire):
+    # Keep both queues observable after the iterators release their registrations.
+    # Measure UTF-8 JSON payloads, excluding framing, interpreter overhead and RSS.
+    queues = []
+
+    def buffered():
+        return (sum(map(len, queues)),
+                sum(len(json.dumps(item).encode()) for queue in queues for item in queue))
+
+    def consume(start):
+        prices = peer.stream("IQuotes.WatchAsync", [start, 2])
+        require(next(prices) == start, "Lost buffered output")
+        try:
+            next(prices)
+            raise AssertionError("Unexpected second output")
+        except RpcError as error:
+            check((error.code, error.data["code"]), (-32001, "Cancelled"))
+
+    class SlowReader(RpcClient):
+        def read(self):
+            super().read()
+            if not self.streams:
+                return  # Negotiation
+            stream = next(reversed(self.streams.values()))
+            if not stream.queue:
+                return  # Acceptance
+            check((stream.accepted, stream.received, stream.credit), (True, 1, False))
+            queues.append(stream.queue)
+            if len(queues) == 1:
+                # Let a nested reader run before the outer iterator can dequeue.
+                check(buffered(), (1, 3))
+                consume(1_000_000)
+                check(buffered(), (1, 3))
+                return
+
+            check((self.limits["maxActiveStreams"], self.limits["window"]), (2, 1))
+            check([len(queue) for queue in queues], [1, 1])
+            self.peak = len(self.streams), len(self.pending), *buffered()
+            check(self.peak, (2, 2, 2, 10))
+            try:
+                next(self.stream("IQuotes.WatchAsync", [1, 2]))
+                raise AssertionError("Expected local stream limit")
+            except BufferError as error:
+                require(str(error) == "Too many active streams", "Unexpected stream limit")
+
+            # EOF with both output credits exhausted. Route one terminal per ID
+            # in either order before resuming either consumer.
+            wire.writer.close()
+            for remaining in (1, 0):
+                super().read()
+                check(len(self.pending), remaining)
+                check(buffered(), self.peak[2:])
+
+    peer = SlowReader(wire)
+    consume(100)
+    final = len(peer.streams), len(peer.pending), *buffered()
+    check(final, (0, 0, 0, 0))
+    print("Python", "Content-Length" if wire.framed else "NDJSON",
+          "(streams, pending, queuedItems, queuedJsonBytes) peak", peer.peak, "final", final)
+
+
 if __name__ == "__main__":
     for scenario in (rollover, expiry, bounded):
         run([*sys.argv[1:], "--" + scenario.__name__], False, scenario)
     run([*sys.argv[1:], "--bounded"], True, bounded)
+    for framed in (False, True):
+        run([*sys.argv[1:], "--bounded"], framed, slow_readers)
