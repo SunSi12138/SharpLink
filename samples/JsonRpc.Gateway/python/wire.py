@@ -11,7 +11,6 @@ from contextlib import contextmanager
 
 HOST = "127.0.0.1"
 PORT = int(os.getenv("SHARPLINK_SAMPLE_PORT", "5088"))
-TOKEN = os.environ["SHARPLINK_SAMPLE_TOKEN"]
 LIMIT = 1024 * 1024
 TIMEOUT = 8
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -25,7 +24,7 @@ def require(ok, detail):
 def post(message, status=200, authenticated=True):
     headers = {"Content-Type": "application/json"}
     if authenticated:
-        headers["Authorization"] = "Bearer " + TOKEN
+        headers["Authorization"] = "Bearer " + os.environ["SHARPLINK_SAMPLE_TOKEN"]
     connection = http.client.HTTPConnection(HOST, PORT, timeout=TIMEOUT)
     try:
         connection.request("POST", "/rpc", json.dumps(message).encode(), headers)
@@ -83,7 +82,7 @@ class Peer:
                 if opcode == 9:
                     self._frame(10, control)
                 continue
-            require(not closing and opcode == (0 if started else 1), "Expected a text message")
+            require(opcode == (0 if started else 1), "Expected a text message")
             require(len(payload) + size <= LIMIT, "Oversized WebSocket message")
             payload.extend(self._read(size))
             started = True
@@ -92,19 +91,26 @@ class Peer:
                 frames = message if isinstance(message, list) else [message]
                 require(frames and all(isinstance(frame, dict) and frame.get("jsonrpc") == "2.0"
                                        for frame in frames), message)
-                return message
+                if not closing:
+                    return message
+                # A notification may already be in flight after the last result.
+                require(all(isinstance(frame.get("method"), str) and "id" not in frame for frame in frames),
+                        "Expected a notification or WebSocket close")
+                payload.clear()
+                started = False
 
 
 @contextmanager
 def websocket(path="/rpc/ws"):
     require(path in ("/rpc/ws", "/rpc/peer"), "Unknown sample endpoint")
     key = base64.b64encode(secrets.token_bytes(16)).decode()
-    require("\r" not in TOKEN and "\n" not in TOKEN, "Use a single-line token")
+    token = os.environ["SHARPLINK_SAMPLE_TOKEN"]
+    require("\r" not in token and "\n" not in token, "Use a single-line token")
     with socket.create_connection((HOST, PORT), TIMEOUT) as sock, sock.makefile("rb") as reader:
         sock.sendall((
             f"GET {path} HTTP/1.1\r\nHost: {HOST}:{PORT}\r\n"
             "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
-            f"Sec-WebSocket-Key: {key}\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+            f"Sec-WebSocket-Key: {key}\r\nAuthorization: Bearer {token}\r\n\r\n"
         ).encode("ascii"))
         status = reader.readline(4096)
         require(status.startswith(b"HTTP/1.1 101 "), f"WebSocket upgrade failed {status!r}")

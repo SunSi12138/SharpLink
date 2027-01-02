@@ -26,7 +26,7 @@ for await (const item of peer.stream('IMath.Double', {}, { x: [3, 5, 8] })) doub
 const total = await peer.upload('IMath.Sum', {}, { y: [22], x: [12, 8] });
 ```
 
-Python 提前结束迭代时请显式调用 `close()`，或使用 [contextlib.closing](python/stdio.py)。Node.js 使用 [for await 循环中的 break](node/stdio.mjs)。两个模块都发送取消并读取原请求 ID 的终态。
+Python 提前结束迭代时请显式调用 `close()`，或使用 [contextlib.closing](python/stdio.py)。Node.js 使用 [for await 循环中的 break](node/stdio.mjs)。如果原请求还没有终态，两个模块都会发送一次取消，读到原请求 ID 的结果或错误才释放调用。最后一项和取消相遇时，网关可能已经选定成功。此时仍要核对输入槽已关闭、输出 `complete` 和最终项数。取消后收到的信用不会重新启动上传。
 
 ## 逐帧检查
 

@@ -160,6 +160,8 @@ export class RpcClient {
     this.nextId = 1;
     this.nextCall = 1;
     this.activeCallbacks = 0;
+    this.notifications = { active: 0, dropped: 0, failed: 0 };
+    this.cancellations = { active: 0, dropped: 0, failed: 0 };
     this.pending = new Map();
     this.streams = new Map();
     this.handlers = new Map();
@@ -303,17 +305,26 @@ export class RpcClient {
       if (id !== undefined) this.send({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found' } });
       return;
     }
+    if (id === undefined) {
+      // A notification has no response. Keep cancellation handlers available
+      // even when requests and ordinary notifications await the same work.
+      const stats = method === '$/cancelRequest' ? this.cancellations : this.notifications;
+      if (stats.active >= this.maxBuffered) {
+        stats.dropped++;
+        return;
+      }
+      stats.active++;
+      try { await handler(params); }
+      catch { stats.failed++; }
+      finally { stats.active--; }
+      return;
+    }
     if (this.activeCallbacks >= this.maxBuffered) {
-      if (id === undefined) throw new Error('Too many callbacks');
       this.send({ jsonrpc: '2.0', id, error: { code: -32004, message: 'Too many callbacks' } });
       return;
     }
     this.activeCallbacks++;
     try {
-      if (id === undefined) {
-        await handler(params);
-        return;
-      }
       const reply = { jsonrpc: '2.0', id };
       try {
         reply.result = (await handler(params)) ?? null;
