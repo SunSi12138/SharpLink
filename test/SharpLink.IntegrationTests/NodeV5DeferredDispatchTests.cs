@@ -23,6 +23,82 @@ public sealed partial class NodeV5Tests
     }
 
     [Test]
+    [NotInParallel]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task SuccessfulCallReturnsAdmissionAfterCallbackBeforeAStalledResponseFlush(bool observe)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = guard.Token;
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source == NodeTelemetry.ActivitySource,
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded
+        };
+        if (observe) ActivitySource.AddActivityListener(listener);
+        using var resume = new ManualResetEventSlim();
+        var writing = CreditSignal();
+        var flush = CreditSignal();
+        var callback = CreditSignal();
+        var first = new DispatchProbe(token =>
+        {
+            token.Register(() =>
+            {
+                callback.TrySetResult();
+                resume.Wait(ct);
+            });
+            return Task.CompletedTask;
+        }, Task.CompletedTask);
+        var second = new DispatchProbe(_ => Task.CompletedTask, Task.CompletedTask);
+        var activations = 0;
+        var wire = new RecoveryWire
+        {
+            WriteBatch = async (direction, writer, bytes, token) =>
+            {
+                if (direction == 1 && bytes.Length >= 16 && (PeerOp)bytes.Span[1] == PeerOp.Response &&
+                    writing.TrySetResult())
+                    await flush.Task.WaitAsync(token);
+                return await writer.WriteAsync(bytes, token);
+            }
+        };
+        await using var server = SharpLinkNode.CreateBuilder()
+            .Listen("api", _ => ValueTask.FromResult<IServerTransportListener>(wire)).AllowAnonymous("api").Build();
+        await server.UpdateAdmissionAsync(new(1, 1, 1, 1), cancellationToken: ct);
+        await using var service = await server.CreateServiceAsync<IJsonQuotaProbe>(_ =>
+            Interlocked.Increment(ref activations) == 1 ? first : second, RpcLifetime.Call, Expose.On("api"), ct);
+        await using var client = SharpLinkNode.CreateBuilder().Dial("api", () => new RecoveryDialer(wire))
+            .AllowAnonymous("api").Build();
+        await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
+        await using var slow = await client.OpenSessionAsync("api", ct);
+        await using var free = await client.OpenSessionAsync("api", ct);
+        var next = free.GetProxy<IJsonQuotaProbe>();
+        var pending = slow.GetProxy<IJsonQuotaProbe>().Hold(11, ct).AsTask();
+        try
+        {
+            await Task.WhenAll(writing.Task, callback.Task).WaitAsync(ct);
+            Check(server.AdmissionSnapshot.Active == 1 && first.Disposals == 0 && !pending.IsCompleted,
+                "The application lease did not cover the running callback.");
+            await ExpectAsync<SharpLinkException>(() => next.Hold(22, ct).AsTask(),
+                error => error.Code == SharpLinkErrorCode.ResourceExhausted &&
+                    error.DetailCode == SharpLinkErrorDetails.ResourceExhausted.AdmissionConcurrency);
+            resume.Set();
+            await first.Disposing.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            while (server.AdmissionSnapshot.Active != 0) await Task.Delay(1, ct);
+            Check(await next.Hold(33, ct) == 33 && !pending.IsCompleted && first.Disposals == 1,
+                "The writer kept the only business permit after the callback and disposal finished.");
+        }
+        finally
+        {
+            resume.Set();
+            flush.TrySetResult();
+        }
+        Check(await pending.WaitAsync(ct) == 11 && activations == 2, "The pending response was not delivered once.");
+        while (server.AdmissionSnapshot.Active != 0) await Task.Delay(1, ct);
+        Check(first.Disposals == 1 && second.Disposals == 1 && server.AdmissionSnapshot == default,
+            "A stale response released the wrong service or returned the permit twice.");
+    }
+
+    [Test]
     public async Task FaultedDeferredDisposalReturnsOnlyItsOwnPermitAfterSameSessionDispatchReuse()
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
