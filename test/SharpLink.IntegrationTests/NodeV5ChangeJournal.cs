@@ -19,6 +19,8 @@ public sealed partial class NodeV5Tests
         internal ChangeJournal()
         {
             Check(Current == null, "Nested change journals would misattribute a test observation.");
+            var metadata = TUnit.Core.TestContext.Current!.Metadata;
+            Step("case", new { metadata.TestDetails.Identity.TestId, metadata.DisplayName });
             Active.Value = this;
         }
 
@@ -46,6 +48,7 @@ public sealed partial class NodeV5Tests
             {
                 receipt.OperationId,
                 receipt.RevisionStamp,
+                AffectedContracts = receipt.AffectedContracts.ToArray(),
                 Retirement = Snapshot(receipt.Retirement)
             });
 
