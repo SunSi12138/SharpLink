@@ -147,7 +147,12 @@ public sealed partial class PeerSession
             if (output == null) request.Interceptor?.ObserveAttempt(call);
             if (customClock)
             {
-                call.Cancellation.ArmOutbound(ref deadline, _node.Clock);
+                // A reply or cancellation can release the logical pipeline while
+                // FinishAsync still waits for a physical receipt. Pin the custom
+                // clock before submission, since shutdown can forbid new leases
+                // before the continuation runs. Uploads already own a producer.
+                call.Cancellation.ArmOutbound(ref deadline, _node.Clock,
+                    method.HasClientStreams ? null : _node.HoldProducer());
                 if (call.TimedOut) throw Deadline();
             }
             request.CheckCancellation(token);

@@ -89,9 +89,13 @@ internal sealed class DeadlineCancellation : IDisposable
 
     // Outbound setup still owns the unarmed source until it returns.
     // A synchronous tick or cancellation wins over a later factory failure.
-    internal void ArmOutbound(ref RpcDeadline deadline, TimeProvider clock)
+    internal void ArmOutbound(ref RpcDeadline deadline, TimeProvider clock, IDisposable? lifetime = null)
     {
         System.Diagnostics.Debug.Assert(_timer == null);
+        // The optional node lease is the bottom of the timer stack. Even
+        // cancellation or a factory failure before the first timer leaves it
+        // owned by Dispose, alongside any later deadline corrections.
+        _timer = lifetime;
         try { ArmEarlier(ref deadline, clock); }
         catch (Exception) when (IsSignalled) { }
     }
@@ -151,8 +155,9 @@ internal sealed class DeadlineCancellation : IDisposable
 
         public void Dispose()
         {
-            try { first.Dispose(); }
-            finally { correction.Dispose(); }
+            // Unwind in reverse order so no timer outlives the clock lease.
+            try { correction.Dispose(); }
+            finally { first.Dispose(); }
         }
     }
 
