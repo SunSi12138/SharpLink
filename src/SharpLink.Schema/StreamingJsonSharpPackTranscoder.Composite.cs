@@ -177,7 +177,8 @@ public static partial class StreamingJsonSharpPackTranscoder
             return;
         }
         if (wire != expected) throw Violation($"Unexpected wire type for '{f.Name}'.");
-        ReadItem(ref input, types, index, f.IsLengthDelimited, w, f.IsNullable);
+        // An inline string with a non-null key must carry a nonnegative length.
+        ReadItem(ref input, types, index, f.IsLengthDelimited, w, f.IsLengthDelimited && f.IsNullable);
     }
 
     private static void WriteCollection(ref Utf8JsonReader r, IReadOnlyList<SchemaTypeDescriptor> types,

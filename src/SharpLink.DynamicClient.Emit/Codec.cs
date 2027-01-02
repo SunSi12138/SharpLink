@@ -197,7 +197,9 @@ internal sealed class Edge<T>(Codec<T> codec, SchemaFieldDescriptor field)
             Wire.EnsureFullyConsumed(nested);
         }
         else value = _payload.Read(ref input);
-        if (value is null && !_allowsNullProjection) throw Wire.DataLoss("Unexpected null field.");
+        // Inline tagged fields encode null only in the key, never in a second payload marker.
+        if (value is null && (!_allowsNullProjection || field.FieldId != 0 && !field.IsLengthDelimited))
+            throw Wire.DataLoss("Unexpected null field.");
         return value;
     }
 }
