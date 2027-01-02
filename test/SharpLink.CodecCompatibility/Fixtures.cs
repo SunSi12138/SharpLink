@@ -75,6 +75,7 @@ internal sealed class Fixture<T> : IFixture where T : struct
         RuntimeManifest consumer)
     {
         var localBytes = Serialize();
+        var differing = FixtureRegistry.FindDifferences(producerBytes, localBytes);
         var entry = new VerificationEntry
         {
             Producer = producer.PlatformTag,
@@ -92,7 +93,8 @@ internal sealed class Fixture<T> : IFixture where T : struct
             ConsumerLocalWireHash = Hash(localBytes),
             ExpectedLogicalValue = ExpectedLogicalValue,
             ByteForByteEquality = producerBytes.AsSpan().SequenceEqual(localBytes),
-            FirstDifferingByteOffset = FindFirstDifference(producerBytes, localBytes)
+            FirstDifferingByteOffset = differing.Count == 0 ? null : differing[0],
+            DifferingByteOffsets = differing
         };
 
         if (producerBytes.Length != Size || producerCase.Size != Size)
@@ -190,18 +192,6 @@ internal sealed class Fixture<T> : IFixture where T : struct
 
     private static string Hash(ReadOnlySpan<byte> bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
 
-    private static int? FindFirstDifference(ReadOnlySpan<byte> left, ReadOnlySpan<byte> right)
-    {
-        var common = Math.Min(left.Length, right.Length);
-        for (var index = 0; index < common; index++)
-        {
-            if (left[index] != right[index])
-                return index;
-        }
-
-        return left.Length == right.Length ? null : common;
-    }
-
     private sealed class SequenceSegment : ReadOnlySequenceSegment<byte>
     {
         internal SequenceSegment(ReadOnlyMemory<byte> memory)
@@ -228,6 +218,21 @@ internal static class FixtureRegistry
     internal static IReadOnlyList<IFixture> All { get; } = CreateFixtures();
 
     internal static IReadOnlyDictionary<string, IFixture> ById { get; } = All.ToDictionary(static fixture => fixture.Id, StringComparer.Ordinal);
+
+    internal static List<int> FindDifferences(ReadOnlySpan<byte> left, ReadOnlySpan<byte> right)
+    {
+        var offsets = new List<int>();
+        var length = Math.Max(left.Length, right.Length);
+        for (var i = 0; i < length; i++)
+        {
+            if (i >= left.Length || i >= right.Length || left[i] != right[i])
+                offsets.Add(i);
+        }
+        return offsets;
+    }
+
+    internal static bool SameDateTimeOffset(DateTimeOffset left, DateTimeOffset right)
+        => left.Ticks == right.Ticks && left.UtcTicks == right.UtcTicks && left.Offset == right.Offset;
 
     internal static List<PaddingPoisonResult> RunPaddingPoison()
     {
@@ -316,7 +321,7 @@ internal static class FixtureRegistry
 
             new Fixture<DateOnly>("DateOnlyRaw", "builtin-semantic-raw", new DateOnly(2026, 8, 20)),
             new Fixture<DateTime>("DateTimeRaw", "builtin-semantic-raw", new DateTime(2026, 8, 20, 12, 34, 56, DateTimeKind.Utc), static (left, right) => left.Ticks == right.Ticks && left.Kind == right.Kind),
-            new Fixture<DateTimeOffset>("DateTimeOffsetRaw", "builtin-semantic-raw", new DateTimeOffset(2026, 8, 20, 12, 34, 56, TimeSpan.FromHours(8)), static (left, right) => left.Ticks == right.Ticks && left.UtcTicks == right.UtcTicks && left.Offset == right.Offset),
+            new Fixture<DateTimeOffset>("DateTimeOffsetRaw", "builtin-semantic-raw", new DateTimeOffset(2026, 8, 20, 12, 34, 56, TimeSpan.FromHours(8)), SameDateTimeOffset),
             new Fixture<TimeOnly>("TimeOnlyRaw", "builtin-semantic-raw", new TimeOnly(12, 34, 56, 789)),
             new Fixture<TimeSpan>("TimeSpanRaw", "builtin-semantic-raw", TimeSpan.FromTicks(1234567890123)),
             new Fixture<Index>("IndexRaw", "builtin-semantic-raw", new Index(7, fromEnd: true)),
@@ -382,9 +387,7 @@ internal static class FixtureRegistry
         var logicalEqual = EqualityComparer<T>.Default.Equals(valueA, valueB);
         var wireA = SerializeValue(in valueA);
         var wireB = SerializeValue(in valueB);
-        var differing = Enumerable.Range(0, Math.Min(wireA.Length, wireB.Length)).Where(index => wireA[index] != wireB[index]).ToList();
-        if (wireA.Length != wireB.Length)
-            differing.Add(Math.Min(wireA.Length, wireB.Length));
+        var differing = FindDifferences(wireA, wireB);
 
         var padding = FindPaddingOffsets<T>(fields);
         return new PaddingPoisonResult

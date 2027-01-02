@@ -245,6 +245,9 @@ internal sealed class VerificationEntry : IJsonOnDeserialized
     public bool? SegmentedLogicalEquality { get; set; }
     public bool ByteForByteEquality { get; set; }
     public int? FirstDifferingByteOffset { get; set; }
+    // Legacy and portable representation-only rows may lack this observation.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<int>? DifferingByteOffsets { get; set; }
     public string Classification { get; set; } = string.Empty;
     public bool Blocking { get; set; }
     public string ExpectedLogicalValue { get; set; } = string.Empty;

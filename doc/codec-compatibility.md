@@ -149,6 +149,20 @@ compilation mode. Its diagnostic value text may only show the type name. The
 comparison itself always uses the typed values, not the text. If a toolchain is
 unavailable, report the missing edges; a partial graph cannot pass `runtime-pair`.
 
+Each new typed verification row records `differingByteOffsets` for the actual
+producer bytes and the consumer's encoding in that verification process. Offsets
+are zero-based, strictly increasing and include any extra bytes when lengths
+differ. An empty array means byte equality. A missing array in an old report
+means the full comparison was not retained. The current `runtime-pair` summary
+requires the array, checks it against the first difference, equality flag, sizes
+and hashes, and checks repeated comparisons of the same two byte strings in
+either order. Rebuild and rerun all four lanes for current evidence.
+
+The desktop probe also checks that five time-bearing containers reject a
+different offset for the same UTC instant. These controls run separately from
+the corpus rows. The comparison checks the original fields, local ticks, UTC
+ticks and offset on both contiguous and segmented reads.
+
 ### Reading and retaining results
 
 - Preserve the run URL, build inputs, binary and corpus SHA-256 digests, versioned
