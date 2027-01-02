@@ -134,6 +134,8 @@ public static class NodeTelemetry
         }
     }
 
+    internal static bool CallsEnabled => Calls.Enabled || Duration.Enabled || ActivitySource.HasListeners();
+
     internal static Scope? Begin(bool inbound, RpcMethodDescriptor method, PeerTransportRole? role = null,
         bool attempt = false, long started = 0, RpcFailureTrace? shared = null)
         => (attempt ? Attempts.Enabled : Calls.Enabled || Duration.Enabled) || ActivitySource.HasListeners()
