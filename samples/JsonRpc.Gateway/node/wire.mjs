@@ -155,7 +155,13 @@ export class Peer {
       let message = await this.reading;
       while (message !== undefined) message = await this.readMessage();
     } else {
-      assert.equal(await this.readMessage(), undefined, 'Expected WebSocket close');
+      // Notifications can follow the last result before the peer sees our
+      // close. An idle connection still has no outstanding response.
+      for (let message; (message = await this.readMessage()) !== undefined;) {
+        const frames = Array.isArray(message) ? message : [message];
+        assert(frames.every(frame => typeof frame.method === 'string' && !('id' in frame)),
+          'Expected a notification or WebSocket close');
+      }
     }
   }
 }

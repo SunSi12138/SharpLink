@@ -75,7 +75,7 @@ class Stream {
 
   *produce(slot) {
     // A final credit can cross a half-close. Never restart a stopped input.
-    if (!this.positions.has(slot)) return;
+    if (this.cancelling || !this.positions.has(slot)) return;
     let seq = this.positions.get(slot);
     const values = this.input(slot, seq);
     if (seq < values.length) {
@@ -285,7 +285,9 @@ export class RpcClient {
     }
     if (!('id' in message) && method.startsWith('$/stream/')) {
       const opening = this.streams.get(params.call);
-      if (opening && !opening.reply && !opening.cancelling) {
+      // A success can beat a consumer's cancel. Still process stop and
+      // complete, but never restart an input or replace a local failure.
+      if (opening && !opening.reply && !('failure' in opening)) {
         // Write outside validation. A failed transport may already have sent bytes.
         for (const [event, fields] of opening.responses(method, params)) opening.send(event, fields);
       }
@@ -355,7 +357,7 @@ export class RpcClient {
           yield opening.queue.shift();
           resumed = true;
         } finally {
-          if (!resumed && !opening.reply) {
+          if (!resumed) {
             opening.cancel();
             try {
               await opening.result();

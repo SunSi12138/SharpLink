@@ -92,7 +92,7 @@ class Stream(Pending):
 
     def produce(self, slot):
         # A final credit can cross a half-close. Never restart a stopped input.
-        if slot not in self.positions:
+        if self.cancelling or slot not in self.positions:
             return
         seq = self.positions[slot]
         values = self.input(slot, seq)
@@ -251,7 +251,9 @@ class RpcClient:
                 after_reply()
         elif method.startswith("$/stream/"):
             opening = self.streams.get(params["call"])
-            if opening is not None and opening.reply is None and not opening.cancelling:
+            # A success can beat a consumer's cancel. Still process stop and
+            # complete, but never restart an input or replace a local failure.
+            if opening is not None and opening.reply is None and opening.failure is None:
                 # Write outside validation. A failed transport may already have sent bytes.
                 for event, fields in opening.responses(method, params):
                     opening.send(event, **fields)
@@ -279,13 +281,12 @@ class RpcClient:
                     opening.send("credit", slot="$out", credit=1)
                     opening.credit = True
         except GeneratorExit:
-            if opening.reply is None:
-                opening.cancel()
-                try:
-                    opening.result()
-                except RpcError as error:
-                    if error.code != -32001:
-                        raise
+            opening.cancel()
+            try:
+                opening.result()
+            except RpcError as error:
+                if error.code != -32001:
+                    raise
             raise
         finally:
             opening.release()
