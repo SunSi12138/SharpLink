@@ -100,17 +100,22 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
         {
             Register(schema, bytes, method => async (call, request, stream) =>
             {
-                await using var lease = (RpcServiceCall<TContract>)call.NodeLease!;
+                var lease = (RpcServiceCall<TContract>)call.NodeLease!;
+                using var execution = new DeadlineCancellation(Timeout.InfiniteTimeSpan, TimeProvider.System, call.Token);
                 call.NodeLease = null; // The physical execution owns it, including a detached timeout.
-                var prepared = lease.Method;
-                var entry = call.CreateGeneratedEntry(in prepared, _options.MaxMetadataBytes);
-                using var output = new BoundedWriter(_options.MaxJsonPayloadBytes);
-                await Call.YieldForExecution();
-                call.ThrowIfCancellationRequested();
-                await lease.ExecuteAsync(new GeneratedBridge(call, stream),
-                    Interlocked.Increment(ref _invocationSequence), new ReadOnlySequence<byte>(request), output,
-                    call.Token, in entry).ConfigureAwait(false);
-                return output.WrittenMemory;
+                try
+                {
+                    var prepared = lease.Method;
+                    var entry = call.CreateGeneratedEntry(in prepared, _options.MaxMetadataBytes);
+                    using var output = new BoundedWriter(_options.MaxJsonPayloadBytes);
+                    await Call.YieldForExecution();
+                    call.ThrowIfCancellationRequested();
+                    await lease.ExecuteAsync(new GeneratedBridge(call, stream),
+                        Interlocked.Increment(ref _invocationSequence), new ReadOnlySequence<byte>(request), output,
+                        execution.Token, in entry).ConfigureAwait(false);
+                    return output.WrittenMemory;
+                }
+                finally { await lease.ReleaseGatewayAsync(execution).ConfigureAwait(false); }
             });
             foreach (var method in schema.Methods)
             {

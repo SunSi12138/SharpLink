@@ -226,6 +226,16 @@ internal sealed class DeadlineCancellation : IDisposable
         else if (_consumer is { Token.IsCancellationRequested: true }) Signal(Consumer);
     }
 
+    // A mounted gateway service gets a child with only the call as its caller.
+    // Join the short forwarding registration, never application callbacks.
+    // The gateway can still time out its own work after the service has exited.
+    internal bool DetachGatewayCaller()
+    {
+        _callerRegistration.Dispose();
+        ObserveCallerCancellation();
+        return HasPendingCallbacks;
+    }
+
     internal void SignalDeadline() => Signal(Deadline);
     internal void SignalCaller()
     {
