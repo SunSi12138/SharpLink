@@ -155,11 +155,54 @@ class ReleaseTests(unittest.TestCase):
         for i, event in enumerate(events, 1):
             event["Order"] = i
         first["output"] = "RPC_CHANGE_V1 " + json.dumps(events)
-        check(report)
-        events[-3]["Data"]["Cancelled"] = False
-        first["output"] = "RPC_CHANGE_V1 " + json.dumps(events)
-        with self.assertRaisesRegex(ValueError, "observer cancellation"):
+        # A row with no retirement cannot claim the observers of another row.
+        with self.assertRaisesRegex(ValueError, "observer count"):
             check(report)
+
+    def test_conditional_observers_are_determined_by_the_pinned_case_arguments(self):
+        count = gate["CHANGE"]["expected_observers"]
+        methods = ("FinishRolloutAtPublicationBarrier",
+                   "InterceptorReplacementKeepsOneSharedRevisionAndRetiresOnlyItsDirection",
+                   "CoordinatedPromotionAtPublicationBarrier")
+        for number, args, expected in (
+                (0, "False, discard, before, writer, implicit, False", 1),
+                (0, "False, discard, before, writer, stamp, False", 0),
+                (0, "False, discard, draining, stop, implicit, False", 1),
+                (1, "False, False, stamp, before, same", 1),
+                (1, "False, False, stamp, before, opposite", 0),
+                (1, "False, False, implicit, before, opposite", 1),
+                (2, "False, False, approval, writer", 0),
+                (2, "False, False, before, writer", 1),
+                (2, "False, False, published, cancel", 1),
+                (2, "False, False, published, writer", 2),
+                (2, "False, False, draining, stop", 2)):
+            method = methods[number]
+            with self.subTest(args=args):
+                self.assertEqual(count(dict(methodName=method, displayName=f"{method}({args})")), expected)
+
+    def test_promotion_joins_the_responder_before_settling(self):
+        method = "CoordinatedPromotionAtPublicationBarrier"
+        name = method + "(False, False, approval, stop)"
+        epoch, owner, operation = (f"00000000-0000-0000-0000-{n:012d}" for n in (1, 2, 3))
+        stamp = dict(PublisherEpoch=epoch, RegistrationId=owner, Revision=2)
+        remote = dict(PublisherEpoch=owner, RegistrationId=epoch, Revision=2)
+        rows = [("case", dict(TestId="case", DisplayName=name)),
+                ("before", dict(phase="approval", interruption="stop")), ("local", stamp), ("remote", remote),
+                ("approval", dict(stamp, OperationId=operation)), ("interrupt", "stop"),
+                ("approved", remote), ("settled", {}), ("after", stamp)]
+
+        def check(items):
+            events = [dict(Order=i, Step=step, Data=data) for i, (step, data) in enumerate(items, 1)]
+            gate["change_journal"](dict(methodName=method, displayName=name, id="case",
+                                        output="RPC_CHANGE_V1 " + json.dumps(events)), "")
+
+        check(rows)
+        for events in (rows[:6] + rows[7:], rows[:6] + [rows[7], rows[6], rows[-1]],
+                       rows[:6] + [("approved", stamp)] + rows[7:],
+                       [rows[0], ("before", dict(phase="before", interruption="stop"))] + rows[2:4]
+                       + [rows[5]] + rows[7:]):
+            with self.assertRaises(ValueError):
+                check(events)
 
     def test_changed_revision_invalid_contracts_or_impossible_retirement_fail_the_receipt(self):
         path = self.root / "Linux" / "SharpLink.IntegrationTests-net10.0.tunit-report.json"
@@ -184,7 +227,8 @@ class ReleaseTests(unittest.TestCase):
                 gate["check_change_matrix"](report)
 
     def test_service_drain_requires_ordered_observers_the_published_receipt_and_final_release(self):
-        test = dict(id="case", methodName="SingleServiceChangeKeepsTheCommittedReceipt", displayName="change")
+        method = "SingleServiceChangeKeepsTheCommittedReceipt"
+        test = dict(id="case", methodName=method, displayName=method + "(instance, True, stamp, published, cancel)")
         stamp = dict(PublisherEpoch="11111111-1111-1111-1111-111111111111",
                      RegistrationId="22222222-2222-2222-2222-222222222222", Revision=2)
         held = dict(RemainingCalls=1, RemainingStreams=1, ReferencesReleased=False, Status="WaitingForActivation")
@@ -192,20 +236,32 @@ class ReleaseTests(unittest.TestCase):
         receipt = dict(OperationId="33333333-3333-3333-3333-333333333333", RevisionStamp=stamp,
                        AffectedContracts=[42], Retirement=held)
         error = dict(Type="OperationCanceledException", Code=None, Cancelled=True)
+        original = dict(receipt, OperationId="44444444-4444-4444-4444-444444444444",
+                        RevisionStamp=dict(stamp, Revision=1), Retirement=released)
+        withdrawal = dict(receipt, OperationId="55555555-5555-5555-5555-555555555555",
+                          RevisionStamp=dict(stamp, Revision=3), Retirement=released)
         steps = [("case", dict(TestId=test["id"], DisplayName=test["displayName"])),
-                 ("before", stamp), ("published", receipt), ("held", held), ("interrupt", "writer"),
+                 ("before", original["RevisionStamp"]), ("published", receipt), ("held", held), ("interrupt", "cancel"),
                  ("tryResult", receipt), ("writerA", receipt), ("observersStarting", held),
                  ("expectedError", error), ("waitCancelled", dict(IsCanceled=True, GraceCompleted=False)),
                  ("expectedError", error), ("drainCancelled", dict(IsCanceled=True, ReferencesReleased=False)),
-                 ("observersCanceled", held), ("released", released), ("after", stamp)]
+                 ("observersCanceled", held), ("released", released), ("after", withdrawal["RevisionStamp"])]
 
         def check(rows):
+            rows = rows[:2] + [("original", original)] + rows[2:-1] + [("finalWithdrawal", withdrawal), rows[-1]]
             events = [dict(Order=i, Step=name, Data=data) for i, (name, data) in enumerate(rows, 1)]
             gate["change_journal"](dict(test, output="RPC_CHANGE_V1 " + json.dumps(events)), "")
 
         check(steps)
         for change in (
             lambda s: s[:7] + s[13:],
+            lambda s: s[:11] + s[12:-1] + [s[11], s[-1]],
+            lambda s: s[:10] + [("expectedError", dict(error, Cancelled=False))] + s[11:],
+            lambda s: s[:9] + [s[10], s[9]] + s[11:],
+            lambda s: s[:3] + [("held", None)] + s[4:],
+            lambda s: s[:5] + [("directResult", receipt)] + s[6:],
+            lambda s: [(n, dict(d, RevisionStamp=dict(stamp, RegistrationId=stamp["PublisherEpoch"])))
+                       if d is receipt else (n, d) for n, d in s],
             lambda s: s[:2] + [("published", None)] + s[3:],
             lambda s: s[:6] + [("writerA", dict(receipt, OperationId=stamp["PublisherEpoch"]))] + s[7:],
             lambda s: s[:3] + [s[13]] + s[4:13] + [s[3], s[-1]],

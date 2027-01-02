@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 
 SUITES = {"SharpLink.UnitTests": "Unit Tests", "SharpLink.Generator.Tests": "Generator Tests",
@@ -73,6 +74,9 @@ CHANGE_STEPS = {
     "TargetWritersWithoutAConditionObserveTheLastCommittedSnapshot": "writerA writerB released secondReleased",
 }
 INVENTORY = Path(__file__).with_name("release-tests.json")
+CHANGE = runpy.run_path(str(Path(__file__).with_name("release_change.py")))
+change_id = CHANGE["change_id"]
+check_change_drains = CHANGE["check_change_drains"]
 
 
 def require(condition, message):
@@ -165,72 +169,6 @@ def check_cases(report, expected):
     summary(report["summary"], len(expected), suite)
 
 
-# These cases always keep one retirement alive across the two cancelled
-# observers. A target publication can observe a held resolver after cancelling
-# its observers. Only require ordering guaranteed by the corresponding test.
-DRAIN_METHODS = {
-    "SingleServiceChangeKeepsTheCommittedReceipt": ("published", 1),
-    "SingleServiceDisposalJoinsOneWithdrawal": ("withdrawal", 1),
-    "GroupReplacementKeepsItsReceiptAndStreamUntilRelease": ("published", None),
-    "GroupWithdrawalKeepsOneReceiptForPrimaryAndCandidate": ("withdrawal", 2),
-    "GroupDisposalJoinsTheSamePhysicalWithdrawal": ("withdrawal", 2),
-    "TargetPublicationRetainsItsReceiptAndPendingResolver": ("published", 0),
-    "TargetPoolChangeRetainsTheSubmittedStreamAndCancelledHandshakeUntilBothExit": ("published", 0),
-    "TargetDisposalJoinsOneWithdrawalAcrossThePublicationGate": ("withdrawal", 0),
-    "TargetWritersWithoutAConditionObserveTheLastCommittedSnapshot": ("writerA", 0),
-}
-
-
-def check_change_drains(test, events, steps):
-    uid = test["id"]
-    method = test["methodName"]
-    total = steps.count("observersStarting")
-    if method in DRAIN_METHODS:
-        label, count = DRAIN_METHODS[method]
-        require(total == 1 and all(steps.count(key) == 1 for key in ("held", "released", label))
-                and max(steps.index("held"), steps.index("observersStarting")) < steps.index("released"),
-                f"Missing or reversed retirement observations for {uid}")
-        released = events[steps.index("released")]["Data"]
-        require(isinstance(released, dict) and released.get("ReferencesReleased") is True
-                and released.get("RemainingCalls") == released.get("RemainingStreams") == 0
-                and released.get("Status") == "RanToCompletion", f"Missing final release for {uid}")
-        receipt = events[steps.index(label)]["Data"]
-        require(isinstance(receipt, dict) and "OperationId" in receipt and "AffectedContracts" in receipt
-                and (len(receipt["AffectedContracts"]) in (1, 2) if count is None
-                     else len(receipt["AffectedContracts"]) == count), f"Missing {label} receipt for {uid}")
-        if label != "withdrawal":
-            # The group fixture creates a group before starting its second write.
-            results = [e["Data"] for e in events if e["Step"] in ("tryResult", "directResult")]
-            require(results and isinstance(results[-1], dict)
-                    and results[-1].get("OperationId") == receipt["OperationId"] and "AffectedContracts" in results[-1],
-                    f"Returned operation differs from {label} for {uid}")
-        if method == "SingleServiceChangeKeepsTheCommittedReceipt":
-            require(steps.count("writerA") == 1 and steps.count("observersCanceled") == 1
-                    and steps.index("held") < steps.index("observersStarting") < steps.index("observersCanceled")
-                    < steps.index("released"), f"Inconsistent service retirement for {uid}")
-            writer = events[steps.index("writerA")]["Data"]
-            require(isinstance(writer, dict) and writer.get("OperationId") == receipt["OperationId"]
-                    and "AffectedContracts" in writer, f"Wrong service receipt for {uid}")
-    elif method in ("FinishRolloutAtPublicationBarrier",
-                    "InterceptorReplacementKeepsOneSharedRevisionAndRetiresOnlyItsDirection",
-                    "CoordinatedPromotionAtPublicationBarrier"):
-        obligation = {"FinishRolloutAtPublicationBarrier": "writerA",
-                      "InterceptorReplacementKeepsOneSharedRevisionAndRetiresOnlyItsDirection": "released",
-                      "CoordinatedPromotionAtPublicationBarrier": "generationReleased"}[method]
-        require(total == steps.count(obligation), f"Missing observer pair for {uid}")
-
-    markers = [(e["Step"], e["Data"]) for e in events
-               if e["Step"] in ("observersStarting", "waitCancelled", "drainCancelled")]
-    require([s for s, _ in markers] == ["observersStarting", "waitCancelled", "drainCancelled"] * total,
-            f"Missing or reordered observer results for {uid}")
-    for i in range(0, len(markers), 3):
-        held, wait, drain = [data for _, data in markers[i:i+3]]
-        require(isinstance(held, dict) and held.get("ReferencesReleased") is False
-                and isinstance(wait, dict) and wait.get("IsCanceled") is True and wait.get("GraceCompleted") is False
-                and isinstance(drain, dict) and drain.get("IsCanceled") is True
-                and drain.get("ReferencesReleased") is False, f"Observer cancellation disturbed retirement for {uid}")
-
-
 def change_journal(test, required):
     uid = test["id"]
     prefix = "RPC_CHANGE_V1 "
@@ -288,17 +226,6 @@ def change_journal(test, required):
             and steps.index("before") < steps.index("interrupt") and set(required.split()) <= set(steps),
             f"Missing or out-of-order change observations for {uid}")
     check_change_drains(test, events, steps)
-    for index, step in enumerate(steps):
-        if step == "observersStarting":
-            observers = []
-            for item in events[index + 1:]:
-                if item["Step"] == "observersStarting":
-                    break
-                if item["Step"] == "expectedError":
-                    observers.append(item["Data"]["Cancelled"])
-                    if len(observers) == 2:
-                        break
-            require(observers == [True, True], f"Missing observer cancellation for {uid}")
     if test["methodName"].startswith("PeerPreference"):
         writer = [e["Data"] for e in events if e["Step"] == "writerA"]
         revisions = [e["Data"] for e in events if e["Step"] == "writerARevision"]
@@ -308,11 +235,6 @@ def change_journal(test, required):
                 and len(revisions) == int(writer[0]["Status"] == 5)
                 and all(type(r["revision"]) is int and r["revision"] > 0 for r in revisions),
                 f"Missing or unexpected preference result for {uid}")
-
-
-def change_id(value):
-    return isinstance(value, str) and re.fullmatch("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value) \
-        and value != "00000000-0000-0000-0000-000000000000"
 
 
 def check_change_matrix(report):
