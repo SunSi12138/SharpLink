@@ -182,7 +182,14 @@ public sealed partial class PeerSession
                         SharpLinkErrorDetails.ResourceExhausted.SendQueueCapacity
                 }) throw;
             Abort();
-            if (receipt == null) throw;
+            if (receipt == null)
+            {
+                // The proposal has a private deadline. Only translate its
+                // cancellation before the local publication becomes irrevocable.
+                if (error is OperationCanceledException canceled && canceled.CancellationToken == linked.Token)
+                    cancellationToken.ThrowIfCancellationRequested();
+                throw;
+            }
             var code = error is SharpLinkException rpc ? rpc.Code :
                 deadline.IsCancellationRequested ? SharpLinkErrorCode.DeadlineExceeded : SharpLinkErrorCode.Unavailable;
             return new(op, receipt, pending.Remote!.Offer, false, code);

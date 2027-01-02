@@ -552,6 +552,12 @@ public sealed partial class PeerSession : IPeerSession
             throw Deadline();
         }
         catch (OperationCanceledException) when (_closed.IsCancellationRequested) { throw Unavailable(); }
+        catch (OperationCanceledException error) when (token.IsCancellationRequested && error.CancellationToken == linked.Token)
+        {
+            // Closing or timing out the control has its own outcome. A caller
+            // abandoning just this transaction must see the token it supplied.
+            throw new OperationCanceledException(token);
+        }
         finally { _control.TryRemove((query, id), out _); }
     }
 
