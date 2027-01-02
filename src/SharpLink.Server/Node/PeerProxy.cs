@@ -499,7 +499,10 @@ public sealed partial class PeerSession
             var delay = TimeSpan.FromMilliseconds(10 * number);
             if (deadline.Source is ForeignParentDeadline parent) parent.Refresh(ref deadline, session._node.Clock);
             if (deadline.WouldExpireBeforeOrAt(delay, session._node.Clock)) throw Deadline();
-            await Task.Delay(delay, session._node.Clock, token).ConfigureAwait(false);
+            // No physical attempt owns a timer during backoff. The delay can
+            // register or fire late, so observe the original cutoff separately.
+            if (!await SharpLinkTimer.DelaySingleOwnedWithDeadlineAsync(delay, deadline, session._node.Clock, token)
+                .ConfigureAwait(false)) throw Deadline();
             if (deadline.Source is ForeignParentDeadline resumed) resumed.Refresh(ref deadline, session._node.Clock);
             if (deadline.IsExpired(session._node.Clock)) throw Deadline();
             if (pinned && !routes.CanSubmit) throw Unavailable();
