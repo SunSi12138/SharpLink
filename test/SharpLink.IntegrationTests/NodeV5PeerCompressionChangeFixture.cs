@@ -47,6 +47,7 @@ public sealed partial class NodeV5Tests
 
     private sealed class PreferenceWire(byte origin)
     {
+        private readonly ChangeJournal? _journal = ChangeJournal.Current;
         internal readonly TaskCompletionSource Held = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource GoAway = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -67,6 +68,15 @@ public sealed partial class NodeV5Tests
                 if (kind == PeerOp.Control && bytes[2] == origin && BinaryPrimitives.ReadUInt16LittleEndian(body) == 6)
                 {
                     var reply = direction != origin;
+                    // Log the control envelope and revision only. Application payloads never enter the journal.
+                    var transaction = BinaryPrimitives.ReadInt64LittleEndian(bytes[8..]);
+                    if (!reply && length == 15)
+                        _journal?.Step("preferenceRequest", new { direction, transaction,
+                            revision = BinaryPrimitives.ReadInt64LittleEndian(body[6..]), enabled = body[14] != 0 });
+                    if (reply && length >= 14)
+                        _journal?.Step("preferenceReply", new { direction, transaction,
+                            status = BinaryPrimitives.ReadInt32LittleEndian(body[6..]),
+                            revision = length == 22 ? BinaryPrimitives.ReadInt64LittleEndian(body[14..]) : (long?)null });
                     if (reply) Reply.TrySetResult(body.ToArray());
                     else Interlocked.Increment(ref Requests);
                     if (HoldReply == reply && Held.TrySetResult()) pause = true;
@@ -94,6 +104,8 @@ public sealed partial class NodeV5Tests
         {
             await stopping.WaitAsync(Guard);
             await Peer.Completion.WaitAsync(Guard);
+            ChangeJournal.Current?.Step("stopped", new { remote, Peer.State, Peer.ReservedStreamBytes,
+                sender = sender.State, receiver = receiver.State });
             Check((remote ? sender : receiver).State == NodeState.Stopped &&
                 (remote ? receiver : sender).State == NodeState.Running && receiver.Fault == null && sender.Fault == null,
                 "Stopping one endpoint interrupted or faulted the other node.");
@@ -117,10 +129,16 @@ public sealed partial class NodeV5Tests
                 Check(entered.Task.IsCompletedSuccessfully && !pending.IsCompleted &&
                     Wire.Requests == (afterReply ? 1 : 0) && Wire.Reply.Task.IsCompletedSuccessfully == afterReply,
                     "The control did not pause on the intended side of the exchange.");
+                ChangeJournal.Current?.Step("timerHeld", new { afterReply, Wire.Requests, pending.IsCompleted,
+                    reply = Wire.Reply.Task.IsCompletedSuccessfully });
                 await interrupt();
                 Check(!pending.IsCompleted, "The writer escaped the timer barrier.");
             }
-            finally { resume.SetResult(); }
+            finally
+            {
+                ChangeJournal.Current?.Step("resumeTimer");
+                resume.SetResult();
+            }
             return pending;
         }
 
@@ -131,6 +149,7 @@ public sealed partial class NodeV5Tests
 
         internal async Task CheckPreferenceAsync(long revision, bool enabled)
         {
+            ChangeJournal.Current?.Step("probe", new { revision, enabled });
             // Probe the actual encoder before a replay could repair a missing write.
             await using var stream = Download(1);
             await ReadAsync(stream, enabled);
@@ -151,6 +170,7 @@ public sealed partial class NodeV5Tests
             if (compressed) _compressed++;
             Check(provider.Decoded == _compressed && (_compressed == 0 || provider.Savings > 0),
                 "The download ignored its captured response preference.");
+            ChangeJournal.Current?.Step("download", new { provider.Decoded, provider.Savings, Peer.ReservedStreamBytes });
             CheckCapacity();
         }
 
@@ -165,6 +185,7 @@ public sealed partial class NodeV5Tests
 
     private static async Task RunPreferenceCaseAsync(bool reverse, Func<PreferenceCase, Task> run)
     {
+        using var journal = new ChangeJournal();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(25));
         var ct = guard.Token;
         var clock = new PreferenceClock();
@@ -189,7 +210,11 @@ public sealed partial class NodeV5Tests
         var peer = reverse ? incoming : outgoing;
         Check(peer.CompressionProfile == provider.WireProfile, "Response compression was not negotiated.");
         var scenario = new PreferenceCase(reverse ? server : client, sender, peer, clock, frames, provider, ct);
+        journal.Step("before", new { reverse, frames.Requests, peer.State, peer.ReservedStreamBytes,
+            serverRevision = server.CompressionRevision, clientRevision = client.CompressionRevision });
         await run(scenario);
         scenario.CheckCapacity();
+        journal.Step("after", new { frames.Requests, peer.State, peer.ReservedStreamBytes, provider.Decoded, provider.Savings,
+            serverRevision = server.CompressionRevision, clientRevision = client.CompressionRevision });
     }
 }

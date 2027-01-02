@@ -6,6 +6,7 @@ public sealed partial class NodeV5Tests
 {
     private sealed class CoordinationBarrier(string phase, byte initiator, CancellationToken guard)
     {
+        private readonly ChangeJournal? _journal = ChangeJournal.Current;
         internal CoordinationSide Responder = null!;
         internal readonly TaskCompletionSource<RpcPromotionOffer> Proposal = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Publishing = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -14,8 +15,10 @@ public sealed partial class NodeV5Tests
         internal async ValueTask<RpcRollout?> ApproveAsync(PeerSession peer, RpcPromotionOffer offer, CancellationToken token)
         {
             Check(!NodeChangeGate(Responder.Node).IsHeldByCurrentThread, "The approval ran under the node lock.");
+            _journal?.Step("approval", new { offer.OperationId, offer.PublisherEpoch, offer.RegistrationId, offer.Revision });
             Proposal.SetResult(offer);
             if (phase == "approval") await Resume.Task.WaitAsync(guard);
+            _journal?.Stamp("approved", Responder.Stamp);
             return Responder.Rollout;
         }
 
@@ -33,6 +36,7 @@ public sealed partial class NodeV5Tests
                     if (bytes[1] == (byte)PeerOp.Control && bytes[2] == initiator &&
                         BinaryPrimitives.ReadUInt16LittleEndian(bytes[16..]) == 11)
                     {
+                        _journal?.Step("commitHeld", new { direction, transaction = BinaryPrimitives.ReadInt64LittleEndian(bytes[8..]) });
                         Publishing.SetResult();
                         break;
                     }
@@ -54,6 +58,7 @@ public sealed partial class NodeV5Tests
     private static async Task CheckPromotionBarrier(bool reverse, bool group, string phase,
         string interruption, OfferTimerClock? clock)
     {
+        using var journal = new ChangeJournal();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         using var caller = new CancellationTokenSource();
         var ct = guard.Token;
@@ -85,6 +90,9 @@ public sealed partial class NodeV5Tests
         var session = reverse ? incoming : outgoing;
         await local.HoldAsync(ct);
         await remote.HoldAsync(ct);
+        journal.Step("before", new { reverse, group, phase, interruption, session.State });
+        journal.Stamp("local", local.Stamp);
+        journal.Stamp("remote", remote.Stamp);
 
         var lockedReads = 0;
         void OnHash(SharpLinkNode node)
@@ -109,6 +117,8 @@ public sealed partial class NodeV5Tests
         void CheckRecovery(Guid operation)
         {
             var pending = local.Node.PendingRecovery(session).Single();
+            journal.Step("recovery", new { pending.Local.Operation, local = pending.Local.Revision,
+                remote = pending.Remote.Revision, remoteOperation = pending.Remote.Operation });
             local.CheckInventory(pending.Local, operation);
             remote.CheckInventory(pending.Remote, operation);
         }
@@ -118,31 +128,39 @@ public sealed partial class NodeV5Tests
             var current = local.CheckDirectory(outcome);
             remote.CheckDirectory(phase == "draining" ? promoted : staged);
             if (!early) change = current;
+            journal.Step("interrupt", new { phase, interruption, session.State });
+            journal.Receipt("localAtInterrupt", current);
             switch (interruption)
             {
                 case "stop":
                     await local.Node.StopAsync(TimeSpan.Zero, ct);
                     Check(!session.IsActive && local.Node.State == NodeState.Stopped, "Stop left coordination open.");
                     local.CheckDirectory(outcome, removed: true);
+                    journal.Step("stop", new { local.Node.State, session.IsActive });
                     break;
                 case "timeout":
                     clock!.Expire();
+                    journal.Step("expired");
                     break;
                 case "cancel":
                     caller.Cancel();
+                    journal.Step("cancel", caller.IsCancellationRequested);
                     break;
                 case "writer" when phase == "before":
                     // There is no explicit revision argument. End this very
                     // rollout first, so A enters with a detached handle.
                     change = await local.Rollout.DiscardAsync(local.Stamp, ct);
+                    journal.Receipt("writerB", change);
                     outcome = CoordinationOutcome.Discarded;
                     break;
                 case "writer" when phase == "approval":
                     change = await local.Rollout.SetWeightAsync(100, local.Stamp, ct);
+                    journal.Receipt("writerB", change);
                     outcome = CoordinationOutcome.Weighted;
                     break;
                 case "writer":
                     var rejected = await local.Rollout.TryDiscardAsync(local.Stamp, ct);
+                    journal.Step("writerB", new { rejected.Succeeded, rejected.Code });
                     Check(!rejected.Succeeded && rejected.Value == null && rejected.Code == RpcChangeCode.Conflict,
                         "A writer on the proposed revision superseded the promotion.");
                     break;
@@ -155,6 +173,7 @@ public sealed partial class NodeV5Tests
         try
         {
             if (phase == "before") await InterruptAsync();
+            journal.Step("promote");
             var promotion = (clock?.Start(session, local.Rollout, caller.Token) ??
                 session.PromoteTogetherAsync(local.Rollout, caller.Token).AsTask()).WaitAsync(ct);
             if (phase is "approval" or "published")
@@ -168,7 +187,11 @@ public sealed partial class NodeV5Tests
                 }
                 Check(!promotion.IsCompleted, "Promotion finished before the blocked control was released.");
                 await InterruptAsync();
-                if (writer) barrier.Resume.SetResult(true);
+                if (writer)
+                {
+                    journal.Step("resume", true);
+                    barrier.Resume.SetResult(true);
+                }
             }
 
             if (early)
@@ -182,12 +205,17 @@ public sealed partial class NodeV5Tests
                 else
                     await ExpectAsync<OperationCanceledException>(() => promotion,
                         e => e.CancellationToken == caller.Token && caller.IsCancellationRequested);
+                journal.Step("rejected", new { proposalObserved = barrier.Proposal.Task.IsCompleted,
+                    session.IsActive, caller.IsCancellationRequested });
                 Check(barrier.Proposal.Task.IsCompleted == (phase == "approval") &&
                     session.IsActive == (phase == "before" && !stopped), "Unexpected approval or session state.");
             }
             else
             {
                 result = await promotion;
+                journal.Step("promotion", new { coordinationId = result.OperationId, localReceiptId = result.Local.OperationId,
+                    remoteOfferId = result.Remote.OperationId, result.Remote.Revision, result.PeerReady, result.RecoveryError });
+                journal.Receipt("localPublished", result.Local);
                 var proposal = await barrier.Proposal.Task.WaitAsync(ct);
                 local.CheckOffer(proposal);
                 remote.CheckOffer(result.Remote);
@@ -199,6 +227,7 @@ public sealed partial class NodeV5Tests
                 if (both)
                 {
                     other = remote.CheckDirectory(promoted);
+                    journal.Receipt("remotePublished", other);
                     Check(session.IsActive && result.Local.OperationId != other.OperationId &&
                         await outgoing.GetProxy<INodeV5Counter>().Add(40, ct) == 42 &&
                         await incoming.GetProxy<INodeV5Counter>().Add(40, ct) == 42,
@@ -214,12 +243,20 @@ public sealed partial class NodeV5Tests
                 CheckRolloutReceipt(local.Rollout.Owner, result.Local, 3, proposal.Contracts, immediate: false);
             }
         }
-        finally { barrier.Resume.TrySetResult(false); }
+        finally
+        {
+            if (!barrier.Resume.Task.IsCompleted) journal.Step("resume", false);
+            barrier.Resume.TrySetResult(false);
+        }
 
         Check(caller.IsCancellationRequested == (interruption == "cancel"), "The wrong token was cancelled.");
         if (!session.IsActive) await Task.WhenAll(outgoing.Completion, incoming.Completion).WaitAsync(ct);
         if (phase == "published" && (timeout || interruption == "cancel")) CheckRecovery(result!.OperationId);
         else Check(local.Node.PendingRecovery(session).Length == 0, "A settled or withdrawn operation left pending recovery.");
+        journal.Step("settled", new { session.State, caller.IsCancellationRequested,
+            pendingRecovery = local.Node.PendingRecovery(session).Length });
+        journal.Receipt("localResult", local.Rollout.Owner.LastChange);
+        journal.Receipt("remoteResult", remote.Rollout.Owner.LastChange);
         await local.FinishAsync(outcome, change, stopped, ct);
         // Zero grace can return before the transport factory is disposed.
         if (stopped && !reverse) await factory.Disposed.Task.WaitAsync(ct);
@@ -228,6 +265,9 @@ public sealed partial class NodeV5Tests
             "The interruption changed the wrong node's lifecycle.");
         await remote.FinishAsync(both ? promoted : staged, other, stopped: false, ct);
         clock?.Verify();
+        journal.Step("after", new { local = local.Node.State, remote = remote.Node.State, session.State,
+            localRevision = local.Rollout.Owner.Revision, remoteRevision = remote.Rollout.Owner.Revision,
+            lockedReads = Volatile.Read(ref lockedReads) });
         Check(Volatile.Read(ref lockedReads) == 0, "A promotion read an application manifest under the node gate.");
     }
 }

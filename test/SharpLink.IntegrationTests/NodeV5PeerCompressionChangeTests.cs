@@ -16,6 +16,7 @@ public sealed partial class NodeV5Tests
 
             async Task InterruptAsync()
             {
+                ChangeJournal.Current?.Step("interrupt", new { phase, interruption, test.Wire.Requests, peer.State });
                 if (interruption == "stop")
                 {
                     stopping = test.StopAsync();
@@ -27,6 +28,8 @@ public sealed partial class NodeV5Tests
                 else
                     Check(await peer.SetResponseCompressionAsync(true, ct) == (early ? 1 : 2),
                         "The competing public writer did not receive its own revision.");
+                ChangeJournal.Current?.Step("eventResult", new { interruption, test.Wire.Requests,
+                    caller.IsCancellationRequested, stopCompleted = stopping?.IsCompleted });
             }
 
             if (early) await InterruptAsync();
@@ -68,6 +71,7 @@ public sealed partial class NodeV5Tests
                     "The public writers did not acknowledge the effective revision.");
                 await test.CheckPreferenceAsync(2, !early);
             }
+            ChangeJournal.Current?.Step("writerA", new { pending.Status, caller.IsCancellationRequested });
         });
 
     [Test, MatrixDataSource]
@@ -85,6 +89,7 @@ public sealed partial class NodeV5Tests
 
             async Task InterruptAsync()
             {
+                ChangeJournal.Current?.Step("interrupt", new { phase, interruption, test.Wire.Requests, peer.State });
                 if (interruption == "stop")
                 {
                     stopping = test.StopAsync();
@@ -99,6 +104,8 @@ public sealed partial class NodeV5Tests
                 else
                     Check(await peer.SetResponseCompressionAsync(true, ct) == 2,
                         "The later public writer did not receive revision 2.");
+                ChangeJournal.Current?.Step("eventResult", new { interruption, test.Wire.Requests,
+                    caller.IsCancellationRequested, stopCompleted = stopping?.IsCompleted });
             }
 
             Task<long> pending;
@@ -114,6 +121,7 @@ public sealed partial class NodeV5Tests
             }
 
             Check(await pending.WaitAsync(ct) == 1, "A later event replaced or lost the original acknowledgement.");
+            ChangeJournal.Current?.Step("writerA", new { pending.Status, caller.IsCancellationRequested });
             if (stopping == null)
             {
                 bool updated = interruption == "writer";
@@ -124,6 +132,7 @@ public sealed partial class NodeV5Tests
                 await test.ReadAsync(old, true);
                 await test.ReadAsync(old, true);
                 Check(!await old.MoveNextAsync(), "The old download crossed its terminal.");
+                ChangeJournal.Current?.Step("streamEnded", new { peer.State, peer.ReservedStreamBytes });
             }
             if (stopping != null) await test.CheckStoppedAsync(stopping);
         });
@@ -145,6 +154,8 @@ public sealed partial class NodeV5Tests
                 await wire.Held.Task.WaitAsync(ct);
                 Check(!pending.IsCompleted && wire.Requests == 1 && wire.Reply.Task.IsCompleted == holdReply,
                     "The request or acknowledgement crossed the wire barrier.");
+                ChangeJournal.Current?.Step("interrupt", new { interruption, holdReply, wire.Requests,
+                    reply = wire.Reply.Task.IsCompleted, pending.IsCompleted });
                 if (interruption == "stop")
                 {
                     // The endpoint whose writer is free can put GoAway on
@@ -160,7 +171,12 @@ public sealed partial class NodeV5Tests
                         error => error.CancellationToken == caller.Token);
                 }
             }
-            finally { wire.Resume.TrySetResult(); }
+            finally
+            {
+                ChangeJournal.Current?.Step("resumeWire", new { pending.Status, caller.IsCancellationRequested,
+                    goAway = wire.GoAway.Task.IsCompleted, stopCompleted = stopping?.IsCompleted });
+                wire.Resume.TrySetResult();
+            }
 
             if (stopping != null && !holdReply)
             {
@@ -190,5 +206,6 @@ public sealed partial class NodeV5Tests
                 }
             }
             if (stopping != null) await test.CheckStoppedAsync(stopping, remote: !holdReply);
+            ChangeJournal.Current?.Step("writerA", new { pending.Status, caller.IsCancellationRequested });
         });
 }

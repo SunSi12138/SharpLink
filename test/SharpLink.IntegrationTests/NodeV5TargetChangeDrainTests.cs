@@ -9,6 +9,7 @@ public sealed partial class NodeV5Tests
         [Matrix("published", "drain")] string phase, [Matrix("stop", "writer", "cancel")] string race,
         [Matrix(false, true)] bool useTry)
     {
+        using var journal = new ChangeJournal();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var ct = guard.Token;
         using var caller = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -20,6 +21,7 @@ public sealed partial class NodeV5Tests
         var target = await node.CreateTargetAsync("owner", new([]), ct);
         await using var targetCleanup = new ChangeCleanup(target);
         var stamp = target.RevisionStamp;
+        journal.Stamp("before", stamp);
         var published = stamp with { Revision = 2 };
         var original = target.Current;
         var publication = new TargetPublication(target, stamp, operation, useTry, caller.Token);
@@ -33,11 +35,13 @@ public sealed partial class NodeV5Tests
             Check(target.RevisionStamp == published && (target.Current == original) == publication.Removes &&
                 node.TryGetTarget("owner", out var active) == !publication.Removes &&
                 (active == null || active == target), "The interruption did not follow the first publication.");
+            journal.Step("interrupt", new { phase, race, target.Revision, copy.Copies, publication.Resolutions });
             if (race == "cancel") await caller.CancelAsync();
             else if (race == "stop") await node.StopAsync(TimeSpan.Zero, ct);
             else
             {
                 var stale = await target.TryRemoveAsync(stamp, ct);
+                journal.Step("writerB", new { stale.Succeeded, stale.Code });
                 Check(stale.Code == RpcChangeCode.Conflict && !stale.Succeeded && stale.Value == null,
                     "An outdated writer changed the published result.");
             }
@@ -51,6 +55,7 @@ public sealed partial class NodeV5Tests
                 receipt = await write.PublishAsync();
                 CheckTargetReceipt(node, receipt, published);
                 Check(!receipt.Retirement.WhenReleased.IsCompleted, "The old resolver was already released.");
+                journal.Drain("draining", receipt.Retirement);
                 await InterruptAsync();
             }
             else if (publication.Removes) receipt = await write.PublishAsync(InterruptAsync);
@@ -64,13 +69,20 @@ public sealed partial class NodeV5Tests
                     if (await Task.WhenAny(writer, clock.Entered.Task).WaitAsync(ct) == writer) await writer;
                     Check(clock.Entered.Task.IsCompletedSuccessfully && !writer.IsCompleted,
                         "The deadline did not pause delivery.");
+                    journal.Step("deadlineHeld", new { writer.IsCompleted });
                     await InterruptAsync();
                     Check(!writer.IsCompleted, "The writer returned during deadline disposal.");
                 }
-                finally { resume.Set(); }
+                finally
+                {
+                    journal.Step("resumeDeadline");
+                    resume.Set();
+                }
                 receipt = await writer.WaitAsync(ct);
             }
             CheckTargetReceipt(node, receipt, published);
+            journal.Receipt("published", receipt);
+            journal.Step("eventResult", new { node.State, caller.IsCancellationRequested });
             Check(copy.Copies == (publication.Removes ? 0 : 1) &&
                 publication.Resolutions == (publication.Refreshes ? 1 : 0), "Repeated preparation after publication.");
             await tail.CheckHeldAsync(receipt);
@@ -80,10 +92,12 @@ public sealed partial class NodeV5Tests
             else if (race == "stop")
             {
                 var withdrawal = await target.RemoveAsync(target.RevisionStamp, ct);
+                journal.Receipt("withdrawal", withdrawal);
                 CheckTargetReceipt(node, withdrawal, stamp with { Revision = 3 });
                 Check(receipt.OperationId != withdrawal.OperationId && !node.TryGetTarget("owner", out _),
                     "Stop lost its independent withdrawal.");
                 await withdrawal.Retirement.WaitAsync(ct);
+                journal.Drain("withdrawalReleased", withdrawal.Retirement);
             }
         }
         finally
@@ -99,6 +113,8 @@ public sealed partial class NodeV5Tests
             target.Revision == (race == "stop" && !publication.Removes ? 3 : 2) &&
             node.TryGetTarget("owner", out var current) == !removed && (removed || current == target),
             "The late resolver changed the target or resurrected a withdrawal.");
+        journal.Step("source", target.SourceRevision);
+        journal.Stamp("after", target.RevisionStamp);
     }
 
     [Test, MatrixDataSource]
@@ -106,6 +122,7 @@ public sealed partial class NodeV5Tests
         [Matrix("before", "prepared", "published", "drain")] string phase,
         [Matrix("stop", "writer")] string race)
     {
+        using var journal = new ChangeJournal();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var ct = guard.Token;
         var node = SharpLinkNode.CreateBuilder().Build();
@@ -113,6 +130,7 @@ public sealed partial class NodeV5Tests
         await node.StartAsync(ct);
         var target = await node.CreateTargetAsync("owner", new([]), ct);
         var stamp = target.RevisionStamp;
+        journal.Stamp("before", stamp);
         var tail = new TargetTail(target, ct);
         await tail.BeginAsync();
         var follows = phase is "published" or "drain";
@@ -121,11 +139,13 @@ public sealed partial class NodeV5Tests
         void Interrupt()
         {
             Check(target.Revision == (follows ? 2 : 1), "Interruption ran at the wrong withdrawal phase.");
+            journal.Step("interrupt", new { phase, race });
             if (race == "stop") stop = node.StopAsync(TimeSpan.Zero, ct);
             else if (!follows) competing = target.RemoveAsync(stamp, ct).GetAwaiter().GetResult();
             else
             {
                 var stale = target.TryRemoveAsync(stamp, ct).GetAwaiter().GetResult();
+                journal.Step("writerB", new { stale.Succeeded, stale.Code });
                 Check(stale.Code == RpcChangeCode.Conflict && !stale.Succeeded && stale.Value == null,
                     "A stale withdrawal replaced the disposal receipt.");
             }
@@ -140,6 +160,8 @@ public sealed partial class NodeV5Tests
             disposal = phase == "prepared" ? AtNodeChangeGate(node, target.DisposeAsync, Interrupt) : target.DisposeAsync();
             if (phase == "published") Interrupt();
             receipt = await target.RemoveAsync(stamp with { Revision = 2 }, ct);
+            journal.Receipt("withdrawal", receipt);
+            if (competing != null) journal.Receipt("writerB", competing);
             CheckTargetReceipt(node, receipt, stamp with { Revision = 2 });
             if (phase == "drain")
             {
@@ -152,6 +174,7 @@ public sealed partial class NodeV5Tests
                 ReferenceEquals(target.Removed, receipt) && !node.TryGetTarget("owner", out _),
                 "The two withdrawals did not agree on a receipt.");
             await tail.CheckHeldAsync(receipt);
+            journal.Step("joining", new { node.State, disposal.IsCompleted, joined = joined.IsCompleted });
             Check(!disposal.IsCompleted && !joined.IsCompleted, "A disposal finished before the resolver exited.");
         }
         finally { tail.Release(); }
@@ -161,5 +184,7 @@ public sealed partial class NodeV5Tests
         CheckTargetReceipt(node, receipt, stamp with { Revision = 2 });
         Check(target.Revision == 2 && target.SourceRevision == -1 && !node.TryGetTarget("owner", out _),
             "A late resolver or disposer created a second publication.");
+        journal.Step("disposed", new { joined.IsCompletedSuccessfully, target.SourceRevision });
+        journal.Stamp("after", target.RevisionStamp);
     }
 }

@@ -17,6 +17,7 @@ public sealed partial class NodeV5Tests
         {
             Check(!NodeChangeGate(node).IsHeldByCurrentThread, "Target options were copied under the node gate.");
             Interlocked.Increment(ref _copies);
+            ChangeJournal.Current?.Step("copy", new { Copies, hold });
             _copy.TrySetResult();
             if (hold) _resume.Wait(guard);
             yield break;
@@ -37,6 +38,7 @@ public sealed partial class NodeV5Tests
             }
             finally
             {
+                ChangeJournal.Current?.Step("resumeCopy", new { writer.IsCompleted });
                 _resume.Set();
                 await writer.WaitAsync(guard);
             }
@@ -60,6 +62,7 @@ public sealed partial class NodeV5Tests
             ValueTask<NodeTargetResolution> Resolve(CancellationToken _)
             {
                 Interlocked.Increment(ref _resolutions);
+                ChangeJournal.Current?.Step("resolve", Resolutions);
                 return new(new NodeTargetResolution(42, options));
             }
 
@@ -115,6 +118,7 @@ public sealed partial class NodeV5Tests
             }, Timeout.InfiniteTimeSpan, target.RevisionStamp, guard).AsTask();
             if (await Task.WhenAny(_writer, _started.Task).WaitAsync(guard) == _writer) await _writer;
             Check(_started.Task.IsCompletedSuccessfully && !_writer.IsCompleted, "The resolver was not suspended.");
+            ChangeJournal.Current?.Step("resolverHeld", new { _writer.IsCompleted });
         }
 
         internal async Task CheckHeldAsync(ChangeReceipt receipt)
@@ -122,11 +126,17 @@ public sealed partial class NodeV5Tests
             await ExpectAsync<RpcChangeException>(() => _writer!.WaitAsync(guard), e => e.Code == RpcChangeCode.Conflict);
             var retired = receipt.Retirement;
             await CancelChangeObserversAsync(retired, guard);
+            ChangeJournal.Current?.Step("resolverExits", Volatile.Read(ref _exits));
+            ChangeJournal.Current?.Drain("held", retired);
             Check(Volatile.Read(ref _exits) == 0 && !retired.WhenReleased.IsCompleted && !retired.ReferencesReleased,
                 "Retirement lost the resolver or followed the cancellation of an observer.");
         }
 
-        internal void Release() => _resume.TrySetResult(new(77, new([])));
+        internal void Release()
+        {
+            ChangeJournal.Current?.Step("resumeResolver");
+            _resume.TrySetResult(new(77, new([])));
+        }
 
         internal async Task CheckReleasedAsync(ChangeReceipt receipt)
         {
@@ -134,6 +144,8 @@ public sealed partial class NodeV5Tests
             Check(Volatile.Read(ref _exits) == 1 && receipt.Retirement.ReferencesReleased &&
                 receipt.Retirement.RemainingCalls == 0 && receipt.Retirement.RemainingStreams == 0,
                 "The old target resolver did not release its only physical reference.");
+            ChangeJournal.Current?.Step("resolverExits", Volatile.Read(ref _exits));
+            ChangeJournal.Current?.Drain("released", receipt.Retirement);
         }
     }
 }
