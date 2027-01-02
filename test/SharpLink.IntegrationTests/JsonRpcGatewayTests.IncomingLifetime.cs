@@ -153,6 +153,56 @@ public sealed partial class JsonRpcGatewayTests
     }
 
     [Test]
+    public async Task MountedStreamCancellationReachesTheHandlerBeforeTheTerminalDespiteABlockedParentCallback()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var service = new HeldIncoming(ct);
+        await using var node = SharpLinkNode.CreateBuilder().Gateway("json").AllowAnonymous("json").Build();
+        await using var registration = await node.CreateServiceAsync<IJsonInboundLifetime>(service, Expose.On("json"), ct);
+        await node.StartAsync(ct);
+        await using var gateway = new JsonRpcBridgeDispatcher();
+        gateway.RegisterService(registration, "json");
+        var session = new JsonRpcBridgeDispatcher.Session(gateway, "parent-cancellation", null,
+            send: (_, _) => default);
+        await NegotiateOutputAsync(session, ct);
+        var pending = session.DispatchAsync("""
+            {"jsonrpc":"2.0","id":8,"method":"IJsonInboundLifetime.Block","_meta":{"streams":{"version":1,"call":"d:1","inputs":[],"outputCredit":1}}}
+            """u8.ToArray(), ct).AsTask();
+        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            await service.Entered.Task.WaitAsync(ct);
+            var call = Active(session).Values.Single();
+            // New registrations on the parent run first. A service token linked
+            // only by a registration cannot be signalled until this one returns.
+            var callback = call.Token.Register(() =>
+            {
+                blocked.TrySetResult();
+                resume.Task.Wait(ct);
+            });
+            try
+            {
+                Check(await session.DispatchAsync(Encoding.UTF8.GetBytes(Cancel), ct) is null);
+                await blocked.Task.WaitAsync(ct);
+                var terminal = Parse((await pending.WaitAsync(ct))!);
+                Check(terminal.GetProperty("id").GetInt32() == 8 && Error(terminal) == -32001);
+                Check(service.Seen.IsCancellationRequested && ActiveStreams(session) == 1);
+            }
+            finally
+            {
+                resume.TrySetResult();
+                await callback.DisposeAsync();
+            }
+        }
+        finally { service.Release.TrySetResult(); }
+        while (node.AdmissionSnapshot.Active != 0 || Volatile.Read(ref ActiveStreams(session)) != 0)
+            await Task.Delay(1, ct);
+        Check(node.AdmissionSnapshot == default && Active(session).IsEmpty);
+    }
+
+    [Test]
     public async Task OneWayUploadRejectsAnInvalidCountBeforeReceipt()
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));

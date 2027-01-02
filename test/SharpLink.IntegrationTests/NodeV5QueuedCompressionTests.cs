@@ -134,9 +134,12 @@ public sealed partial class NodeV5Tests
                 "The queued request leaked its budget or ran more than once.");
             var span = await rejected.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
             var fields = span.Events.Single(e => e.Name == "rpc.failure").Tags.ToDictionary(t => t.Key, t => t.Value);
-            Check(spans == 1 && calls == 1 && durations == 1 && Equals(fields["stage"], "decode") &&
-                Equals(fields["detail_code"], (int)SharpLinkErrorDetails.ResourceExhausted.ServerRetainedCompressedBytes),
-                "The routed capacity refusal must publish one inbound call, duration and decode failure.");
+            Check(spans == 1 && calls == 1 && durations == 1,
+                $"Expected one routed capacity refusal. Found {spans} spans, {calls} calls and {durations} durations.");
+            Check(fields["stage"] is "Decode", "The routed refusal must report the Decode stage.");
+            Check(fields["detail_code"] is int detail &&
+                detail == (int)SharpLinkErrorDetails.ResourceExhausted.ServerRetainedCompressedBytes,
+                "The refusal must identify the compressed input reservation.");
         }
         finally
         {
