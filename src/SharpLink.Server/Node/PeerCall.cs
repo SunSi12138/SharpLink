@@ -663,8 +663,10 @@ public sealed partial class PeerSession
             {
                 if (lease != null)
                 {
-                    // Only a cancellation claimed by handler exit owns this
-                    // lease. Finish's later token cleanup cannot extend it.
+                    // Reply has selected the terminal. Publish the final token
+                    // signal while the service is still alive. Finish can run
+                    // much later, after the writer releases its response hold.
+                    call.Cancel();
                     if (call.Cancellation.HasPendingCallbacks)
                     {
                         if (lease.DeferRelease(call.Cancellation)) dispatch.DetachLease(lease);
