@@ -25,7 +25,8 @@ public sealed partial class NodeV5Tests
                 result = writer();
             }
             catch (Exception error) { failure = ExceptionDispatchInfo.Capture(error); }
-        }) { IsBackground = true };
+        })
+        { IsBackground = true };
 
         bool parked;
         try

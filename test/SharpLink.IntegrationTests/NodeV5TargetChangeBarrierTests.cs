@@ -42,7 +42,8 @@ public sealed partial class NodeV5Tests
             {
                 Interrupt();
                 return Task.CompletedTask;
-            } : null);
+            }
+            : null);
             if (phase == "immediate") Interrupt();
             Check(ReferenceEquals(owner, created) && created.Name == "owner" && copy.Copies == 1,
                 "Creation delivered the wrong target handle.");

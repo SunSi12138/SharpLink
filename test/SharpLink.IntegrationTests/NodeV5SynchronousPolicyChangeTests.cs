@@ -134,7 +134,8 @@ public sealed partial class NodeV5Tests
                 change.CheckCurrent(next, 11);
                 Interrupt();
                 return Task.CompletedTask;
-            } : null, synchronous: true);
+            }
+            : null, synchronous: true);
             if (phase == "immediate")
             {
                 change.CheckReceipt(receipt, next);
