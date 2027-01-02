@@ -663,7 +663,9 @@ public sealed partial class PeerSession
             {
                 if (lease != null)
                 {
-                    if (call.Cancellation.HasRunningCallbacks) lease.DeferRelease(call.Cancellation);
+                    // Only a cancellation claimed by handler exit owns this
+                    // lease. Finish's later token cleanup cannot extend it.
+                    if (call.Cancellation.HasPendingCallbacks) lease.DeferRelease(call.Cancellation);
                     else await lease.DisposeAsync().ConfigureAwait(false);
                 }
             }

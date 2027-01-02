@@ -3,6 +3,22 @@ namespace SharpLink.IntegrationTests;
 public sealed partial class NodeV5Tests
 {
     [Test]
+    public void CancellationClaimPrecedesPublicationToServiceCallbacks()
+    {
+        using var source = new DeadlineCancellation(Timeout.InfiniteTimeSpan, TimeProvider.System, default);
+        Check(!source.HasPendingCallbacks, "An unclaimed call acquired a cleanup hold.");
+        Check(source.TryReserveStop(), "Could not reserve cancellation.");
+        try
+        {
+            Check(!source.Token.IsCancellationRequested && source.HasPendingCallbacks,
+                "The activation could be released between the cancellation decision and publication.");
+        }
+        finally { source.PublishCancellation(); }
+        Check(source.Token.IsCancellationRequested && !source.HasPendingCallbacks,
+            "A completed cancellation retained a spurious hold.");
+    }
+
+    [Test]
     [Arguments(RpcLifetime.Call)]
     [Arguments(RpcLifetime.Session)]
     [Arguments(RpcLifetime.Singleton)]

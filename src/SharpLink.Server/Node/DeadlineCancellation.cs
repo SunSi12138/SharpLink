@@ -40,8 +40,16 @@ internal sealed class DeadlineCancellation : IDisposable
 
     // The dispatch still owns Dispose here. Even if callbacks finish during
     // transfer, Release cannot run until Dispose publishes the new owner.
-    internal bool HasRunningCallbacks => _source.IsCancellationRequested &&
-        (Volatile.Read(ref _state) & CallbacksDone) == 0;
+    internal bool HasPendingCallbacks
+    {
+        get
+        {
+            // Signal can be suspended between claiming the cause and calling
+            // CancelAsync. Use the same decision as Dispose, even in that gap.
+            var state = Volatile.Read(ref _state);
+            return (state & CauseMask) != 0 && (state & CallbacksDone) == 0;
+        }
+    }
 
     internal void HoldService(SharpLinkNode node, ServiceGeneration service, string session,
         bool stream, ActivatedService? activation)
