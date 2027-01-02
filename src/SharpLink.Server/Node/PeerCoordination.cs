@@ -95,7 +95,7 @@ public sealed partial class SharpLinkNode
             var offer = new RpcPromotionOffer(operation, PublisherEpoch, owner.RegistrationId, expectedRevision,
                 Array.AsReadOnly(owner.Staged.Keys.ToArray()));
             return new(offer, owner.Staged.Values.Select(generation => new ContractView(generation.Contract.ContractId,
-                generation.Manifest.RpcAssemblyHash, generation.Contract.Methods).Encode()).ToArray(),
+                generation.StagedOwnerHash, generation.Contract.Methods).Encode()).ToArray(),
                 owner.Staged.Values.Select(generation => generation.Generation).ToArray());
         }
     }

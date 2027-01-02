@@ -14,11 +14,16 @@ internal sealed partial class ServiceGeneration
            _priorViews != null && _priorViews.TryGetValue((method.MethodId, signature), out var sameOwner)
                                && (owner.IsEmpty || sameOwner);
 
+    // Only a successful Preserves check can publish a staged generation.
+    // Offers must describe that check without calling the manifest again.
+    internal RpcHash128 StagedOwnerHash { get; private set; }
+
     // Runs once, before the candidate is visible. Equal native codec policies
     // are necessary but erase some optional tagged reference annotations.
     internal bool Preserves(ServiceGeneration primary)
     {
-        var sameOwner = Manifest.RpcAssemblyHash == primary.Manifest.RpcAssemblyHash;
+        StagedOwnerHash = Manifest.RpcAssemblyHash;
+        var sameOwner = StagedOwnerHash == primary.Manifest.RpcAssemblyHash;
         foreach (var old in primary.Contract.Methods)
         {
             var next = Contract.Methods.FirstOrDefault(m => m.MethodId == old.MethodId);
