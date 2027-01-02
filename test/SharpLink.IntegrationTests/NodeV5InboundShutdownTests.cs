@@ -1,4 +1,5 @@
 using System.IO.Pipelines;
+using System.Reflection;
 
 namespace SharpLink.IntegrationTests;
 
@@ -14,9 +15,10 @@ public sealed partial class NodeV5Tests
         var clock = new RetryCancellationClock();
         var incoming = new Pipe();
         var outgoing = new Pipe();
+        var transport = new ObservedClosePipe(incoming, outgoing);
         await using var remote = new DrainPipe(outgoing, incoming);
         var node = SharpLinkNode.CreateBuilder().ConfigureRuntime(b => b.UseTimeProvider(clock))
-            .Dial("wire", () => new DrainPipeFactory(new DrainPipe(incoming, outgoing))).AllowAnonymous("wire").Build();
+            .Dial("wire", () => new DrainPipeFactory(transport)).AllowAnonymous("wire").Build();
         static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
         var entered = new[] { Signal(), Signal() };
         var resume = new[] { Signal(), Signal() };
@@ -56,8 +58,11 @@ public sealed partial class NodeV5Tests
                 var eof = await remote.Input.ReadAsync(ct);
                 bool closed = eof.IsCompleted && eof.Buffer.IsEmpty;
                 remote.Input.AdvanceTo(eof.Buffer.End);
-                Check(closed && node.AdmissionSnapshot.Active == 2 && !peer.Completion.IsCompleted,
-                    "The transport did not close with both incoming handlers still active.");
+                await transport.Resumed.Task.WaitAsync(ct);
+                var (registered, join) = Cleanup(peer);
+                Check(closed && node.AdmissionSnapshot.Active == 2 && !peer.Completion.IsCompleted &&
+                    registered == 2 && join is { IsCompleted: false },
+                    "The transport did not close with both incoming handlers awaiting cleanup.");
 
                 // Timer disposal starts after removal from the incoming table.
                 // Keep the first cleanup blocked while the other handler exits.
@@ -67,8 +72,12 @@ public sealed partial class NodeV5Tests
                     "One detached cleanup released an unrelated handler.");
                 resume[1 - held].SetResult();
                 await disposing[1 - held].Task.WaitAsync(ct);
-                Check(node.AdmissionSnapshot.Active == 0 && !peer.Completion.IsCompleted,
-                    "The session joined only the service leases or the incoming table.");
+                // Dispose signals on entry. Wait until the free timer has
+                // returned and FinishCleanup has published the decrement.
+                while (Cleanup(peer).Pending == 2) await Task.Delay(1, ct);
+                Check(Cleanup(peer).Pending == 1 && !join!.IsCompleted && !peer.Completion.IsCompleted &&
+                    node.AdmissionSnapshot.Active == 0 && Volatile.Read(ref disposals) == 1,
+                    "The cleanup join completed while a detached timer was still blocked.");
             }
             finally
             {
@@ -76,8 +85,19 @@ public sealed partial class NodeV5Tests
                 foreach (var signal in resume) signal.TrySetResult();
             }
             await peer.Completion.WaitAsync(ct);
-            Check(Volatile.Read(ref disposals) == 2, "Both captured timers must be disposed exactly once.");
+            Check(Volatile.Read(ref disposals) == 2 && Cleanup(peer) is (0, { IsCompletedSuccessfully: true }),
+                "Both captured timers must be disposed exactly once before the join completes.");
         }
         finally { await node.DisposeAsync().AsTask().WaitAsync(ct); }
+
+        // Inspect the actual shutdown waiter without creating one from the test.
+        static (int Pending, Task? Join) Cleanup(PeerSession session)
+        {
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            var inbound = typeof(PeerSession).GetField("_inbound", flags)!.GetValue(session)!;
+            object? Read(string name) => inbound.GetType().GetField(name, flags)!.GetValue(inbound);
+            lock ((Lock)Read("_gate")!)
+                return ((int)Read("_pendingCleanup")!, (Read("_cleanedUp") as TaskCompletionSource)?.Task);
+        }
     }
 }
