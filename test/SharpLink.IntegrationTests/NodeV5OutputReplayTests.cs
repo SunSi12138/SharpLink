@@ -1,0 +1,81 @@
+namespace SharpLink.IntegrationTests;
+
+public sealed partial class NodeV5Tests
+{
+    // The real StreamPipeWriter cannot tell how much of a failed network write
+    // reached the peer. Let any accidental retry succeed, including at disposal.
+    private sealed class InterruptedPongStream(Socket socket, int delivered, bool cancel)
+        : NetworkStream(socket, ownsSocket: true)
+    {
+        internal readonly TaskCompletionSource Sent = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal bool Armed;
+        internal int Attempts;
+
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (!Volatile.Read(ref Armed) || Interlocked.Increment(ref Attempts) != 1)
+            {
+                await base.WriteAsync(buffer, cancellationToken);
+                return;
+            }
+
+            await base.WriteAsync(buffer[..delivered], cancellationToken);
+            Sent.TrySetResult();
+            if (cancel)
+            {
+                using var registration = cancellationToken.Register(() => Cancelled.TrySetResult());
+                await Resume.Task;
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            throw new IOException("Injected failure after writing a Pong.");
+        }
+    }
+
+    [Test]
+    [Arguments(7, false)]
+    [Arguments(17, false)]
+    [Arguments(7, true)]
+    public async Task PeerShutdownDoesNotReplayAnInterruptedTcpWrite(int delivered, bool cancel)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        await socket.ConnectAsync(listener.LocalEndpoint, ct);
+        using var accepted = await listener.AcceptSocketAsync(ct);
+        var stream = new InterruptedPongStream(socket, delivered, cancel);
+        await using var transport = new SocketTransportConnection(socket, stream);
+        await using var node = SharpLinkNode.CreateBuilder().Dial("wire", () => new DrainPipeFactory(transport))
+            .AllowAnonymous("wire").Build();
+        await using var remote = new StreamTransportConnection(new NetworkStream(accepted, ownsSocket: true));
+        var wire = new WirePeer(remote, ct);
+        await using var peer = await OpenBudgetPeerAsync(node, wire, ct);
+        try
+        {
+            Volatile.Write(ref stream.Armed, true);
+            await wire.WriteAsync(14, 1, 42, [5]);
+            await stream.Sent.Task.WaitAsync(ct);
+            if (cancel)
+            {
+                peer.Abort();
+                await stream.Cancelled.Task.WaitAsync(ct);
+                Check(!peer.Completion.IsCompleted && stream.CanWrite,
+                    "Cancellation released the transport before the pending write settled.");
+            }
+        }
+        finally { stream.Resume.TrySetResult(); }
+
+        await peer.Completion.WaitAsync(ct);
+        await transport.DisposeAsync();
+        using var bytes = new MemoryStream();
+        await remote.Input.AsStream(leaveOpen: true).CopyToAsync(bytes, ct);
+        byte[] pong = [0x8B, 15, 1, 0, .. I32(1), .. I64(42), 5];
+        Check(stream.Attempts == 1 && bytes.ToArray().AsSpan().SequenceEqual(pong.AsSpan(0, delivered)),
+            $"Shutdown replayed a failed Pong. Writes={stream.Attempts}, sent={delivered}, received={bytes.Length}.");
+        Check(peer.State == PeerSessionState.Closed && node.RegisteredSessionCount == 0,
+            "A failed write left the session registered.");
+    }
+}
