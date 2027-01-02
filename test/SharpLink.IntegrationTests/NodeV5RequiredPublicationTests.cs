@@ -54,6 +54,74 @@ public sealed partial class NodeV5Tests
     [Test]
     [Arguments(false)]
     [Arguments(true)]
+    public async Task WithdrawalAcrossListenerReadyFlushRespectsThePublicationBoundary(bool withdrawBeforePublish)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var delivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var wire = new RecoveryWire();
+        wire.WriteBatch = async (direction, output, bytes, token) =>
+        {
+            // Deliver the listener's Ready in full before allowing FlushAsync to return.
+            var ready = direction == 1 && bytes.Length == 22 && bytes.Span[1] == (byte)PeerOp.Control &&
+                bytes.Span[16..] is [3, 0, 0, 0, 0, 0];
+            var result = await output.WriteAsync(bytes, token);
+            if (ready && delivered.TrySetResult()) await resume.Task.WaitAsync(token);
+            return result;
+        };
+        await using var server = SharpLinkNode.CreateBuilder()
+            .Listen("api", _ => ValueTask.FromResult<IServerTransportListener>(wire)).AllowAnonymous("api")
+            .OnPeerConnected(peer => { wire.Accepted.Writer.TryWrite(peer); return default; }).Build();
+        await using var client = SharpLinkNode.CreateBuilder().Dial("hub", () => new RecoveryDialer(wire))
+            .AllowAnonymous("hub").RequireContract<INodeV5Counter>("hub").Build();
+        await using var first = await server.CreateServiceAsync<INodeV5Counter>(new Counter(1), Expose.On("api"), ct);
+        await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
+
+        var pending = client.ConnectAsync("hub", ct);
+        PeerSession peer;
+        BoundRoutes grant;
+        try
+        {
+            await delivered.Task.WaitAsync(ct);
+            peer = await pending.WaitAsync(ct);
+            var contract = client.ResolveContract(typeof(INodeV5Counter)).Contract;
+            grant = await peer.Bind(new(contract.ContractId, default, contract.Methods)).WaitAsync(ct);
+            Check(peer.IsActive && !grant.Retired && server.RegisteredSessionCount == 0,
+                "The listener published before its final Ready flush returned.");
+            if (withdrawBeforePublish) await first.DisposeAsync();
+        }
+        finally { resume.TrySetResult(); }
+
+        if (withdrawBeforePublish)
+        {
+            await peer.Completion.WaitAsync(ct);
+            Check(peer.State == PeerSessionState.Closed && client.RegisteredSessionCount == 0 &&
+                server.RegisteredSessionCount == 0 && !wire.Accepted.Reader.TryPeek(out _),
+                "The listener kept a grant withdrawn during its final flush.");
+        }
+        else
+        {
+            var incoming = await wire.Accepted.Reader.ReadAsync(ct);
+            var invalidated = peer.SchemaCatalogChanged;
+            await first.DisposeAsync();
+            await invalidated.WaitAsync(ct);
+            Check(grant.Retired && peer.IsActive && incoming.IsActive,
+                "A published grant must be retired on the live session.");
+            await ExpectAsync<SharpLinkException>(() => client.ConnectAsync("hub", ct),
+                e => e.Code == SharpLinkErrorCode.NotFound);
+        }
+
+        await using var next = await server.CreateServiceAsync<INodeV5Counter>(new Counter(2), Expose.On("api"), ct);
+        var active = await client.ConnectAsync("hub", ct);
+        Check(ReferenceEquals(active, peer) == !withdrawBeforePublish &&
+            await active.GetProxy<INodeV5Counter>().Add(40, ct) == 42,
+            "A fresh grant was not obtained on the expected session.");
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
     public async Task RequiredGrantWithdrawnBeforeListenerReadyCannotPublishEitherPeer(bool requireCallback)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));

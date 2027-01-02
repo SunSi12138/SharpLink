@@ -33,8 +33,14 @@ public sealed partial class NodeV5Tests
         var peer = await client.ConnectAsync("hub", ct);
         var contract = client.ResolveContract(typeof(INodeV5Counter)).Contract;
         var routes = await peer.Bind(new(contract.ContractId, default, contract.Methods));
+        // Bind can return the handshake cache before the listener has published.
+        // First prove that this live session can dispatch through the original grant.
+        Check(await peer.GetProxy<INodeV5Counter>().Add(41, ct) == 42 && !routes.Retired,
+            "The original grant was not usable before withdrawal.");
+        var invalidated = peer.SchemaCatalogChanged;
         await first.DisposeAsync();
-        while (!routes.Retired) await Task.Delay(5, ct);
+        await invalidated.WaitAsync(ct);
+        Check(routes.Retired && peer.IsActive, "Closing the session cannot replace grant invalidation.");
         await ExpectAsync<SharpLinkException>(() => client.ConnectAsync("hub", ct), e => e.Code == SharpLinkErrorCode.NotFound);
         await using var next = await server.CreateServiceAsync<INodeV5Counter>(new Counter(2), Expose.On("api"), ct);
         var peers = await Task.WhenAll(Enumerable.Range(0, 100).Select(_ => client.ConnectAsync("hub", ct)));
