@@ -225,6 +225,7 @@ public sealed partial class NodeV5Tests
     [Arguments("call-timeout")]
     [Arguments("cancel")]
     [Arguments("remote-admission")]
+    [Arguments("remote-application")]
     [Arguments("remote-ok")]
     [Arguments("short-bind")]
     [Arguments("short-metadata")]
@@ -261,7 +262,7 @@ public sealed partial class NodeV5Tests
         using var samples = new FailureSamples();
         // 240 bytes fit the negotiated body on their own but exceed it
         // together with the request prefix. 1024 fails before queueing.
-        var remote = scenario is "remote-admission" or "remote-ok";
+        var remote = scenario is "remote-admission" or "remote-application" or "remote-ok";
         var pending = proxy.Read(new byte[remote ? 1 : scenario == "queue" ? 240 : 1024], caller.Token).AsTask();
         await first.GrantAsync(0, 1, contract, 0x1000001);
         await first.ReadAsync(4, 0, 1);
@@ -316,6 +317,20 @@ public sealed partial class NodeV5Tests
                 Check(await pending.WaitAsync(ct) == 42 && samples.Attempts.Length == 2 &&
                     !samples.Calls.Single().Events.Any(e => e.Name == "rpc.failure"),
                     "The first disconnect replaced the definitive successful retry.");
+                return;
+            }
+            if (scenario == "remote-application")
+            {
+                // Same status and detail, without the pre-execution marker.
+                await second.WriteAsync(5, 0, 1, [9, 0, 0, 0, 5, 0, 0, 0]);
+                await ExpectAsync<SharpLinkException>(() => pending.WaitAsync(ct),
+                    e => e.FromPeerResult && e.Code == SharpLinkErrorCode.ResourceExhausted &&
+                        e.DetailCode == SharpLinkErrorDetails.ResourceExhausted.AdmissionRate);
+                CheckFailureEvent(samples.Calls.Single(), SharpLinkErrorCode.ResourceExhausted, "RemoteReply", "remote",
+                    true, SharpLinkErrorDetails.ResourceExhausted.AdmissionRate, number: 2);
+                Check(samples.Attempts.Length == 2, "An application rejection lost an attempt.");
+                CheckFailureEvent(samples.Attempts[1], SharpLinkErrorCode.ResourceExhausted, "RemoteReply", "remote",
+                    false, SharpLinkErrorDetails.ResourceExhausted.AdmissionRate, number: 2);
                 return;
             }
             // An explicit admission refusal only proves the second attempt did not execute.
