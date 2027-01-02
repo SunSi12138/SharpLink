@@ -148,6 +148,8 @@ public sealed class SharpLinkCliTests
         Check(!source.Contains("ignored", StringComparison.Ordinal));
         Check(!source.Contains("SharpLinkDiscoverable", StringComparison.Ordinal));
         Check(source == ContractSource.Generate(SharpLinkSchemaCodec.Decode(SharpLinkSchemaCodec.Encode(schema))));
+        CheckAssemblyDeclarations(schema);
+        CheckAssemblySourceLimit();
 
         var calculator = ContractSource.Generate(Read<ICliCalculator>());
         Check(calculator.Contains("public enum CliState : ulong", StringComparison.Ordinal));
@@ -157,6 +159,96 @@ public sealed class SharpLinkCliTests
         Check(calculator.Contains("[global::SharpLink.Sdk.Idempotent]", StringComparison.Ordinal));
         Check(calculator.Contains("global::System.Threading.CancellationToken cancellationToken = default",
             StringComparison.Ordinal));
+    }
+
+    private static void CheckAssemblyDeclarations(SharpLinkContractSchema products)
+    {
+        // Both real contracts use CliProduct. A legal field rename preserves its tagged codec
+        // but changes the generated declaration. Refresh the method shapes to reach the merge.
+        var other = Read<ICliRoundTrip>();
+        var compatible = new ContractSource.AssemblySource(products.AssemblyHash);
+        compatible.Add(other);
+        compatible.Add(products);
+        var types = products.Types.ToArray();
+        var index = Array.FindIndex(types, type => type.Name == typeof(CliProduct).FullName);
+        var fields = types[index].Fields!.ToArray();
+        fields[0] = fields[0] with { Name = "RevisedCount" };
+        types[index] = types[index] with { Fields = fields };
+        var shapes = new RpcSchemaShape(types);
+        var methods = products.Methods.Select(method => method with
+        {
+            SignatureHash = Convert.ToUInt64(shapes.Signature(method, method.CodecIdentity!)[..16], 16)
+        }).ToArray();
+        var revised = products with { Types = types, Methods = methods };
+        Check(ContractSource.Generate(revised).Contains("RevisedCount", StringComparison.Ordinal));
+        RejectAt(revised, $"types[{index}]");
+        RejectAt(products with { AssemblyName = "Different" }, "assemblyName");
+        RejectAt(other, "contractId");
+
+        void RejectAt(SharpLinkContractSchema candidate, string path)
+        {
+            var assembly = new ContractSource.AssemblySource(products.AssemblyHash);
+            assembly.Add(other);
+            try { assembly.Add(candidate); }
+            catch (InvalidDataException error)
+            {
+                Check(error.Data["SchemaPath"] as string == path);
+                Check(error.Data["ContractId"] is long id && id == candidate.ContractId);
+                return;
+            }
+            throw new InvalidOperationException("An incompatible contract was accepted by assembly pull.");
+        }
+    }
+
+    private static void CheckAssemblySourceLimit()
+    {
+        // Each document fits the schema limit and renders on its own. Only their combined
+        // output exceeds 1 MiB. Use distinct contracts with identical, parameterless methods.
+        var shape = new RpcSchemaShape([]);
+        var methods = Enumerable.Range(0, 256).Select(i =>
+        {
+            var name = new string('M', 120) + i;
+            var id = Id(name + "()");
+            var parts = RpcMethodSignature.Begin(id, "Unary", false, false, false, null, 0);
+            parts.Add("response:void");
+            var codec = RpcSchemaShape.Hash(parts);
+            var method = new SchemaMethodDescriptor(name, id, 0, -1, -1) { CodecIdentity = codec };
+            return method with { SignatureHash = Convert.ToUInt64(shape.Signature(method, codec)[..16], 16) };
+        }).ToArray();
+        var assembly = new ContractSource.AssemblySource(new RpcHash128(1, 1));
+        const int limit = 1024 * 1024;
+        var total = 0;
+        for (var i = 0; i < 32; i++)
+        {
+            var name = "ILarge" + i;
+            var schema = new SharpLinkContractSchema(name, "", Id(name), [], methods, AssemblyName: "Large");
+            var source = ContractSource.Generate(schema);
+            var header = source.IndexOf("\n[global::", StringComparison.Ordinal);
+            Check(header > 0);
+            total += i == 0 ? source.Length : source.Length - header;
+            if (total <= limit)
+            {
+                assembly.Add(schema);
+                continue;
+            }
+            try { assembly.Add(schema); }
+            catch (InvalidDataException error)
+            {
+                Check(error.Data["SchemaPath"] as string == "$");
+                Check(error.Data["ContractId"] is long id && id == schema.ContractId);
+                Check(error.Data["MaxSourceLength"] is int max && max == limit);
+                return;
+            }
+            throw new InvalidOperationException("Assembly pull exceeded its source limit.");
+        }
+        throw new InvalidOperationException("The test did not reach the assembly source limit.");
+
+        static long Id(string name)
+        {
+            ulong hash = 14695981039346656037;
+            foreach (var c in name) hash = unchecked((hash ^ c) * 1099511628211);
+            return unchecked((long)hash);
+        }
     }
 
     [Test]
@@ -390,6 +482,8 @@ public sealed class SharpLinkCliTests
             await RejectAt(schema with { ContractName = "class" }, "contractName");
             await RejectAt(schema with { Namespace = "Example.class" }, "namespace");
             await RejectAt(schema with { AssemblyName = "invalid\nname" }, "assemblyName");
+            await RejectAt(schema with { Types = [.. schema.Types, new("bool", SchemaTypeKind.Bool)] },
+                $"types[{schema.Types.Count}]");
 
             var declaration = schema.Enums!.Single();
             var members = declaration.Members.ToArray();
@@ -513,6 +607,15 @@ public sealed class SharpLinkCliTests
         await Command(["pull", "--schema", "local.json", "--portable-only"], guard.Token, 2);
         await Command(["list", "127.0.0.1:1", "--portable-only", "--portable-only"], guard.Token, 2);
         await Command(["list", "127.0.0.1:1", "--portable-only", "true"], guard.Token, 2);
+
+        var accepted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var server = SharpLinkNode.CreateBuilder().ListenTcp("cli", IPAddress.Loopback, 0)
+            .AllowDiscovery("cli").AllowAnonymous("cli")
+            .OnPeerConnected(peer => { accepted.TrySetResult(peer.CanInvoke); return default; }).Build();
+        await server.StartAsync(guard.Token);
+        var endpoint = server.GetLocalEndPoint("cli")!.ToString()!;
+        Check((await Command(["list", endpoint, "--portable-only"], guard.Token)).Trim() == "[]");
+        Check(!await accepted.Task.WaitAsync(guard.Token));
     }
 
     [Test]
@@ -522,8 +625,10 @@ public sealed class SharpLinkCliTests
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var gateway = new JsonGateway();
+        var accepted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var builder = SharpLinkNode.CreateBuilder()
             .ListenTcp("cli", IPAddress.Loopback, 0)
+            .OnPeerConnected(peer => { accepted.TrySetResult(peer.CanInvoke); return default; })
             .AllowDiscovery("cli")
             .Authenticate("cli", SharpLinkAuthenticator.CreateServer(static (request, _) =>
                 ValueTask.FromResult(request.Payload.Span.SequenceEqual("cli-test"u8)
@@ -549,6 +654,7 @@ public sealed class SharpLinkCliTests
             }
             var contract = typeof(ICliCalculator).FullName!;
             var listing = await Command(["list", endpoint, .. auth], guard.Token);
+            Check(!await accepted.Task.WaitAsync(guard.Token));
             using var json = JsonDocument.Parse(listing);
             Check(json.RootElement.GetArrayLength() == (portableOnly ? 1 : 2));
             var entry = json.RootElement.EnumerateArray().Single(e => e.GetProperty("contractName").GetString() == contract);
@@ -563,7 +669,23 @@ public sealed class SharpLinkCliTests
                 """{"state":18446744073709551615}""", .. auth], guard.Token);
             Check(state.Trim() == "18446744073709551615");
             // This test assembly includes other, deliberately undisclosed contracts.
-            await Command(["pull", endpoint, contract, "--assembly", .. auth], guard.Token, 2);
+            var folder = Directory.CreateTempSubdirectory("sharplink-cli-assembly-");
+            try
+            {
+                var path = Path.Combine(folder.FullName, "Contracts.cs");
+                await File.WriteAllTextAsync(path, "original", guard.Token);
+                using var stdout = new StringWriter();
+                using var stderr = new StringWriter();
+                var exit = await CliProgram.RunAsync(["pull", endpoint, contract, "--assembly", "--verbose",
+                    "--output", path, "--force", .. auth], stdout, stderr, guard.Token);
+                Check(exit == 2 && stdout.ToString().Length == 0);
+                var diagnostic = stderr.ToString();
+                Check(diagnostic.Contains($"Contract {id} owner {schema.AssemblyHash}", StringComparison.Ordinal));
+                Check(diagnostic.Contains("Check assemblyHash.", StringComparison.Ordinal));
+                Check(!diagnostic.Contains("cli-test", StringComparison.Ordinal));
+                Check(await File.ReadAllTextAsync(path, guard.Token) == "original" && folder.GetFiles().Length == 1);
+            }
+            finally { folder.Delete(recursive: true); }
             var sum = await Command(["call", endpoint, contract, "AddAsync", "--json", "[19,23]", .. auth], guard.Token);
             Check(sum.Trim() == "42");
 
