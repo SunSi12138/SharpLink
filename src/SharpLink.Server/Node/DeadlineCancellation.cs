@@ -52,29 +52,37 @@ internal sealed class DeadlineCancellation : IDisposable
     }
 
     internal void HoldService(SharpLinkNode node, ServiceGeneration service, string session,
-        bool stream, ActivatedService? activation)
-        => _callbackLease = new ServiceCallbackLease(_callbackLease, node, service, session, stream, activation);
+        bool stream, Func<ValueTask>? cleanup)
+        => _callbackLease = new ServiceCallbackLease(_callbackLease, node, service, session, stream, cleanup);
 
     private sealed class ServiceCallbackLease(ICallbackLease? pipeline, SharpLinkNode node,
-        ServiceGeneration service, string session, bool stream, ActivatedService? activation) : ICallbackLease
+        ServiceGeneration service, string session, bool stream, Func<ValueTask>? cleanup) : ICallbackLease, IThreadPoolWorkItem
     {
-        public void Release()
-        {
-            try { pipeline?.Release(); }
-            finally { _ = ReleaseAsync(); }
-        }
+        // The reader can finish publishing a reserved cancellation after the
+        // dispatch exits. Even synchronous disposers must run off that reader.
+        public void Release() => ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+
+        void IThreadPoolWorkItem.Execute() => _ = ReleaseAsync();
 
         private async Task ReleaseAsync()
         {
             try
             {
-                if (activation is { NeedsRelease: true }) await activation.DisposeAsync().ConfigureAwait(false);
+                try
+                {
+                    if (cleanup != null) await cleanup().ConfigureAwait(false);
+                    else
+                    {
+                        node.ReturnCallback(service, session, stream);
+                        NodeTelemetry.Lease(-1);
+                    }
+                }
+                finally { pipeline?.Release(); }
             }
-            catch (Exception error) { System.Diagnostics.Trace.TraceError("Service release failed: {0}", error); }
-            finally
+            catch (Exception error)
             {
-                node.ReturnCallback(service, session, stream);
-                NodeTelemetry.Lease(-1);
+                try { System.Diagnostics.Trace.TraceError("Service release failed: {0}", error); }
+                catch (Exception) { /* A failing listener cannot fault detached cleanup. */ }
             }
         }
     }

@@ -8,7 +8,7 @@ public sealed partial class PeerSession
     private sealed class InboundDispatch : IThreadPoolWorkItem, IWriteCompletion
     {
         private readonly PeerSession _session;
-        internal readonly RpcServiceCall<object> Lease;
+        internal RpcServiceCall<object> Lease { get; private set; }
         private readonly Action _resumed;
         private PeerCall _call = null!;
         private InboundInvocation _request;
@@ -23,6 +23,11 @@ public sealed partial class PeerSession
             _session = session;
             Lease = new(session._node);
             _resumed = Resume;
+        }
+
+        internal void DetachLease(RpcServiceCall<object> lease)
+        {
+            if (ReferenceEquals(Lease, lease)) Lease = new(_session._node);
         }
 
         internal void DeferAdmission(long contract, long generation, bool probe, TimeSpan budget)

@@ -323,9 +323,11 @@ internal sealed class RpcServiceCall<T>(SharpLinkNode node) : IAsyncDisposable
         => _activated = await _service.ActivateAsync(sessionId).ConfigureAwait(false);
 
     /// <summary>Releases this owner and waits for outstanding cleanup.</summary>
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
+        => Interlocked.Exchange(ref _disposed, 1) == 0 ? DisposeOwnedAsync() : default;
+
+    private async ValueTask DisposeOwnedAsync()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         try
         {
             if (_activated is { NeedsRelease: true } owner) await owner.DisposeAsync().ConfigureAwait(false);
@@ -333,13 +335,20 @@ internal sealed class RpcServiceCall<T>(SharpLinkNode node) : IAsyncDisposable
         finally { Return(false); }
     }
 
-    // Never give a late callback the reusable dispatch slot. Transfer only
-    // ownership of the activation and the physical session/generation lease.
-    internal void DeferRelease(DeadlineCancellation cancellation)
+    // A call-owned instance or scope keeps admission through its disposal.
+    // Return true when the dispatch must replace its reusable slot.
+    internal bool DeferRelease(DeadlineCancellation cancellation)
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        cancellation.HoldService(node, _service, _session, _stream, _activated);
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return false;
+        if (_activated is { NeedsRelease: true })
+        {
+            cancellation.HoldService(node, _service, _session, _stream, DisposeOwnedAsync);
+            return true;
+        }
+        // Borrowed instances only need their session and generation pinned.
+        cancellation.HoldService(node, _service, _session, _stream, null);
         Return(true);
+        return false;
     }
 
     private void Return(bool deferred)
