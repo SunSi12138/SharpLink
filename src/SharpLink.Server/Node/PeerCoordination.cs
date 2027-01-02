@@ -160,7 +160,7 @@ public sealed partial class PeerSession
             if (remote.Offer.OperationId != op) throw PeerFrame.Protocol();
             pending.Remote = remote;
             if (!IsActive) throw Unavailable();
-            receipt = _node.CommitCoordinated(this, rollout, local, remote, linked.Token);
+            receipt = _node.CommitCoordinated(this, rollout, local, remote, linked.Token, cancellationToken);
             Volatile.Write(ref pending.Committed, 2);
             await QueryAsync(11, accepted, linked.Token).ConfigureAwait(false);
             await VerifyPromotionAsync(remote, linked.Token).ConfigureAwait(false);
@@ -219,6 +219,9 @@ public sealed partial class PeerSession
             var encoded = local.Encode();
             // Do not install a proposal whose approval can never reach the peer.
             if (encoded.Length > _writer.MaxBodySize(PeerOp.Control) - 14) throw PeerWriter.Capacity();
+            // Offer can reenter application clock code after approval.
+            linked.Token.ThrowIfCancellationRequested();
+            _closed.Token.ThrowIfCancellationRequested();
             var candidate = new Coordination(rollout, local, proposal);
             if (Interlocked.CompareExchange(ref _coordination, candidate, null) != null)
                 throw new SharpLinkException(SharpLinkErrorCode.Aborted, "Another coordination is active.");
@@ -231,7 +234,7 @@ public sealed partial class PeerSession
         {
             if (!payload.AsSpan().SequenceEqual(pending.Local.Encode()) ||
                 Interlocked.CompareExchange(ref pending.Committed, 1, 0) != 0) throw PeerFrame.Protocol();
-            await pending.Rollout.PromoteAsync(pending.Local.Offer.Revision, linked.Token).ConfigureAwait(false);
+            _node.UpdateRollout(pending.Rollout, pending.Local.Offer.Revision, null, true, linked.Token, _closed.Token);
             await VerifyPromotionAsync(remote, linked.Token).ConfigureAwait(false);
             _node.VerifyCommittedTarget(this, pending.Rollout, pending.Local);
             Volatile.Write(ref pending.Committed, 2);

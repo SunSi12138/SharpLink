@@ -306,11 +306,15 @@ public sealed partial class SharpLinkNode
         return rollout;
     }
 
-    internal ChangeReceipt UpdateRollout(RpcRollout rollout, long expected, int? weight, bool promote, CancellationToken token)
+    internal ChangeReceipt UpdateRollout(RpcRollout rollout, long expected, int? weight, bool promote,
+        CancellationToken token, CancellationToken caller = default)
     {
         lock (_gate)
         {
+            // Keep an already selected coordination deadline. Otherwise check
+            // the original caller or disconnect even if its callback is queued.
             CheckMutable(token);
+            caller.ThrowIfCancellationRequested();
             var owner = rollout.Owner;
             if (owner.Rollout != rollout || expected != owner.Version || owner.Staged == null) throw Conflict();
             if (weight.HasValue)

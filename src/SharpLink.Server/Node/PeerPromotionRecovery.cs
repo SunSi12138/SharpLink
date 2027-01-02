@@ -66,7 +66,7 @@ public sealed partial class SharpLinkNode
     private readonly List<PromotionRecovery> _recoveries = [];
 
     internal ChangeReceipt CommitCoordinated(PeerSession peer, RpcRollout rollout,
-        PromotionTarget local, PromotionTarget remote, CancellationToken token)
+        PromotionTarget local, PromotionTarget remote, CancellationToken token, CancellationToken caller)
     {
         var identity = peer.Authentication ?? throw PeerFrame.Protocol();
         var item = new PromotionRecovery(peer.EndpointName, identity.Subject, identity.TenantId,
@@ -76,6 +76,7 @@ public sealed partial class SharpLinkNode
         lock (_gate)
         {
             token.ThrowIfCancellationRequested();
+            caller.ThrowIfCancellationRequested();
             if (!peer.IsActiveAt(now)) throw PeerSession.Unavailable();
             if (_recoveries.Any(entry => entry.Matches(peer) && entry.Local.Registration == local.Offer.RegistrationId))
                 throw new SharpLinkException(SharpLinkErrorCode.Aborted, "Previous promotion is still awaiting recovery.");
@@ -86,7 +87,7 @@ public sealed partial class SharpLinkNode
             // Reserve before changing the directory. No concurrent reconnect
             // can observe a local commit without its recovery requirement.
             _recoveries.Add(item);
-            try { return UpdateRollout(rollout, local.Offer.Revision, null, true, token); }
+            try { return UpdateRollout(rollout, local.Offer.Revision, null, true, token, caller); }
             catch
             {
                 _recoveries.Remove(item);
