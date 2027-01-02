@@ -1,6 +1,6 @@
 # RFC-512　配置写入屏障验收矩阵
 
-按 [RFC-512「验收」](./RFC-512-control-plane.md#验收) 和 [5.0 Server 公开接口](../../../eng/public-api/5.0.0/SharpLink.Server.api.txt) 逐项核对。**本表仅索引测试源码，未核实同版发现、执行和通过情况。** 新增分阶段用例按 `1d868177` 核对。补充断言沿用 `5de7e634` 基线，其中 P1、P2、I1、I2 另按 `cb9a5d1e` 核对。签收还需同一候选版本的逐例报告，参见[验收证据索引](./TEST-EVIDENCE.md)。
+按 [RFC-512「验收」](./RFC-512-control-plane.md#验收) 和 [5.0 Server 公开接口](../../../eng/public-api/5.0.0/SharpLink.Server.api.txt) 逐项核对。**本表仅索引测试源码，未核实同版发现、执行和通过情况。** 新增分阶段用例按 `3a2157ef` 核对。补充断言沿用 `5de7e634` 基线，其中 P1、P2、I1、I2 另按 `cb9a5d1e` 核对。签收还需同一候选版本的逐例报告，参见[验收证据索引](./TEST-EVIDENCE.md)。
 
 ## 读表和复测
 
@@ -18,7 +18,7 @@
 - **锁前** 使用 [AtNodeChangeGate](../../../test/SharpLink.IntegrationTests/NodeV5ChangeBarrier.cs)。测试持有节点锁，待专用线程进入委托并处于 `WaitSleepJoin` 时注入事件。定位依赖当前实现的首个阻塞点，线程状态不能标识具体锁。未在锁内检查与交换之间插入事件。
 - **读前** 仅在同步入口已返回 `ValueTask`、调用方尚未读取结果时注入。**挂起** 表示提交后确有未完成的交付步骤，见各方法指定的定时器、传输或引用归还屏障。**待释放** 表示撤回已生效，释放入口返回的任务还在等待清理。不能把三种时点互换。
 - **即** 表示本次提交没有置换待排空的资源。事件改在取得结果后立即注入，核零剩余、已释放和回执稳定。目标创建只有句柄，核原句柄及所有权。**～** 表示部分覆盖，如没有注册修订或退役回执的相邻操作。内部提交、未固定先后的并发写和带新条件的后续写也只能作补充。
-- 同修订指相同的 `PublisherEpoch`、`RegistrationId` 和 `Revision`。创建无前置修订，改用同契约或同名目标争夺首次所有权，重复者应为 `AlreadyExists`。仅数字条件默认来自接收者。省略条件时，B 在 A 进入前提交只检验后续写或重复撤回。同修订竞争须在 A 取修订后安排 B。S14 和 T11 的省略条件分支让 B 在入口前先撤回。B 先替换、A 在同一存活所有者上接续提交的目标测试见 T15。异域、跨代次、解析源修订、定时器到期或取消观察均另计。
+- 同修订指相同的 `PublisherEpoch`、`RegistrationId` 和 `Revision`。创建无前置修订，改用同契约或同名目标争夺首次所有权，重复者应为 `AlreadyExists`。仅数字条件默认来自接收者。省略条件时，B 在 A 进入前提交只检验后续写或重复撤回。同修订竞争须在 A 取修订后安排 B。S14 和 T11 的省略条件分支让 B 在入口前先撤回。B 先替换、A 在同一存活所有者上接续提交的测试见 S17、T15。异域、跨代次、解析源修订、定时器到期或取消观察均另计。
 - 除另注外，每行同时查直接入口和同名 `Try…Async`。对照 [RpcChangeExtensions](../../../src/SharpLink.Server/Node/RpcChangeExtensions.cs) 的 `expectedChange`、实例方法的 `expectedRevision` 和省略条件。创建没有条件参数，目标刷新没有数字条件。预期拒绝分别核 `RpcChangeException.Code` 与 `ChangeResult.Code`，参数错误、调用方取消及解析器异常另验。
 
 ## 服务与灰度
@@ -28,17 +28,17 @@
 | 单服务创建 · `SharpLinkNode.CreateServiceAsync<T>(实例)` | S13 | S13 | 读前 S13 | 即 S13 | S1、S2 |
 | 单服务创建 · `CreateServiceAsync<T>(工厂, 生命周期)` | S13 | S13 | 读前 S13 | 即 S13 | — |
 | 整组创建 · `CreateServiceAsync(Assembly)` | G6 | G6 | 读前 G6 | 即 G6 | G1–G3 |
-| 单服务替换 · `RpcService<T>.ReplaceServiceAsync(实例)` | S14 | S14 | 读前 S15 | S15 | S2–S7 |
-| 单服务替换 · `ReplaceServiceAsync(工厂, 生命周期)` | S14 | S14 | 读前 S15 | S15 | S5、S8 |
+| 单服务替换 · `RpcService<T>.ReplaceServiceAsync(实例)` | S14、S17 | S14 | 读前 S15 | S15 | S2–S7 |
+| 单服务替换 · `ReplaceServiceAsync(工厂, 生命周期)` | S14、S17 | S14 | 读前 S15 | S15 | S5、S8 |
 | 组内局部替换 · `RpcServiceGroup.ReplaceServiceAsync<T>(实例)` | G7 | G7 | 读前 G8 | G8 | G4 |
 | 整组替换 · `ReplaceServiceAsync(Assembly)` | G7 | G7 | 读前 G8 | G8 | G3、G5 |
-| 单服务撤回 · `RpcRegistration.RemoveServiceAsync` | S14 | 锁前 S14 | 读前 S15 | S15 | S2、S3、S5、S9–S11 |
+| 单服务撤回 · `RpcRegistration.RemoveServiceAsync` | S14、S17 | 锁前 S14 | 读前 S15 | S15 | S2、S3、S5、S9–S11 |
 | 整组撤回 · `RpcRegistration.RemoveServiceAsync` | G9 | 锁前 G9 | 读前 G9 | G9 | G4 |
 | 暂存 · `RpcService<T>.StageServiceAsync(实例)` | R3 | R3 | 读前 R3 | 即 R3 | S2、R1 |
 | 暂存 · `StageServiceAsync(工厂, 生命周期)` | R4 | R4 | 读前 R4 | 即 R4 | R1 |
 | 暂存 · `RpcServiceGroup.StageServiceAsync(Assembly)` | R5 | R5 | 读前 R5 | 即 R5 | — |
-| 权重 · `RpcRollout.SetWeightAsync` | R6 | 锁前 R6 | 读前 R6 | 即 R6 | R1 |
-| 健康 · `RpcRollout.UpdateHealthAsync` | R7 | 锁前 R7 | 读前 R7 | 即 R7 | R1 |
+| 权重 · `RpcRollout.SetWeightAsync` | R6、R14 | 锁前 R6、R14 | 读前 R6、R14 | 即 R6、R14 | R1 |
+| 健康 · `RpcRollout.UpdateHealthAsync` | R7、R15 | 锁前 R7、R15 | 读前 R7、R15 | 即 R7、R15 | R1 |
 | 晋升 · `RpcRollout.PromoteAsync` | R8 | 锁前 R8 | 读前 R8 | R8 | R1 |
 | 丢弃 · `RpcRollout.DiscardAsync` | R9 | 锁前 R9 | 读前 R9 | R9 | R1 |
 | 协调晋升 · `PeerSession.PromoteTogetherAsync` | R10 | R11 | 挂起 R12 | R13 | R2 |
@@ -55,9 +55,9 @@
 | 替换 · `RpcTarget.ReplaceAsync` | T11、T15 | T11 | 挂起 T12 | T12、T14 | T1–T7 |
 | 刷新 · `RpcTarget.RefreshAsync` | T11、T15 | T11 | 挂起 T12 | T12、T14 | T2、T4、T6、T8 |
 | 撤回 · `RpcTarget.RemoveAsync` | T11、T15 | 锁前 T11 | 读前 T12 | T12、T14 | T1、T2、T4、T9 |
-| 准入 · `SharpLinkNode.UpdateAdmissionAsync` | P5 | 锁前 P4 | 读前 P4 | 即 P5 | P1、P2 |
-| 请求压缩 · `UpdateCompressionAsync(responses: false)` | P5 | 锁前 P4 | 读前 P4 | 即 P5 | P1–P3 |
-| 响应压缩 · `UpdateCompressionAsync(responses: true)` | P5 | 锁前 P4 | 读前 P4 | 即 P5 | P1–P3 |
+| 准入 · `SharpLinkNode.UpdateAdmissionAsync` | P5 | 锁前 P4、P6 | 读前 P4、P6 | 即 P5 | P1、P2 |
+| 请求压缩 · `UpdateCompressionAsync(responses: false)` | P5 | 锁前 P4、P7 | 读前 P4、P7 | 即 P5 | P1–P3 |
+| 响应压缩 · `UpdateCompressionAsync(responses: true)` | P5 | 锁前 P4、P7 | 读前 P4、P7 | 即 P5 | P1–P3 |
 | 入站链 · `ReplaceInterceptorsAsync(outbound: false)` | I4 | I4 | 读前 I4 | I4 | I1、P3 |
 | 出站链 · `ReplaceInterceptorsAsync(outbound: true)` | I5 | I5 | 读前 I5 | I5 | I2、I3 |
 
@@ -82,7 +82,7 @@
 
 ## 方法与断言索引
 
-以下新增方法位于 [SharpLink.IntegrationTests](../../../test/SharpLink.IntegrationTests/) 的 `NodeV5Tests`。表内组数按源码参数静态展开，合计 **2,107 组**，其中组写入按未标注的布尔参数展开两值，策略不含 P1、P2 原有的 6 组。发现清单、用例标识及执行结果均待同版报告核实。编号在多格出现时按方法与参数去重。
+以下新增方法位于 [SharpLink.IntegrationTests](../../../test/SharpLink.IntegrationTests/) 的 `NodeV5Tests`。表内组数按源码参数静态展开，合计 **2,227 组**，其中组写入按未标注的布尔参数展开两值，策略不含 P1、P2 原有的 6 组。发现清单、用例标识及执行结果均待同版报告核实。编号在多格出现时按方法与参数去重。
 
 - `useTry/viaTry/tryWrite` 取 `false/true` 分别对应直接及 Try。`stamp/number/implicit` 依次为完整、数字和省略条件，G7–G9 用 `omitted` 表示省略，可空数字参数传 `null`。A 省略条件时，提交后到来的同修订 B 仍须显式使用旧条件。
 - `race/interruption/interference` 取 `stop/writer/cancel`，策略把写者记作 `compete`，拦截器分 `same/opposite`，会话另有 `replay`。阶段通常依次为 `before/prepared/published/draining`，G6–G10 用 `committed` 表示交换后，G8–G10 和 T12、T13 用 `drain` 表示排空中。即时核对用 `immediate`，其他取值见下表。
@@ -96,6 +96,7 @@
 | S14 | [`SingleServiceChangeRechecksBeforeCommit`](../../../test/SharpLink.IntegrationTests/NodeV5SingleChangeTests.cs)，`operation=instance/factory/remove` | 108 | 替换停在存根回调，撤回停在取锁前。核旧完整条件和预取消不读清单、旧调用仍持有原实例、赢家回执、新路由及释放。A 省略条件且 B 在入口前先撤回时，A 重复撤回复用原回执，替换报 Conflict。 |
 | S15 | [`SingleServiceChangeKeepsTheCommittedReceipt`](../../../test/SharpLink.IntegrationTests/NodeV5SingleChangeDrainTests.cs)，同 S14 | 108 | 旧条件 B 报 Conflict。停止另行撤回已替换的服务，已撤回则复用回执。保留主代流租约，撤回另持候选调用。核原回执、两类观察取消、剩余数和每代释放。 |
 | S16 | [`SingleServiceDisposalJoinsOneWithdrawal`](../../../test/SharpLink.IntegrationTests/NodeV5SingleChangeDrainTests.cs) | 8 | `prepared` 在取锁前，`draining` 在候选调用归还后。显式撤回先行则共享回执，迟到的旧条件冲突。两次释放均等主代流归还，零调用后仍等锁外异步清理。 |
+| S17 | [`ImplicitServiceWriteFollowsReplacementOnTheSameOwner`](../../../test/SharpLink.IntegrationTests/NodeV5SelectionChangeSingleTests.cs)，`operation=instance/factory/remove`，`useTry=false/true` | 6 | 补 S14 的 `before/writer/implicit`。B 用完整条件工厂替换至修订 2，A 进入时未指定条件，以同一存活所有者接续替换或撤回至修订 3。新准入查实例或 RouteRetired。分别持有两笔被置换调用，先释放修订 3 对应旧代，核修订 2 的退役仍等待原始调用。复查历史、所有权和释放次数。 |
 | G6 | [`GroupCreationKeepsOneOwnerAcrossPublication`](../../../test/SharpLink.IntegrationTests/NodeV5GroupChangeTests.cs) | 24 | 最后一个存根暂停时首个成员已持有资产，目录仍空。核重复创建拒绝、原句柄、修订 1 的空退役集合和停机撤回的修订 2。 |
 | G7 | [`GroupReplacementChecksTheOriginalRevisionBeforeExchange`](../../../test/SharpLink.IntegrationTests/NodeV5GroupChangeTests.cs)，`single=true/false` 对应局部、整组 | 72 | B 采用另一种替换。完整旧条件不读清单。B 在 A 入口前先提交时，省略条件的 A 可顺序提交至修订 3。存根暂停期间 B 胜出时三种条件均拒绝 A。停止时节点释放等待准备者。 |
 | G8 | [`GroupReplacementKeepsItsReceiptAndStreamUntilRelease`](../../../test/SharpLink.IntegrationTests/NodeV5GroupChangeTests.cs)，同 G7 | 72 | 核影响契约、兄弟代次、历史和新调用实例。取消两类观察后旧流仍可读完。节点只释放自有单例，借入实例由调用方释放。 |
@@ -115,8 +116,14 @@
 | R11 | 同 R10，`approval` | 12 | 对端审批已收到固定修订的提议，尚未返回。停止或取消须在放行审批前结束。B 以同修订改权后放行，A 报 Conflict。两端均未晋升，发起端无待恢复记录。 |
 | R12 | 同 R10，`published` | 12 | 本地已晋升，控制子操作 11 尚未发到对端，核发起端保存的双端恢复信息。停止或取消须在传输挂起时交付原回执、`PeerReady=false` 和 Unavailable。停止另撤回并清除记录，取消保留记录。旧条件丢弃被拒后放行，核两端确认及新路由。 |
 | R13 | 同 R10，`draining` | 12 | 双端确认且结果已交付，两端各持有新旧两代调用。再停止发起端、用原条件丢弃或取消调用方令牌。核两端回执、观察取消、租约归还和两代各释放一次。 |
+| R14 | [`RolloutPolicyControlsDefaultAdmissionAtPublication`](../../../test/SharpLink.IntegrationTests/NodeV5SelectionChangeTests.cs)，`operation=weight` | 48 | 补 R6 全部四个阶段。候选从 100% 调为 0%，原暂停窗口仍在，两会话与兄弟契约均回到主代。B 用同一完整条件更新健康策略。 |
+| R15 | 同 R14，`operation=health` | 48 | 补 R7 全部四个阶段。重设后已暂停的绑定重回候选，新窗口一成一败后在 50% 阈值再次暂停。另一会话与同组另一契约仍选候选，健康计数独立。B 用同一完整条件改权至 0%。 |
 
 [本地屏障](../../../test/SharpLink.IntegrationTests/NodeV5RolloutChangeBarrier.cs)中 B 用原完整条件。B 在 A 入口前提交时，省略条件的暂存报 RolloutInProgress，已有候选的后续操作可顺序提交。R6–R13 的 `group=false/true` 分别取单服务和双契约组。[灰度夹具](../../../test/SharpLink.IntegrationTests/NodeV5RolloutChangeFixture.cs)只激活 Counter，通过指定代次取得原生调用租约。目录查本地 `DiscoverGateway`，不验证默认权重分流、远端目录通知或跨加载上下文升级。[协调夹具](../../../test/SharpLink.IntegrationTests/NodeV5CoordinationChangeFixture.cs)用 `reverse=false/true` 切换发起方向，干预施于发起端。对端参与审批和恢复，不能由此推断跨节点原子提交。
+
+R14、R15 每项均为 `group=false/true` × `phase=before/gate/published/immediate` × `interruption=stop/writer/cancel` × `tryWrite=false/true`。A、B 固定使用修订 4 的完整条件，数字和省略条件仍见 R6、R7。取锁前用共享的 AtNodeChangeGate。发布后在同步 ValueTask 读前或读后注入事件，两项策略均即时退役。停止会关闭准入，已提交时先核默认选路再停，停后新准入核 Unavailable。早期取消保留原路由，早期 B 胜出核跨策略路由，后期取消或旧条件 B 不得改写原回执及生效路由。停止撤回和主动清理均另计修订，双代调用归还后检查最终释放。
+
+[选路夹具](../../../test/SharpLink.IntegrationTests/NodeV5SelectionChangeFixture.cs) 显式代次的 HoldRolloutCall 只用于标定实例和保留两代租约。另用 `AcquireAsync(generation: null)` 走原生准入并激活，实际调用 Counter.Add 和同组 IJsonFlow.First，按实例、返回值和流租约所在代次核对。用调用结果手动完成健康采样。未经过对端传输、会话缓存或目录通知。权重仅取确定性的 0% / 100%，不估计中间概率分布。
 
 ### 目标、准入、压缩与拦截器
 
@@ -130,11 +137,14 @@
 | T15 | [`TargetWritersWithoutAConditionObserveTheLastCommittedSnapshot`](../../../test/SharpLink.IntegrationTests/NodeV5TargetChangeBarrierTests.cs) | 6 | 直接或 Try 在第一次替换后省略条件，分别替换、刷新或撤回。最早的解析器仍在运行，核两份独立回执、后提交的回执先释放、旧解析器不能改写当前目标。 |
 | P4 | [`SynchronousPolicyUpdatesRecheckInsideTheGateAndDeliverTheWinningReceipt`](../../../test/SharpLink.IntegrationTests/NodeV5SynchronousPolicyChangeTests.cs) | 108 | `afterCommit=false/true` 对应取锁前及同步返回后、读取结果前。B 带原修订号写 22，A 写 11。核停机 InvalidState、冲突或原令牌，以及发布后的值、历史和原回执。 |
 | P5 | [`PolicyChangeChecksPreexistingWritersAndImmediateRetirement`](../../../test/SharpLink.IntegrationTests/NodeV5SynchronousPolicyChangeTests.cs) | 108 | `before/immediate`。B 先行时旧条件冲突，省略条件的 A 采用新修订，核两笔不同操作。交付后立即干预，核零剩余、已释放、两种历史查询仍为原对象。 |
+| P6 | [`AdmissionChangePreservesTheBusyUnaryAndStreamUntilPhysicalReturn`](../../../test/SharpLink.IntegrationTests/NodeV5AdmittedChangeTests.cs) | 6 | 保持两个身份的网关租约，暂停一元调用和服务端流。上限初始 3，A 写 1，B 写 2。运行中按 2、1、0 个旧调用逐次填满可用名额并核超额拒绝、分区和归还。停止时核独立的服务撤回、旧调用结果、末项、释放一次。 |
+| P7 | [`CompressionChangePreservesBothDirectionsOfAnAdmittedDuplexAttempt`](../../../test/SharpLink.IntegrationTests/NodeV5AdmittedChangeCompressionTests.cs) | 12 | `responses=false/true`。双工首项往返后暂停输入，阈值初始 1024，A 写 8192，B 写 2048。核旧流末项双向压缩、终止与容量归还，未停机时以 1536、4096 字节的新调用区分三种策略及反向编码。 |
 | I4、I5 | [`InterceptorReplacementKeepsOneSharedRevisionAndRetiresOnlyItsDirection`](../../../test/SharpLink.IntegrationTests/NodeV5InterceptorChangeBarrierTests.cs)，依次为 `outbound=false/true` | 192 | 同向和反向 B 分测。`prepared` 暂停锁外枚举末尾，预取消与完整旧条件不枚举。核共享修订和双向调用，仅被替换方向的旧链退役。`draining` 在开始等待且新链已处理调用后注入。核观察取消、原流尾项和仅一次释放。 |
 
 - [目标夹具](../../../test/SharpLink.IntegrationTests/NodeV5TargetChangeFixture.cs)的 T11、T12、T14 各有八个 `operation`，由 `replace/remove` 各接 `Stamp/Number/Implicit`，`refresh` 接 `Stamp/Implicit`。T10–T13 均为空端点。T12、T13 挂起旧解析器，不能据此推断非空池预热、拨号容量或旧连接关闭次数。预热、拨号和容量另核 T3–T9、T14。
 - T14 另对照 [RFC-515](./RFC-515-topology.md)。替换和刷新后 B 在原所有者上用旧条件竞争。撤回后先同名重建，B 针对新所有者使用原完整条件，核旧代理隔离和跨所有者拒绝。T12、T14 都用原所有者的旧条件另试撤回，必须报告 Conflict。
-- P4、P5 的 `policy=admission/request/response` 分别核 `MaxCalls`、请求和响应的 `MinimumPayloadBytes`。两项压缩同时核反向阈值不变，B 与 A 写同方向。跨向修订另查 P3。准入矩阵没有在途调用，无法核对更新前后活跃计数。
+- P4、P5 的 `policy=admission/request/response` 分别核 `MaxCalls`、请求和响应的 `MinimumPayloadBytes`。两项压缩同时核反向阈值不变，B 与 A 写同方向。跨向修订另查 P3。P4、P5 无在途调用。P6、P7 分别核对在途计数和既有双工编码。
+- P6、P7 共用 `ChangeWithCallsAsync`。A 直接写数字修订，B 用 Try 写同一数字。`published=false/true` 为取锁前及同步返回后、读取结果前，各交叉停止、竞争和写者取消。分别核失败、唯一胜者、策略值、修订、按所有者过滤的历史、立即退役与原回执。停机保留宽限期供旧调用自然完成。无策略排空等待，未暂停锁内交换。
 - [拦截器夹具](../../../test/SharpLink.IntegrationTests/NodeV5InterceptorChangeFixture.cs)使用双向管道。早期停止先完成停机，不启动旧流。后两阶段停止保留宽限等待旧流，宽限耗尽另查 I3。准备前省略条件的 A 在 B 之后可顺序提交。
 
 ### 模块和会话
