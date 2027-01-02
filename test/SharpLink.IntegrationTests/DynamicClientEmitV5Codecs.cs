@@ -208,6 +208,8 @@ public partial class IntegrationBehaviorTests
         Ensure(CaptureException(() => emit.GetCodec(1).Serialize(text, new ArrayBufferWriter<byte>())) is
             SharpLinkException { Code: SharpLinkErrorCode.InvalidArgument }, "Portable text accepted an isolated surrogate.");
 
+        VerifyTaggedStrings(client, context.Codecs.GetCodec<ProjectedRow<string?>>());
+
         void Verify(string? value, byte[] expected)
         {
             var bytes = CodecVectorChecks.RoundTrip("CLR string", canonical, value, expected);
@@ -218,5 +220,55 @@ public partial class IntegrationBehaviorTests
         void Reject(int index, byte[] bytes) => Ensure(CaptureException(() =>
             emit.GetCodec(index).Deserialize(new ReadOnlySequence<byte>(bytes))) is SharpLinkException
         { Code: SharpLinkErrorCode.DataLoss }, "Accepted an invalid string payload.");
+    }
+
+    private static void VerifyTaggedStrings(ISharpLinkClient client, IRpcCodec<ProjectedRow<string?>> generated)
+    {
+        var document = SharpLinkGeneratedSchemas.Get<IDtoProjection>().ToArray();
+        var schema = SharpLinkSchemaCodec.Decode(document);
+        var entry = new SharpLinkSchemaEntry(schema.ContractId, typeof(IDtoProjection).FullName!, schema.AssemblyHash);
+        using var emit = new SharpLinkEmitClient(SharpLinkDynamicClient.Create(client, new(entry, document)));
+        var root = schema.Methods.Single(m => m.Name == nameof(IDtoProjection.EchoAsync)).ResponseTypeIndex;
+        var emitted = emit.GetCodec(root);
+
+        // Value is null and Label is empty. The required, nullable Note carries its presence in the key.
+        Verify(null, [1, 8, 22, 0, 0, 0, 0, 24, 0]);
+        Verify("", [1, 8, 22, 0, 0, 0, 0, 30, 0, 0, 0, 0, 0]);
+        Verify("茶", [1, 8, 22, 0, 0, 0, 0, 30, 2, 0, 0, 0, 0x36, 0x83, 0]);
+
+        // A non-null key cannot be followed by the standalone string's null marker.
+        byte[] invalid = [1, 8, 22, 0, 0, 0, 0, 30, 255, 255, 255, 255, 0];
+        using var sink = new Utf8JsonWriter(Stream.Null);
+        var error = CaptureException(() =>
+            StreamingJsonSharpPackTranscoder.TranscodeBinaryToJson(invalid, schema, root, sink));
+        for (var split = 0; split < invalid.Length; split++)
+        {
+            var input = split == 0 ? new ReadOnlySequence<byte>(invalid) :
+                GeneratedCollectionBudgetTests.Split(invalid, split);
+            var staticError = CaptureException(() => generated.Deserialize(input));
+            var emitError = CaptureException(() => emitted.Deserialize(input));
+            Ensure(staticError is SharpLinkException { Code: SharpLinkErrorCode.DataLoss } &&
+                emitError is SharpLinkException { Code: SharpLinkErrorCode.DataLoss } &&
+                error is SharpLinkException { Code: SharpLinkErrorCode.ProtocolViolation },
+                $"Tagged string length -1 at split {split}. Static {Outcome(staticError)}, " +
+                $"Emit {Outcome(emitError)}, interpreter {Outcome(error)}.");
+        }
+
+        static string Outcome(Exception? e) => e is SharpLinkException rpc ? rpc.Code.ToString() :
+            e?.GetType().Name ?? "accepted";
+
+        void Verify(string? note, byte[] expected)
+        {
+            CodecVectorChecks.RoundTrip("Static row", generated, new ProjectedRow<string?> { Note = note }, expected);
+            CodecVectorChecks.RoundTrip("Emit row", emitted, emit.Create(root, null, "", note), expected);
+            var json = new ArrayBufferWriter<byte>();
+            using (var writer = new Utf8JsonWriter(json))
+                StreamingJsonSharpPackTranscoder.TranscodeBinaryToJson(expected, schema, root, writer);
+            using var result = JsonDocument.Parse(json.WrittenMemory);
+            Ensure(result.RootElement.GetProperty("Note").GetString() == note, "Interpreter changed the tagged string.");
+            var bytes = new ArrayBufferWriter<byte>();
+            StreamingJsonSharpPackTranscoder.TranscodeJsonToBinary(json.WrittenSpan, schema, root, bytes);
+            Ensure(bytes.WrittenSpan.SequenceEqual(expected), "Interpreter changed the tagged wire format.");
+        }
     }
 }
