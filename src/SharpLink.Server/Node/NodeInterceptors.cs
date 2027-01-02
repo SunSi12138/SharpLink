@@ -481,7 +481,9 @@ internal sealed class InterceptorBudget : ICallCancellationObserver
         if (_deadline.Source is ForeignParentDeadline parent)
         {
             var local = _deadline;
-            parent.Refresh(ref local, _clock);
+            parent.Refresh(ref local, _clock, out var expired);
+            // Cancellation can win during sampling even when time remains.
+            if (expired || _stop.IsSignalled) throw Failure();
         }
     }
 

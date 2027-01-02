@@ -69,6 +69,15 @@ internal sealed class ForeignParentDeadline(SharpLinkParentDeadline parent) : IR
 
     internal bool Refresh(ref RpcDeadline local, TimeProvider clock)
     {
+        var shortened = Refresh(ref local, clock, out var expired);
+        if (expired) throw PeerSession.Deadline();
+        return shortened;
+    }
+
+    // An interceptor arbitrates expiry against cancellation. Report expiry
+    // separately so a provider exception can propagate unchanged.
+    internal bool Refresh(ref RpcDeadline local, TimeProvider clock, out bool expired)
+    {
         // Read the published snapshot before taking its timestamp. Never
         // compare a newly created projection with a timestamp before its origin.
         var saved = Volatile.Read(ref _cutoff);
@@ -88,7 +97,7 @@ internal sealed class ForeignParentDeadline(SharpLinkParentDeadline parent) : IR
         var shortened = latest != null &&
             latest.Deadline.GetRemainingAt(end, frequency) < local.GetRemainingAt(end, frequency);
         if (shortened) local = latest!.Deadline;
-        if (local.IsExpired(end)) throw PeerSession.Deadline();
+        expired = local.IsExpired(end);
         return shortened;
     }
 
