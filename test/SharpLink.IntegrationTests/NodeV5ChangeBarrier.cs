@@ -69,17 +69,19 @@ public sealed partial class NodeV5Tests
     private sealed class ChangeWrite<T>(bool useTry, Func<ValueTask<T>> direct,
         Func<ValueTask<ChangeResult<T>>> attempt) where T : class
     {
-        internal async Task<T> PublishAsync(Func<Task>? beforeRead = null)
+        internal async Task<T> PublishAsync(Func<Task>? beforeRead = null, bool synchronous = false)
         {
             if (useTry)
             {
                 var pending = attempt();
+                if (synchronous) Check(pending.IsCompletedSuccessfully, "The Try publication was not synchronous.");
                 if (beforeRead != null) await beforeRead();
                 var result = await pending;
                 Check(result.Succeeded && result.Value != null && result.Code == null, "Try lost a committed result.");
                 return result.Value!;
             }
             var committed = direct();
+            if (synchronous) Check(committed.IsCompletedSuccessfully, "The publication was not synchronous.");
             if (beforeRead != null) await beforeRead();
             return await committed;
         }

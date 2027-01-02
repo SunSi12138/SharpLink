@@ -95,11 +95,23 @@ public sealed partial class NodeV5Tests
     }
 
     [Test, MatrixDataSource]
-    public async Task SynchronousPolicyUpdatesRecheckInsideTheGateAndDeliverTheWinningReceipt(
+    public Task SynchronousPolicyUpdatesRecheckInsideTheGateAndDeliverTheWinningReceipt(
         [Matrix("admission", "request", "response")] string policy,
         [Matrix("stop", "compete", "cancel")] string interference,
         [Matrix("implicit", "number", "stamp")] string condition,
         [Matrix(false, true)] bool afterCommit, [Matrix(false, true)] bool useTry)
+        => CheckPolicyChangeAsync(policy, interference, condition, afterCommit ? "published" : "gate", useTry);
+
+    [Test, MatrixDataSource]
+    public Task PolicyChangeChecksPreexistingWritersAndImmediateRetirement(
+        [Matrix("admission", "request", "response")] string policy,
+        [Matrix("stop", "compete", "cancel")] string interference,
+        [Matrix("implicit", "number", "stamp")] string condition,
+        [Matrix("before", "immediate")] string phase, [Matrix(false, true)] bool useTry)
+        => CheckPolicyChangeAsync(policy, interference, condition, phase, useTry);
+
+    private static async Task CheckPolicyChangeAsync(string policy, string interference, string condition,
+        string phase, bool useTry)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var ct = guard.Token;
@@ -112,61 +124,58 @@ public sealed partial class NodeV5Tests
         var next = initial with { Revision = initial.Revision + 1 };
         Task? stopping = null;
         ChangeReceipt? competing = null;
-        var pending = afterCommit ? WriteAsync() : AtNodeChangeGate(node, WriteAsync, Interrupt);
-        if (afterCommit)
-        {
-            // There is no asynchronous delivery window. Inject the event after
-            // the synchronous publication and before reading the ValueTask.
-            Check(pending.IsCompletedSuccessfully, "A synchronous policy publication failed.");
-            Interrupt();
-        }
-        if (stopping != null) await stopping.WaitAsync(ct);
+        var afterCommit = phase is "published" or "immediate";
+        var write = change.Write(initial, condition, useTry, caller.Token);
 
         if (afterCommit)
         {
-            var result = await pending;
-            Check(result.Succeeded && result.Error == null, "Lost the committed policy response.");
+            var receipt = await write.PublishAsync(phase == "published" ? () =>
+            {
+                change.CheckCurrent(next, 11);
+                Interrupt();
+                return Task.CompletedTask;
+            } : null, synchronous: true);
+            if (phase == "immediate")
+            {
+                change.CheckReceipt(receipt, next);
+                Interrupt();
+            }
+            if (stopping != null) await stopping.WaitAsync(ct);
             change.CheckCurrent(next, 11);
-            change.CheckReceipt(result.Value!, next);
+            change.CheckReceipt(receipt, next);
             return;
         }
 
-        if (interference == "cancel")
-            await ExpectAsync<OperationCanceledException>(() => pending.AsTask(), e => e.CancellationToken == caller.Token);
+        Task Reject() => write.RejectAsync(interference switch
+        {
+            "cancel" => null,
+            "stop" => RpcChangeCode.InvalidState,
+            _ => RpcChangeCode.Conflict
+        }, caller.Token);
+        if (phase == "gate") await AtNodeChangeGate(node, Reject, Interrupt).WaitAsync(ct);
         else
         {
-            var expected = interference == "stop" ? RpcChangeCode.InvalidState : RpcChangeCode.Conflict;
-            if (useTry)
+            Interrupt();
+            // An omitted revision is read on entry. A writer that starts
+            // after the competition completes must observe the new revision.
+            if (competing != null && condition == "implicit")
             {
-                var refused = await pending;
-                Check(refused.Code == expected && refused.Value == null, "The pending policy was not rejected.");
+                change.CheckCurrent(next, 22);
+                var second = await write.PublishAsync(synchronous: true);
+                change.CheckCurrent(next with { Revision = next.Revision + 1 }, 11);
+                change.CheckReceipt(second, change.Stamp);
+                change.CheckReceipt(competing, next);
+                Check(second.OperationId != competing.OperationId, "Two sequential writes shared a receipt.");
+                return;
             }
-            else await ExpectAsync<RpcChangeException>(() => pending.AsTask(), e => e.Code == expected);
+            await Reject();
         }
+        if (stopping != null) await stopping.WaitAsync(ct);
         if (competing == null) change.CheckCurrent(initial, value);
         else
         {
             change.CheckCurrent(next, 22);
             change.CheckReceipt(competing, next);
-        }
-
-        async ValueTask<ChangeResult<ChangeReceipt>> WriteAsync()
-        {
-            var token = caller.Token;
-            if (condition != "stamp")
-            {
-                long? revision = condition == "implicit" ? null : initial.Revision;
-                return useTry ? await change.TryUpdate(revision, 11, token) : new(await change.Update(revision, 11, token), null);
-            }
-            if (policy == "admission")
-            {
-                var admission = new NodeAdmissionPolicy(11, 11, 11, 11);
-                return useTry ? await node.TryUpdateAdmissionAsync(admission, initial, token)
-                    : new(await node.UpdateAdmissionAsync(admission, initial, token), null);
-            }
-            var compression = new SharpLinkCompressionSendPolicy { MinimumPayloadBytes = 11 };
-            return useTry ? await node.TryUpdateCompressionAsync(compression, initial, policy == "response", token)
-                : new(await node.UpdateCompressionAsync(compression, initial, policy == "response", token), null);
         }
 
         void Interrupt()
@@ -205,6 +214,25 @@ public sealed partial class NodeV5Tests
             => policy == "admission"
                 ? node.TryUpdateAdmissionAsync(new(value, value, value, value), revision, ct)
                 : node.TryUpdateCompressionAsync(new() { MinimumPayloadBytes = value }, policy == "response", revision, ct);
+
+        internal ChangeWrite<ChangeReceipt> Write(RpcChangeRevision initial, string condition, bool useTry,
+            CancellationToken token)
+        {
+            if (condition != "stamp")
+            {
+                long? revision = condition == "implicit" ? null : initial.Revision;
+                return new(useTry, () => Update(revision, 11, token), () => TryUpdate(revision, 11, token));
+            }
+            if (policy == "admission")
+            {
+                var admission = new NodeAdmissionPolicy(11, 11, 11, 11);
+                return new(useTry, () => node.UpdateAdmissionAsync(admission, initial, token),
+                    () => node.TryUpdateAdmissionAsync(admission, initial, token));
+            }
+            var compression = new SharpLinkCompressionSendPolicy { MinimumPayloadBytes = 11 };
+            return new(useTry, () => node.UpdateCompressionAsync(compression, initial, policy == "response", token),
+                () => node.TryUpdateCompressionAsync(compression, initial, policy == "response", token));
+        }
 
         internal void CheckCurrent(RpcChangeRevision expected, int value)
         {
