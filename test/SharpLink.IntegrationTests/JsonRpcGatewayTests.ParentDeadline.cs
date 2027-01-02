@@ -146,7 +146,17 @@ public sealed partial class JsonRpcGatewayTests
     [Arguments("identity")]
     [Arguments("deadline")]
     [Arguments("reduced")]
-    public async Task QueuedCallbackRechecksParentBeforePublishingAnyStream(string scenario)
+    public Task QueuedCallbackRechecksParentBeforePublishingAnyStream(string scenario)
+        => CheckQueuedParentAsync(scenario, "direct");
+
+    [Test]
+    [Arguments("deadline", "system")]
+    [Arguments("reduced", "native")]
+    [Arguments("deadline", "cutoff")]
+    public Task QueuedCallbackRechecksSavedInterceptorParent(string scenario, string projection)
+        => CheckQueuedParentAsync(scenario, projection);
+
+    private static async Task CheckQueuedParentAsync(string scenario, string projection)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         await using var gateway = PeerGateway(capacity: 1);
@@ -175,16 +185,24 @@ public sealed partial class JsonRpcGatewayTests
             {
                 Origin = new(source, clock)
             }, clock);
+            var intermediate = new ManualTimeProvider();
+            if (projection != "direct")
+                parent = await CaptureNativeParentAsync(parent, projection == "system" ? TimeProvider.System : intermediate,
+                    projection == "cutoff" ? clock : null, token);
             await using var reader = proxy.ReadAsync(token, parent).GetAsyncEnumerator(token);
             var samples = clock.TimestampReadCount;
             var blocked = session.SendAsync("{}"u8.ToArray(), token).AsTask();
             Task<bool> first;
+            bool sampledBeforeQueue;
             try
             {
                 first = reader.MoveNextAsync().AsTask();
-                // MoveNext has sampled the parent, and only the writer is blocked.
-                Check(clock.TimestampReadCount > samples && writes == 1 && !blocked.IsCompleted && !first.IsCompleted);
-                clock.Advance(TimeSpan.FromSeconds(scenario == "identity" ? 1 : scenario == "deadline" ? 5 : 3));
+                Check(writes == 1 && !blocked.IsCompleted && !first.IsCompleted);
+                sampledBeforeQueue = clock.TimestampReadCount > samples;
+                // The saved context says five seconds. Selection tightened it to two.
+                // Only the intermediate clock spends those two while the writer waits.
+                if (projection == "cutoff") intermediate.AdvanceWithoutRunningTimers(TimeSpan.FromSeconds(2));
+                else clock.Advance(TimeSpan.FromSeconds(scenario == "identity" ? 1 : scenario == "deadline" ? 5 : 3));
             }
             finally { resume.TrySetResult(); }
             await blocked.WaitAsync(token);
@@ -209,8 +227,34 @@ public sealed partial class JsonRpcGatewayTests
                 Check(ReadReverseOutput(frame).Call == "l:1");
                 await FinishEmptyAsync(session, frame, next, token);
             }
+            Check(sampledBeforeQueue);
             return null;
         }
+    }
+
+    private static async Task<SharpLinkParentDeadline> CaptureNativeParentAsync(SharpLinkParentDeadline parent,
+        TimeProvider local, ManualTimeProvider? advanceBeforeSelection, CancellationToken token)
+    {
+        await using var node = SharpLinkNode.CreateBuilder().ConfigureRuntime(b => b.UseTimeProvider(local)).Build();
+        SharpLinkParentDeadline saved = default;
+        await node.ReplaceInterceptorsAsync([SharpLinkInterceptorRegistration.Around<int, int>((value, context, next) =>
+        {
+            saved = context.Call.ParentDeadline;
+            if (advanceBeforeSelection is null) return new(value);
+            advanceBeforeSelection.AdvanceWithoutRunningTimers(TimeSpan.FromSeconds(3));
+            return next.InvokeAsync(value);
+        })], outbound: true);
+        await node.StartAsync(token);
+        // No session is needed. Selecting from an empty pool refreshes the cutoff
+        // after the interceptor saved its context, then reports Unavailable.
+        var channel = new PeerChannel(node, static () => [], new(1, default, []), null);
+        var method = new RpcMethodDescriptor(1, 1, RpcMethodKind.Unary, true, false, false, null);
+        var codec = channel.RuntimeContext.Codecs.GetCodec<int>();
+        var call = channel.InvokeUnaryAsync(method, 42, codec, codec, null, token, parent);
+        if (advanceBeforeSelection is null) Check(await call == 42);
+        else await PeerFailureAsync(call.AsTask(), SharpLinkErrorCode.Unavailable, token);
+        Check(saved.Deadline.HasValue && ReferenceEquals(saved.Clock, local));
+        return saved;
     }
 
     private static async Task FinishEmptyAsync(JsonRpcBridgeDispatcher.Session session, JsonElement frame,
