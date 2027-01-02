@@ -142,6 +142,9 @@ public sealed partial class PeerSession
         // Both session expiry and deadline setup can call the application's clock.
         var expectedRevision = rollout.Revision;
         using var control = BeginControl();
+        // ControlWork is a graceful-drain barrier. A disconnect can detach
+        // the session before a custom deadline timer finishes disposing.
+        using var lifetime = ReferenceEquals(_node.Clock, TimeProvider.System) ? null : _node.HoldProducer();
         if (!IsActive) throw Unavailable();
         if (!_canCoordinate) throw new SharpLinkException(SharpLinkErrorCode.Unimplemented, "The peer has not enabled coordinated promotion.");
         // The deadline must preserve the first cause across a nested exchange.

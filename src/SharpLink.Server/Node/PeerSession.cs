@@ -555,6 +555,9 @@ public sealed partial class PeerSession : IPeerSession
     {
         token.ThrowIfCancellationRequested();
         using var control = BeginControl(outgoingQuery: query);
+        // ControlWork is a graceful-drain barrier. A disconnect can detach
+        // the session before a custom deadline timer finishes disposing.
+        using var lifetime = ReferenceEquals(_node.Clock, TimeProvider.System) ? null : _node.HoldProducer();
         if (_state != PeerSessionState.Active || _closed.IsCancellationRequested) throw Unavailable();
         // Timer setup can reenter drain or throw. Recheck after both application
         // callbacks, before allocating a transaction or registering a waiter.
