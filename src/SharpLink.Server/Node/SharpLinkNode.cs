@@ -468,7 +468,12 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
 
     private async Task StopCoreAsync(TimeSpan grace, CancellationToken hostDeadline)
     {
-        var deadline = RpcDeadline.Create(grace, Clock);
+        // Charge shutdown setup to the original grace period. If the clock
+        // fails, still register physical cleanup before interrupting the work.
+        RpcDeadline deadline = default;
+        Exception? deadlineError = null;
+        try { deadline = RpcDeadline.Create(grace, Clock); }
+        catch (Exception error) { deadlineError = error; }
         PeerSession[] sessions;
         Task[] workers;
         Task[] retirements;
@@ -494,6 +499,7 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
         }
         try
         {
+            if (deadlineError != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(deadlineError);
             // Race the deadline against a completion signal. A late cleanup
             // failure cannot change the outcome of the observation.
             var observation = Task.WhenAny(stopWork).WaitAsync(deadline.GetRemaining(Clock), Clock, hostDeadline);
