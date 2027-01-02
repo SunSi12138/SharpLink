@@ -137,9 +137,12 @@ public sealed partial class NodeV5Tests
     }
 
     [Test]
-    [Arguments(0)]
-    [Arguments(100)]
-    public async Task RequestCompressorSeesTheRemainingBudgetBeforeAdmission(int setupMs)
+    public Task RequestCompressorSeesTheRemainingBudgetBeforeAdmission() => CheckRequestCompressorBudget(0);
+
+    [Test]
+    public Task RequestCompressorIncludesTimerSetupInTheRemainingBudget() => CheckRequestCompressorBudget(100);
+
+    private static async Task CheckRequestCompressorBudget(int setupMs)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
