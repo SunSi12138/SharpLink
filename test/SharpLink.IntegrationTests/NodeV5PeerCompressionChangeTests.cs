@@ -189,6 +189,6 @@ public sealed partial class NodeV5Tests
                     await test.CheckPreferenceAsync(2, true);
                 }
             }
-            if (stopping != null) await test.CheckStoppedAsync(stopping);
+            if (stopping != null) await test.CheckStoppedAsync(stopping, remote: !holdReply);
         });
 }

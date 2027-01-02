@@ -90,10 +90,13 @@ public sealed partial class NodeV5Tests
         internal Task StopAsync(bool remote = false)
             => (remote ? sender : receiver).StopAsync(TimeSpan.FromSeconds(15), Guard);
 
-        internal async Task CheckStoppedAsync(Task stopping)
+        internal async Task CheckStoppedAsync(Task stopping, bool remote = false)
         {
             await stopping.WaitAsync(Guard);
             await Peer.Completion.WaitAsync(Guard);
+            Check((remote ? sender : receiver).State == NodeState.Stopped &&
+                (remote ? receiver : sender).State == NodeState.Running && receiver.Fault == null && sender.Fault == null,
+                "Stopping one endpoint interrupted or faulted the other node.");
             Check(Peer.State == PeerSessionState.Closed && Peer.ReservedStreamBytes == 0,
                 "Stop left the preference session or its stream reservations open.");
         }
@@ -173,8 +176,10 @@ public sealed partial class NodeV5Tests
         await using var server = SharpLinkNode.CreateBuilder()
             .Listen("api", _ => ValueTask.FromResult<IServerTransportListener>(wire)).AllowAnonymous("api")
             .UseRuntimeContext(runtime).OnPeerConnected(peer => { wire.Accepted.Writer.TryWrite(peer); return default; }).Build();
-        await using var client = SharpLinkNode.CreateBuilder().Dial("dial", () => wire).AllowAnonymous("dial")
-            .UseRuntimeContext(runtime).Build();
+        // Only the listener owns the accept queue. Disposing a dialer during
+        // graceful stop must not complete that queue or fault the other node.
+        await using var client = SharpLinkNode.CreateBuilder().Dial("dial", () => new RecoveryDialer(wire))
+            .AllowAnonymous("dial").UseRuntimeContext(runtime).Build();
         var sender = reverse ? client : server;
         await using var registration = await sender.CreateServiceAsync<ICompressionService>(
             new CompressionService(), Expose.On(reverse ? "dial" : "api"), ct);
