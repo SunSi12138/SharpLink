@@ -9,7 +9,14 @@ public sealed partial class JsonRpcGatewayTests
     [Test]
     [Arguments(1)]
     [Arguments(2)]
-    public async Task EarlyReturnKeepsBothStopsAndOneReceiptWhenTheDeadlineFiresDuringStop(int heldStop)
+    public Task EarlyReturnKeepsBothStopsAndOneReceiptWhenTheDeadlineFiresDuringStop(int heldStop)
+        => CheckEarlyReturnDeadlineAsync(heldStop, failWrite: false);
+
+    [Test]
+    public Task AFailedStopAfterDeadlineIsATransportFailureAndDoesNotPenalizeTheHandler()
+        => CheckEarlyReturnDeadlineAsync(1, failWrite: true);
+
+    private static async Task CheckEarlyReturnDeadlineAsync(int heldStop, bool failWrite)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
@@ -57,10 +64,24 @@ public sealed partial class JsonRpcGatewayTests
         finally
         {
             service.Release.TrySetResult();
-            flush.TrySetResult();
+            // The transport can independently cancel a stalled write after
+            // the business deadline. The two failures have different causes.
+            if (failWrite) flush.TrySetCanceled();
+            else flush.TrySetResult();
         }
 
-        CheckEnvelope(Parse((await response.WaitAsync(ct))!), """{"jsonrpc":"2.0","id":8,"result":null}""");
+        var terminal = Parse((await response.WaitAsync(ct))!);
+        Check(Active(session).IsEmpty && ActiveStreams(session) == 0 && session.BufferedStreamBytes == 0);
+        Check(node.AdmissionSnapshot.Active == 0);
+        await CheckAdmissionReleasedAsync(gateway, ct);
+        var health = rollout.GetHealth("late-deadline", contract);
+        if (failWrite)
+        {
+            Check(terminal.GetProperty("id").GetInt32() == 8 && Error(terminal) == -32003);
+            Check(frames.Count == 2 && health == default);
+            return;
+        }
+        CheckEnvelope(terminal, """{"jsonrpc":"2.0","id":8,"result":null}""");
         Check(frames.Count == 3);
         CheckEnvelope(frames[0], """{"jsonrpc":"2.0","method":"$/stream/accepted","params":{"call":"d:7","inputCredit":{"x":1,"y":1}}}""");
         var slots = new HashSet<string>(StringComparer.Ordinal);
@@ -70,10 +91,7 @@ public sealed partial class JsonRpcGatewayTests
             var args = frame.GetProperty("params");
             Check(args.GetProperty("call").ValueEquals("d:7") && slots.Add(args.GetProperty("slot").GetString()!));
         }
-        Check(slots.SetEquals(["x", "y"]) && Active(session).IsEmpty && ActiveStreams(session) == 0);
-        Check(session.BufferedStreamBytes == 0 && node.AdmissionSnapshot.Active == 0);
-        Check(rollout.GetHealth("late-deadline", contract) == new RpcRolloutHealth(1, 0, false));
-        await CheckAdmissionReleasedAsync(gateway, ct);
+        Check(slots.SetEquals(["x", "y"]) && health == new RpcRolloutHealth(1, 0, false));
     }
 
     private sealed class FirstDouble : IJsonFlow
