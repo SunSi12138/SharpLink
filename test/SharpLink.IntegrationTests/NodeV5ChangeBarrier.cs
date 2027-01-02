@@ -75,9 +75,11 @@ public sealed partial class NodeV5Tests
         Check(!observer.IsCompleted && !grace.IsCompleted, "The observer did not enter the pending retirement.");
         wait.Cancel();
         await ExpectAsync<OperationCanceledException>(() => observer.WaitAsync(ct), e => e.CancellationToken == wait.Token);
+        ChangeJournal.Current?.Step("waitCancelled", new { observer.IsCanceled, GraceCompleted = grace.IsCompleted });
         Check(!grace.IsCompleted, "Canceling one observer interrupted another.");
         drain.Cancel();
         await ExpectAsync<OperationCanceledException>(() => grace.WaitAsync(ct), e => e.CancellationToken == drain.Token);
+        ChangeJournal.Current?.Step("drainCancelled", new { grace.IsCanceled, retirement.ReferencesReleased });
     }
 
     // Keep the two API surfaces distinct, including the interval between
