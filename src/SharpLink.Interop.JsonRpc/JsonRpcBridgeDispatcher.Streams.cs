@@ -7,6 +7,9 @@ namespace SharpLink.Interop.JsonRpc;
 
 public sealed partial class JsonRpcBridgeDispatcher
 {
+    private sealed class TerminalWriteException(Exception inner)
+        : SharpLinkException(SharpLinkErrorCode.Unavailable, "Could not deliver the stream terminal.", inner);
+
     private readonly struct ForwardInputs(Session.IncomingCall call, PayloadCodec codec) : IRpcClientStreamWriter
     {
         public ValueTask WriteAsync(IRpcClientStreamSink sink, long requestId, CancellationToken cancellationToken)
@@ -414,17 +417,21 @@ public sealed partial class JsonRpcBridgeDispatcher
                 }
             }
 
-            internal async ValueTask<byte[]> SuccessAsync(JsonElement id, ReadOnlyMemory<byte> result)
+            internal async ValueTask<byte[]> SuccessAsync(JsonElement id, ReadOnlyMemory<byte> result,
+                CancellationToken transport)
             {
                 if (Finish() is { } failure) throw failure;
                 if (Received) return ResponseMessage(_session.Options.MaxJsonPayloadBytes, id, _route, default);
-                _call.ThrowIfCancellationRequested();
+
+                // Finish already decided the result. A later deadline still stops
+                // physical handler work, but only disconnect or the per-frame
+                // write timeout in SendAsync can interrupt terminal delivery.
                 foreach (var field in _fields.Values)
                 {
                     var input = _inputs[field.Slot];
                     input.Close(discard: true);
                     if (!input.Complete)
-                        await _session.SendAsync(_session.StreamFrame("stop", Name, field.Name), _call.Token)
+                        await SendTerminalAsync(_session.StreamFrame("stop", Name, field.Name), transport)
                             .ConfigureAwait(false);
                 }
                 if (Output is null) return ResponseMessage(_session.Options.MaxJsonPayloadBytes, id, _route, result);
@@ -436,9 +443,17 @@ public sealed partial class JsonRpcBridgeDispatcher
                     w.WriteNumber("count", count);
                     w.WriteEndObject();
                 });
-                await _session.SendAsync(_session.StreamFrame("complete", Name, "$out", w => w.WriteNumber("count", count)),
-                    _call.Token).ConfigureAwait(false);
+                await SendTerminalAsync(_session.StreamFrame("complete", Name, "$out", w => w.WriteNumber("count", count)),
+                    transport).ConfigureAwait(false);
                 return response;
+            }
+
+            private async ValueTask SendTerminalAsync(ReadOnlyMemory<byte> frame, CancellationToken transport)
+            {
+                // A cancelled transport write is independent of the call timer.
+                // Keep frame construction and result encoding outside this catch.
+                try { await _session.SendAsync(frame, transport).ConfigureAwait(false); }
+                catch (Exception error) { throw new TerminalWriteException(error); }
             }
 
             private void DiscardInputs()

@@ -213,7 +213,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                         value = default;
                     }
                     trace?.Failure?.Stage(RpcFailureStage.Stream);
-                    var message = await incoming.SuccessAsync(id, value).ConfigureAwait(false);
+                    var message = await incoming.SuccessAsync(id, value, transport).ConfigureAwait(false);
                     call.CompleteHealth(null);
                     return message;
                 }
@@ -343,9 +343,10 @@ public sealed partial class JsonRpcBridgeDispatcher
         internal void CompleteHealth(Exception? failure)
         {
             if (Interlocked.Exchange(ref _health, HealthClosed) is not RolloutWindow sample) return;
-            // A OneWay receipt is the observed outcome. Later cancellation
-            // governs only the handler still draining the upload.
-            if (Stream?.Received == true)
+            if (failure is TerminalWriteException) return; // A broken link is not a service sample.
+            // A deadline during terminal writes or while a OneWay handler drains
+            // must not turn a successful stream result into a failed sample.
+            if (Stream is { } stream && (failure is null || stream.Received))
                 sample.Complete(failure, default, expired: false);
             else if (!_expiresFirst && DeadlineExpired)
                 sample.Complete(failure, Token, expired: true);
