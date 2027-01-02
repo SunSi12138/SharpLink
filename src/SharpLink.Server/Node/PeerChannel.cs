@@ -81,12 +81,7 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         var remaining = pending.ToList();
         while (true)
         {
-            if (deadline.Source is ForeignParentDeadline waiting) waiting.Refresh(ref deadline, node.Clock);
-            var wait = deadline.GetRemaining(node.Clock);
-            if (wait <= TimeSpan.Zero) throw PeerSession.Deadline();
-            try { await Task.WhenAny(remaining).WaitAsync(wait, node.Clock, cancellationToken).ConfigureAwait(false); }
-            catch (TimeoutException) { throw PeerSession.Deadline(); }
-            cancellationToken.ThrowIfCancellationRequested();
+            await WaitForPreparationAsync(Task.WhenAny(remaining), deadline, cancellationToken).ConfigureAwait(false);
             remaining.RemoveAll(t => t.IsCompleted);
             if (Publish(deadline, cancellationToken))
             {
@@ -156,6 +151,26 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
             try { return await session.Bind(contract).ConfigureAwait(false); }
             catch (Exception error) { System.Diagnostics.Trace.TraceInformation("Binding failed: {0}", error.GetType().Name); throw; }
         }
+    }
+
+    // Only this observer owns the timer. A shared Bind or connection change
+    // can still benefit another caller after this budget has expired.
+    private async ValueTask WaitForPreparationAsync(Task changed, RpcDeadline deadline, CancellationToken token)
+    {
+        var clock = node.Clock;
+        if (deadline.Source is ForeignParentDeadline parent) parent.Refresh(ref deadline, clock);
+        if (!changed.IsCompletedSuccessfully)
+        {
+            using var observer = new DeadlineCancellation(Timeout.InfiniteTimeSpan, clock, token);
+            observer.ArmOutbound(ref deadline, clock);
+            try { await changed.WaitAsync(observer.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (observer.IsSignalled) { /* Use the winning cause below. */ }
+            // The change can complete while the private token is being signalled.
+            if (observer.TimedOut) throw PeerSession.Deadline();
+            observer.CallerCancellation.ThrowIfCancellationRequested();
+        }
+        if (deadline.IsExpired(clock)) throw PeerSession.Deadline();
+        token.ThrowIfCancellationRequested();
     }
 
     private PeerSession[] Eligible(RpcDeadlineOrigin? origin)
@@ -259,12 +274,8 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
             {
                 // Subscribe before the second snapshot to avoid missing a reconnect.
                 var changed = node.ConnectionChanges(_target);
-                var connected = snapshot().Length != 0;
-                var remaining = deadline.GetRemaining(node.Clock);
-                if (remaining <= TimeSpan.Zero) throw PeerSession.Deadline();
-                if (connected) continue;
-                try { await changed.WaitAsync(remaining, node.Clock, token).ConfigureAwait(false); }
-                catch (TimeoutException) { throw PeerSession.Deadline(); }
+                if (snapshot().Length != 0) changed = Task.CompletedTask;
+                await WaitForPreparationAsync(changed, deadline, token).ConfigureAwait(false);
             }
             else await PrepareForAsync(deadline, token, method).ConfigureAwait(false);
         }
