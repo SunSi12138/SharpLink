@@ -1,4 +1,5 @@
 """Exercise the blocking client's nested reader with a fixed duplex frame order."""
+import json
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from socket import socketpair
@@ -180,7 +181,128 @@ def exercise_idle_close():
         check(str(error), "Expected a notification or WebSocket close")
 
 
+def exercise_failed_notice():
+    notice = dict(jsonrpc="2.0", method="Client.Accepted", params=dict(cents=375))
+    incoming = [
+        notice, dict(jsonrpc="2.0", id=1, result=42),
+        dict(jsonrpc="2.0", id=2, result=CAPS), control("accepted", inputCredit={}),
+        notice, control("item", slot="$out", seq=0, data=110),
+        control("complete", slot="$out", count=1),
+        dict(jsonrpc="2.0", id=3, result=dict(call="d:1", count=1)),
+        dict(jsonrpc="2.0", id=4, result=43),
+    ]
+    sent, observed = [], []
+
+    def fail(params):
+        observed.append(params["cents"])
+        raise ValueError("Display unavailable")
+
+    peer = RpcClient(SimpleNamespace(send=sent.append, receive=lambda: incoming.pop(0)))
+    peer.on("Client.Accepted", fail)
+    check(peer.call("IQuotes.TotalAsync", [6, 7]), 42)
+    check(list(peer.stream("IQuotes.WatchAsync", [110, 1])), [110])
+    check(peer.call("IQuotes.TotalAsync", [1, 43]), 43)
+    check(observed, [375, 375])
+    check([m["method"] for m in sent], ["IQuotes.TotalAsync", "sharplink.capabilities",
+                                        "IQuotes.WatchAsync", "$/stream/credit", "IQuotes.TotalAsync"])
+    check(peer.pending, {})
+    check(peer.streams, {})
+    check(incoming, [])
+
+
+def exercise_wire_item(mode, raw, accepted):
+    from wire import Peer
+
+    def frame(body):
+        data = body.encode("utf-8")
+        if mode == "ws":
+            size = len(data)
+            length = bytes([size]) if size < 126 else b"\x7e" + size.to_bytes(2, "big")
+            return b"\x81" + length + data
+        if mode == "framed":
+            return f"Content-Length: {len(data)}\r\n\r\n".encode("ascii") + data
+        return data + b"\n"
+
+    # Keep the original data token. Re-encoding would hide whitespace and escapes.
+    item = ('{"jsonrpc":"2.0","method":"$/stream/item","params":'
+            '{"call":"d:1","slot":"$out","seq":0,"data": ' + raw + ' }}')
+    messages = [
+        json.dumps(dict(jsonrpc="2.0", id=1, result=CAPS)),
+        json.dumps(control("accepted", inputCredit={})), item,
+    ]
+    if accepted:
+        messages += [json.dumps(control("complete", slot="$out", count=1)),
+                     json.dumps(dict(jsonrpc="2.0", id=2, result=dict(call="d:1", count=1)))]
+    else:
+        messages.append(json.dumps(dict(jsonrpc="2.0", id=2, error=dict(code=-32001, message="Cancelled"))))
+    messages.append(json.dumps(dict(jsonrpc="2.0", id=3, result=42)))
+    reader = BytesIO(b"".join(map(frame, messages)))
+    wire = Peer(None, reader) if mode == "ws" else Stdio(SimpleNamespace(stdout=reader, stdin=None), mode == "framed")
+    sent = []
+    peer = RpcClient(SimpleNamespace(send=sent.append, receive=wire.receive))
+    if accepted:
+        check(list(peer.stream("Batch.Read", {})), [json.loads(raw)])
+        check(sent[2:], [control("credit", slot="$out", credit=1)])
+    else:
+        try:
+            list(peer.stream("Batch.Read", {}))
+            raise AssertionError("Accepted an oversized wire item")
+        except BufferError as error:
+            check(str(error), "Stream item exceeds negotiated size")
+        check(sent[2:], [control("cancel")])
+    check(peer.call("IQuotes.TotalAsync", [6, 7]), 42)
+    check(peer.pending, {})
+    check(peer.streams, {})
+    check(reader.read(), b"")
+
+
+def exercise_upload_size():
+    from wire import Peer
+
+    # Stdio emits UTF-8 directly. The WebSocket sender uses ASCII escapes.
+    incoming = [dict(jsonrpc="2.0", id=1, result=CAPS), control("accepted", inputCredit={"rows": 1}),
+                dict(jsonrpc="2.0", id=2, result=42)]
+    text = "é" * 300
+    output = BytesIO()
+    wire = Stdio(SimpleNamespace(stdout=None, stdin=output), False)
+    wire.receive = lambda: incoming.pop(0)
+    check(RpcClient(wire).upload("Batch.Write", {}, {"rows": [text]}), 42)
+    check(output.getvalue().splitlines()[2].count("é".encode()), 300)
+    check(incoming, [])
+    ws = Peer(None, None)
+    sent = []
+    ws.send = sent.append
+    ws.receive = lambda: dict(jsonrpc="2.0", id=1, result=CAPS)
+    try:
+        RpcClient(ws).upload("Batch.Write", {}, {"rows": [text]})
+        raise AssertionError("Upload ignored ASCII escape expansion")
+    except BufferError as error:
+        check(str(error), "Stream item exceeds negotiated size")
+    check([m["method"] for m in sent], ["sharplink.capabilities"])
+
+    # The same 180 booleans occupy 901 bytes in a compact response and 1080
+    # in our default upload encoding. Reject the latter before opening.
+    sent = []
+    peer = RpcClient(SimpleNamespace(send=sent.append, receive=lambda: dict(jsonrpc="2.0", id=1, result=CAPS)))
+    try:
+        peer.upload("Batch.Write", {}, {"rows": [[True] * 180]})
+        raise AssertionError("Upload ignored its own encoding")
+    except BufferError as error:
+        check(str(error), "Stream item exceeds negotiated size")
+    check([m["method"] for m in sent], ["sharplink.capabilities"])
+    check(peer.pending, {})
+    check(peer.streams, {})
+
+
 if __name__ == "__main__":
+    exercise_failed_notice()
+    exercise_upload_size()
+    for mode in ("ws", "framed", "ndjson"):
+        exercise_wire_item(mode, json.dumps([True] * 180, separators=(",", ":")), True)
+        exercise_wire_item(mode, json.dumps([True] * 180), False)
+        exercise_wire_item(mode, '"' + "é" * 511 + '"', True)
+        exercise_wire_item(mode, '"' + "é" * 512 + '"', False)
+        exercise_wire_item(mode, '"' + r"\u0061" * 171 + '"', False)
     exercise_idle_close()
     exercise_final_item()
     exercise_input_failure()
