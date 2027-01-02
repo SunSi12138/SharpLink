@@ -35,6 +35,32 @@ public readonly record struct NodeTargetStatus(int ReadyEndpoints, int ReadySess
 
 public sealed partial class PeerSession
 {
+    // A supervised session belongs to one snapshot. It can also carry fixed
+    // calls, which never take a target lease. Both paths below hold the node
+    // gate, so the last return can drop the owner even after a disconnect.
+    private enum TargetLease : byte { None, Call, Stream }
+    private TargetSet? _attemptOwner;
+    private int _targetAttempts;
+
+    internal void TrackTargetAttempt(Lock gate, TargetSet owner, IRequestSubmission submission)
+    {
+        if (submission is not WireCall call) return;
+        System.Diagnostics.Debug.Assert(_attemptOwner == null || _attemptOwner == owner);
+        var stream = call is PeerCall peer && (peer.Method.HasClientStreams ||
+            peer.Method.Kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming);
+        owner.TrackAttempt(gate, call, call.Cancellation, stream);
+        _attemptOwner = owner;
+        ++_targetAttempts;
+        call.Target = stream ? TargetLease.Stream : TargetLease.Call;
+    }
+
+    internal void ReturnTargetAttempt(object attempt, bool stream)
+    {
+        var owner = _attemptOwner!;
+        if (--_targetAttempts == 0) _attemptOwner = null;
+        owner.ReturnAttempt(attempt, stream);
+    }
+
     internal bool IsActiveAt(DateTimeOffset? now) => _state == PeerSessionState.Active && !_closed.IsCancellationRequested &&
         Authentication?.IsExpiredOn(_node.Clock, now) != true;
 }
@@ -89,9 +115,18 @@ public sealed partial class SharpLinkNode
             if (_state != NodeState.Running || target.Removed != null ||
                 !target.Current.MeetsMinimum(cohort.Where(r => !r.Retired).Select(r => r.Session), selected, now) ||
                 submission?.TrySubmit() == false) return false;
-            if (submission != null) target.Current.Pool.Selected();
+            if (submission != null)
+            {
+                selected.TrackTargetAttempt(_gate, target.Current, submission);
+                target.Current.Pool.Selected();
+            }
             return true;
         }
+    }
+
+    internal void ReturnTargetAttempt(PeerSession session, object attempt, bool stream)
+    {
+        lock (_gate) session.ReturnTargetAttempt(attempt, stream);
     }
 
     internal NodeTargetStatus TargetStatus(RpcTarget target)
@@ -401,6 +436,21 @@ internal sealed partial class TargetSet(SharpLinkNode node, NodeTargetOptions op
     private int _retired;
     private readonly CancellationTokenSource _discard = new();
     private readonly List<Task> _changes = [];
+    private TaskCompletionSource? _attemptsReleased;
+
+    internal void TrackAttempt(Lock gate, object attempt, DeadlineCancellation cancellation, bool stream)
+    {
+        _drain.Track(gate, attempt, cancellation);
+        ++_drain.Calls;
+        if (stream) ++_drain.Streams;
+    }
+
+    internal void ReturnAttempt(object attempt, bool stream)
+    {
+        _drain.Untrack(attempt);
+        if (stream) --_drain.Streams;
+        if (--_drain.Calls == 0) _attemptsReleased?.TrySetResult();
+    }
 
     // Registration and displacement are serialized by the node gate. Once
     // retired, this list is closed and can be awaited outside the gate.
@@ -460,6 +510,14 @@ internal sealed partial class TargetSet(SharpLinkNode node, NodeTargetOptions op
         // Failed candidates have no submitted target work to drain. Abort even
         // if a half-open peer never answers GoAway and the clock is frozen.
         if (Interlocked.Exchange(ref _retired, 1) != 0) return new([_drain], node.Clock);
+        // Submission, return and publication share the node gate. Unpublished
+        // candidates cannot have calls. A disconnected peer may finish before
+        // an outgoing upload, so the workers alone cannot certify release.
+        if (_drain.Calls != 0)
+        {
+            _attemptsReleased = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _changes.Add(_attemptsReleased.Task);
+        }
         _capacity.Retire();
         _ = Task.Run(async () =>
         {
@@ -471,7 +529,7 @@ internal sealed partial class TargetSet(SharpLinkNode node, NodeTargetOptions op
                 _drain.Completion.TrySetResult();
             }
             catch (Exception error) { _drain.Completion.TrySetException(error); }
-            finally { _stop.Dispose(); _discard.Dispose(); }
+            finally { _drain.Clear(); _stop.Dispose(); _discard.Dispose(); }
         });
         return new([_drain], node.Clock);
     }

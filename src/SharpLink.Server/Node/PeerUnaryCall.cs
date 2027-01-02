@@ -18,6 +18,9 @@ public sealed partial class PeerSession
         protected long _id;
         protected bool _outgoing => _origin == _session._origin;
         private int _submission; // 0 queued, 1 submitted, 2 withdrawn
+        // Published by the writer before the physical request receipt that
+        // FinishAsync always joins. Fixed and withdrawn attempts have no lease.
+        internal TargetLease Target;
 
         protected WireCall(PeerSession session, byte origin, long id)
             => (_session, _origin, _id) = (session, origin, id);

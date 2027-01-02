@@ -256,6 +256,7 @@ public sealed partial class PeerSession
     {
         call.Finish();
         if (call.Id != 0) _outgoing.TryRemove(call.Id, out _);
+        if (call.Target != TargetLease.None) _node.ReturnTargetAttempt(this, call, call.Target == TargetLease.Stream);
         Interlocked.Decrement(ref _pendingCalls);
     }
 
