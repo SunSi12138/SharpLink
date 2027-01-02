@@ -511,8 +511,15 @@ public sealed partial class PeerSession
         Exception? failure = null;
         try
         {
-            using var watch = owner.Observe(call.WaitToken,
-                () => Classify(new OperationCanceledException(call.Token), call, routes.Binding, token));
+            var plain = request.Plain;
+            using var watch = owner.Observe(call.WaitToken, () =>
+            {
+                // A paused reader may replay this failure after automatic
+                // disposal, without re-entering the logical iterator.
+                var error = Classify(new OperationCanceledException(call.Token), call, routes.Binding, token);
+                return plain != null && error is OperationCanceledException cancelled && cancelled.CancellationToken == token
+                    ? PeerChannel.PlainFailure(plain, cancelled) : error;
+            });
             await using var reader = call.ReadStream(0, codec, method.ResponseNullable, token).GetAsyncEnumerator(token);
             var started = false;
             while (true)
@@ -554,10 +561,12 @@ public sealed partial class PeerSession
             // the upload. Inner disposal also returns straight to a wrapper.
             if (request.Interceptor?.Upload != null) _ = call.StopUpload();
             owner.ObserveOutput(null);
+            // Only the owner's cached failure has already been translated.
+            var caller = failure == null ? request.Plain?.CallerCancellation ?? token : token;
             failure ??= owner.Failure;
             progress?.FinishAttempt(failure);
             attempt?.Complete(failure, abandoned: failure == null && !completed, submitted: call.Submitted,
-                caller: token, progress: progress, interceptor: request.Budget);
+                caller: caller, progress: progress, interceptor: request.Budget);
             if (request.Interceptor != null && logical?.Failure is { } failureTrace)
             {
                 if (failure == null) failureTrace.Stage(RpcFailureStage.Interceptor);

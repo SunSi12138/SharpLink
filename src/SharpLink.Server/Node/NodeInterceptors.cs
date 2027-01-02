@@ -301,7 +301,7 @@ internal sealed partial class PeerChannel
         }
     }
 
-    private static Exception PlainFailure(DeadlineCancellation source, OperationCanceledException error)
+    internal static Exception PlainFailure(DeadlineCancellation source, OperationCanceledException error)
     {
         if (source.StoppedByOwner) return PeerSession.Unavailable();
         return source.CallerCancellation is { IsCancellationRequested: true } caller
