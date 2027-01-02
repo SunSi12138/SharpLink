@@ -15,12 +15,17 @@ public interface IMath : IService
     ValueTask<int> Reverse(CancellationToken cancellationToken, SharpLinkCallContextValue call = default);
     ValueTask<int> ReversePair(CancellationToken cancellationToken, SharpLinkCallContextValue call = default);
     ValueTask<int> ReverseSum(CancellationToken cancellationToken, SharpLinkCallContextValue call = default);
+    ValueTask<int> WaitForDrainAsync(CancellationToken cancellationToken);
 }
 
 [RpcService]
 public sealed class StreamingMath : IMath
 {
     public ISharpLinkPeerRegistry? Peers { get; init; }
+    internal SamplePermits? Permits { get; init; }
+
+    public ValueTask<int> WaitForDrainAsync(CancellationToken cancellationToken)
+        => (Permits ?? throw new InvalidOperationException()).WaitUntilAloneAsync(cancellationToken);
 
     public async IAsyncEnumerable<int> Double(IAsyncEnumerable<int> x,
         [EnumeratorCancellation] CancellationToken cancellationToken)

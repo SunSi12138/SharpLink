@@ -144,6 +144,12 @@ def exercise(wire):
         check(reply["error"]["code"], -32001)
         check(reply["error"]["data"]["code"], "Cancelled")
 
+    def drain(call):
+        # A terminal reply can precede physical disposal. Only the probe may remain.
+        identifier = "drain-" + call
+        wire.send(request(identifier, "IMath.WaitForDrainAsync", {}))
+        result(identifier, 1)
+
     # Cancel before reading accepted. It may already be in flight.
     duplex = dict(version=1, call="d:9", inputs=["x"], outputCredit=1)
     wire.send(request(21, "IMath.Double", {}, _meta=dict(streams=duplex)))
@@ -154,6 +160,7 @@ def exercise(wire):
                           params=dict(call="d:9", inputCredit={"x": 1})))
         reply = wire.receive()
     cancelled(reply, 21)
+    drain("d:9")
 
     # The first output exhausted its credit. Leave a second input waiting for output.
     duplex = dict(version=1, call="d:10", inputs=["x"], outputCredit=1)
@@ -169,6 +176,7 @@ def exercise(wire):
     wire.send(dict(jsonrpc="2.0", method="$/cancelRequest", params={"id": 22}))
     cancelled(wire.receive(), 22)
     send("credit", "d:10", slot="$out", credit=1)
+    drain("d:10")
 
     for identifier, call in (("paired", "d:11"), ("stop", "d:12"), ("cancel", "d:13"), ("race", "d:14")):
         descriptor = dict(version=1, call=call, inputs=["y", "x"], outputCredit=1)
@@ -195,6 +203,7 @@ def exercise(wire):
             send("cancel", call)
             cancelled(wire.receive(), identifier)
             send("complete", call, slot="x", count=2)
+            drain(call)
             continue
         send("complete", call, slot="x", count=2)
         if identifier == "stop":
@@ -205,6 +214,7 @@ def exercise(wire):
         terminal = wire.receive()
         if identifier == "race" and "error" in terminal:
             cancelled(terminal, identifier)
+            drain(call)
             continue
         check(terminal, dict(jsonrpc="2.0", method="$/stream/complete",
                              params=dict(call=call, slot="$out", count=2)))

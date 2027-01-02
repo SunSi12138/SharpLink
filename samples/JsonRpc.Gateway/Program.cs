@@ -54,6 +54,7 @@ if (args is ["--mount"])
     return;
 }
 
+using var permits = new SamplePermits();
 await using var bridge = new JsonRpcBridgeDispatcher(options);
 bridge.RegisterPeerContract<IQuoteClient>(static identity => identity.Subject == "sample", "Client");
 await using var node = SharpLinkNode.CreateBuilder().Gateway("json").AllowAnonymous("json").AllowDiscovery("json").Build();
@@ -62,6 +63,7 @@ await using var quotes = await node.CreateServiceAsync<IQuotes>(quoteService, Ex
 var streamingMath = new StreamingMath
 {
     Peers = bridge.Peers,
+    Permits = permits,
     MarkJoinProgress = bounded ? quoteService.MarkAsync : null
 };
 await using var math = await node.CreateServiceAsync<IMath>(streamingMath, Expose.On("json"));

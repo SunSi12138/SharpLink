@@ -29,6 +29,12 @@ export async function exercise(wire) {
     jsonrpc, method: '$/stream/' + event, params: { call, ...fields },
   });
   const result = async (id, value) => assert.deepEqual(await wire.receive(), { jsonrpc, id, result: value });
+  const drain = async call => {
+    // A terminal reply can precede physical disposal. Only the probe may remain.
+    const id = 'drain-' + call;
+    request(id, 'IMath.WaitForDrainAsync', {});
+    await result(id, 1);
+  };
 
   wire.send([]);
   const invalid = await wire.receive();
@@ -137,6 +143,7 @@ export async function exercise(wire) {
     reply = await wire.receive();
   }
   cancelled(reply, 21);
+  await drain('d:9');
 
   // The first output exhausted its credit. Leave a second input waiting for output.
   request(22, 'IMath.Double', {}, { ...streams, call: 'd:10' });
@@ -151,6 +158,7 @@ export async function exercise(wire) {
   wire.send({ jsonrpc, method: '$/cancelRequest', params: { id: 22 } });
   cancelled(await wire.receive(), 22);
   send('credit', 'd:10', { slot: '$out', credit: 1 });
+  await drain('d:10');
 
   for (const [id, call] of [['paired', 'd:11'], ['stop', 'd:12'], ['cancel', 'd:13'], ['race', 'd:14']]) {
     request(id, 'IMath.Subtract', {}, { version: 1, call, inputs: ['y', 'x'], outputCredit: 1 });
@@ -175,6 +183,7 @@ export async function exercise(wire) {
       send('cancel', call);
       cancelled(await wire.receive(), id);
       send('complete', call, { slot: 'x', count: 2 });
+      await drain(call);
       continue;
     }
     send('complete', call, { slot: 'x', count: 2 });
@@ -184,6 +193,7 @@ export async function exercise(wire) {
     const terminal = await wire.receive();
     if (id === 'race' && 'error' in terminal) {
       cancelled(terminal, id);
+      await drain(call);
       continue;
     }
     assert.deepEqual(terminal, {
