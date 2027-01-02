@@ -169,13 +169,19 @@ public sealed partial class NodeV5Tests
         int warm = Idle();
         Check(warm <= budget && (budget == 0 ? pool == null : warm > 0), "Unexpected idle snapshot budget.");
         Check(codec.TryGetEncodedSize(dto, out _, out var capture) && capture != null, "Missing nested capture.");
-        var held = Idle();
-        var encoded = new ArrayBufferWriter<byte>(size);
-        codec.SerializeSized(dto, encoded, size, capture);
-        var payload = encoded.WrittenSpan.ToArray();
-        var proxy = late.GetProxy<ICompressionService>();
         try
         {
+            var held = Idle();
+            var encoded = buffers.Rent();
+            byte[] payload;
+            try
+            {
+                codec.SerializeSized(dto, encoded, size, capture);
+                Check(encoded.WrittenCount == size, "The encoded size disagrees with the held snapshot.");
+                payload = encoded.WrittenMemory.ToArray();
+            }
+            finally { buffers.Return(encoded); }
+            var proxy = late.GetProxy<ICompressionService>();
             var call = proxy.EchoBytesAsync(payload).AsTask();
             var submitted = await gate.Submitted.Task.WaitAsync(ct);
             clock.Advance(limits.CallTimeout);
