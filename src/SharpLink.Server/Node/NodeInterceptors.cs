@@ -524,7 +524,9 @@ internal sealed class InterceptorBudget : ICallCancellationObserver
 
     internal void Check()
     {
-        if (Token.IsCancellationRequested || _deadline.IsExpired(_clock)) throw Failure();
+        // Even a same-clock timestamp read can run application code that
+        // cancels the caller or stops this node before an interceptor enters.
+        if (Token.IsCancellationRequested || _deadline.IsExpired(_clock) || _stop.IsSignalled) throw Failure();
         if (_deadline.Source is ForeignParentDeadline parent)
         {
             var local = _deadline;

@@ -72,6 +72,15 @@ public sealed partial class PeerSession
     public IRpcContractChannel CreateSchemaChannel(SharpLinkSchemaEntry entry, IReadOnlyList<SharpLinkGeneratedMethodDescriptor> methods)
         => new PeerChannel(_node, Snapshot, new(entry.ContractId, entry.AssemblyHash, methods.ToArray()), null);
 
+    private void CheckAttemptBudget(ref RpcDeadline deadline, CancellationToken token)
+    {
+        // Encoding, route selection or a deferred first pull can use up the
+        // logical budget. Do not start or report a physical attempt then.
+        if (deadline.Source is ForeignParentDeadline parent) parent.Refresh(ref deadline, _node.Clock);
+        else if (deadline.IsExpired(_node.Clock)) throw Deadline();
+        token.ThrowIfCancellationRequested();
+    }
+
     private WireCall OpenCall(RouteSelection routes, RpcMethodDescriptor method, PeerRequest request,
         SharpLinkMetadata? metadata, ref RpcDeadline deadline, CancellationToken token, NodeTelemetry.Scope? observation,
         IOutputLifetime? output = null, int outputWidth = 0)
@@ -338,7 +347,7 @@ public sealed partial class PeerSession
                 throw uncertain;
             }
             var session = routes.Session;
-            if (deadline.Source is ForeignParentDeadline selected) selected.Refresh(ref deadline, session._node.Clock);
+            session.CheckAttemptBudget(ref deadline, token);
             trace?.Select(session.TransportRole);
             bool retry = number < maxAttempts;
             var attempt = NodeTelemetry.Begin(false, method, session.TransportRole, attempt: true, shared: trace?.Failure);
@@ -452,7 +461,7 @@ public sealed partial class PeerSession
         PeerRequest request, SharpLinkMetadata? metadata, IRpcClientStreamWriter? streams, IRpcCodec<T> codec,
         RpcDeadline deadline, IOutputLifetime owner, NodeTelemetry.Scope? logical, [EnumeratorCancellation] CancellationToken token)
     {
-        if (deadline.Source is ForeignParentDeadline parent) parent.Refresh(ref deadline, _node.Clock);
+        CheckAttemptBudget(ref deadline, token);
         var attempt = NodeTelemetry.Begin(false, method, TransportRole, attempt: true, shared: logical?.Failure);
         var observation = logical?.Failure != null ? logical : attempt;
         var progress = observation?.Failure;
