@@ -198,15 +198,16 @@ async function waitForResult(resultPath, launchOutput) {
 
 function collectDiagnostics() {
     for (const args of [
-        ['list', 'devices'],
-        ['get_app_container', simulator, bundleId, 'app'],
-        ['get_app_container', simulator, bundleId, 'data'],
         [
             'spawn', simulator, 'log', 'show',
             '--last', '5m',
             '--style', 'compact',
             '--predicate', 'process CONTAINS[c] "SharpLink" OR eventMessage CONTAINS[c] "SharpLink codec"'
-        ]
+                + ` OR eventMessage CONTAINS[c] "${bundleId}"`
+        ],
+        ['get_app_container', simulator, bundleId, 'app'],
+        ['get_app_container', simulator, bundleId, 'data'],
+        ['list', 'devices']
     ]) {
         trace(simctl(args, { timeout: 15_000, optional: true }));
     }
@@ -251,7 +252,7 @@ async function appDataContainer(deadline) {
 }
 
 async function runIos(mode, producerRoot, outputPath, commit, sdkVersion, targetFramework) {
-    // Leave ten of the workflow's sixteen minutes for launch, results and diagnostics.
+    // Reserve the rest of the 27-minute step for both attempts, diagnostics and cleanup.
     const containerDeadline = performance.now() + 360_000;
     trace(`Starting ${mode} for ${targetFramework} on ${simulator}`);
     const input = mode === 'verify' ? JSON.stringify(await loadEnvelopes(producerRoot)) : null;
