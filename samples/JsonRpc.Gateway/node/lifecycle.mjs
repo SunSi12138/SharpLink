@@ -306,14 +306,11 @@ async function slowReaders(wire) {
     '(streams, pending, queuedItems, queuedJsonBytes) peak', peer.peak, 'final', final);
 }
 
-for (const [mode, scenario] of [
-  ['--stdio', rollover], ['--stdio', expiry], ['--stdio', bounded], ['--stdio-content-length', bounded],
-]) {
-  await withGateway([mode, ...process.argv.slice(2), '--' + scenario.name], scenario);
-  console.log('Node', mode, scenario.name, 'streams/1 passed');
-}
-
 for (const mode of ['--stdio', '--stdio-content-length']) {
+  for (const scenario of [rollover, expiry, bounded]) {
+    await withGateway([mode, ...process.argv.slice(2), '--' + scenario.name], scenario);
+    console.log('Node', mode, scenario.name, 'streams/1 passed');
+  }
   await withGateway([mode, ...process.argv.slice(2), '--bounded'], slowReaders);
   console.log('Node', mode, 'slowReaders streams/1 passed');
 }

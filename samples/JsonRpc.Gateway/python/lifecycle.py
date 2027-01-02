@@ -294,8 +294,7 @@ def slow_readers(wire):
 
 
 if __name__ == "__main__":
-    for scenario in (rollover, expiry, bounded):
-        run([*sys.argv[1:], "--" + scenario.__name__], False, scenario)
-    run([*sys.argv[1:], "--bounded"], True, bounded)
     for framed in (False, True):
+        for scenario in (rollover, expiry, bounded):
+            run([*sys.argv[1:], "--" + scenario.__name__], framed, scenario)
         run([*sys.argv[1:], "--bounded"], framed, slow_readers)
