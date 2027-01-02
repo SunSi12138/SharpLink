@@ -46,6 +46,11 @@ public static class NodeTelemetry
             {
                 _activity = SharpLinkTelemetryObserverIsolation.StartActivity(ActivitySource, attempt ? "rpc.attempt" : "rpc.call",
                     inbound ? ActivityKind.Server : ActivityKind.Client);
+                // DiagnosticSource 11 can format a local W3C parent with zero
+                // trace flags if a stop listener reads ParentSpanId first.
+                // Cache the actual parent ID before handing the span to RPC code.
+                if (_activity is { IdFormat: ActivityIdFormat.W3C, Parent: not null })
+                    _ = _activity.ParentId;
                 _activity?.SetTag("rpc.direction", _direction);
                 _activity?.SetTag("rpc.kind", _kind);
                 if (_activity?.IsAllDataRequested == true) Failure = shared ?? new(inbound);
