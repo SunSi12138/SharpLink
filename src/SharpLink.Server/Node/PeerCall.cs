@@ -675,6 +675,7 @@ public sealed partial class PeerSession
                     if (call.Cancellation.HasPendingCallbacks)
                     {
                         if (lease.DeferRelease(call.Cancellation)) dispatch.DetachLease(lease);
+                        call.Cancellation.DetachService();
                     }
                     else await lease.DisposeAsync().ConfigureAwait(false);
                 }

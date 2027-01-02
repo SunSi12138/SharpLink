@@ -13,7 +13,7 @@ internal interface ICallCancellationObserver
 internal sealed class DeadlineCancellation : IDisposable
 {
     private const int Deadline = 1, Caller = 2, Stopped = 3, Consumer = 4, CauseMask = 7;
-    private const int Disposed = 8, CallbacksDone = 16, Finished = 32;
+    private const int Disposed = 8, CallbacksDone = 16, Finished = 32, ServiceDetached = 64;
     private int _state;
     private IDisposable? _timer;
     private readonly CancellationTokenRegistration _callerRegistration, _closedRegistration;
@@ -54,6 +54,14 @@ internal sealed class DeadlineCancellation : IDisposable
     internal void HoldService(SharpLinkNode node, ServiceGeneration service, string session,
         bool stream, Func<ValueTask>? cleanup)
         => _callbackLease = new ServiceCallbackLease(_callbackLease, node, service, session, stream, cleanup);
+
+    // The execution owns all lease handoffs until this point. A slow physical
+    // reply still owns the token and timers, but no longer needs the service
+    // after its last application callback has exited.
+    internal void DetachService()
+    {
+        if ((Interlocked.Or(ref _state, ServiceDetached) & CallbacksDone) != 0) ReleaseLease();
+    }
 
     private sealed class ServiceCallbackLease(ICallbackLease? pipeline, SharpLinkNode node,
         ServiceGeneration service, string session, bool stream, Func<ValueTask>? cleanup) : ICallbackLease, IThreadPoolWorkItem
@@ -275,7 +283,9 @@ internal sealed class DeadlineCancellation : IDisposable
     // timer nor a returning RPC should wait for application registrations.
     private void CompleteCallbacks()
     {
-        if ((Interlocked.Or(ref _state, CallbacksDone) & Disposed) != 0) Release();
+        var prior = Interlocked.Or(ref _state, CallbacksDone);
+        if ((prior & Disposed) != 0) Release();
+        else if ((prior & ServiceDetached) != 0) ReleaseLease();
     }
 
     public void Dispose()
@@ -308,7 +318,10 @@ internal sealed class DeadlineCancellation : IDisposable
     {
         _wait?.Dispose();
         _source.Dispose();
-        _callbackLease?.Release();
-        _callbackLease = null;
+        if (_callbackLease != null) ReleaseLease();
     }
+
+    // Dispose can observe CallbacksDone before the callback thread actually
+    // schedules detached cleanup. Exactly one of the two may transfer it.
+    private void ReleaseLease() => Interlocked.Exchange(ref _callbackLease, null)?.Release();
 }
