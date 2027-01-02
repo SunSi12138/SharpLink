@@ -234,3 +234,76 @@ test('an upload transport failure cannot trigger cancellation or a second read',
     assert.equal(peer.streams.size, 0);
   }
 });
+
+test('a callback can reuse an in-flight quote while the reader enforces callback capacity', async () => {
+  const incoming = [
+    { jsonrpc: '2.0', id: 's:1', method: 'Client.Discount', params: { subtotal: 750 } },
+    { jsonrpc: '2.0', id: 's:2', method: 'Client.Discount', params: { subtotal: 500 } },
+    response(1, 375),
+  ];
+  const replies = [];
+  let reply;
+  const discountResult = new Promise(resolve => { reply = resolve; });
+  let reading = false;
+  let calls = 0;
+  const peer = new RpcClient({
+    async receive() {
+      assert(!reading, 'Concurrent transport reads');
+      reading = true;
+      await Promise.resolve();
+      const message = incoming.shift() ?? await discountResult;
+      reading = false;
+      return message;
+    },
+    send(message) {
+      if ('method' in message) return;
+      replies.push(message);
+      if (message.id === 's:1') reply(response(2, message.result));
+    },
+  }, 1);
+  const price = peer.call('IQuotes.TotalAsync', [1, 375]);
+  peer.on('Client.Discount', () => {
+    calls++;
+    return price;
+  });
+  const discount = peer.call('IQuotes.DiscountAsync', [750]);
+  // All three frames are queued. Let the reader run without any timing assumptions.
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(incoming.length, 0, 'The callback blocked the quote it needs');
+  assert.deepEqual(await Promise.all([price, discount]), [375, 375]);
+  assert.deepEqual(replies, [
+    { jsonrpc: '2.0', id: 's:2', error: { code: -32004, message: 'Too many callbacks' } },
+    response('s:1', 375),
+  ]);
+  assert.equal(calls, 1);
+  assert.equal(peer.activeCallbacks, 0);
+  assert.equal(peer.pending.size, 0);
+});
+
+test('a failed callback write wakes callers even while the next transport read is pending', async () => {
+  const failure = new Error('callback write failed');
+  const incoming = [{ jsonrpc: '2.0', id: 's:1', method: 'Client.Ready', params: {} }, response(1, 42)];
+  let writes = 0;
+  const peer = new RpcClient({
+    receive: async () => incoming.shift() ?? new Promise(() => {}),
+    send(message) {
+      if ('method' in message) return;
+      writes++;
+      throw failure;
+    },
+  });
+  const price = peer.call('IQuotes.TotalAsync', [6, 7]);
+  peer.on('Client.Ready', async () => {
+    await price;
+    await new Promise(resolve => setImmediate(resolve));
+  });
+  const waiting = peer.call('IQuotes.WaitAsync', []);
+  const outcome = assert.rejects(waiting, error => error === failure);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(incoming.length, 0, 'The callback blocked the quote it needs');
+  assert.equal(await price, 42);
+  await outcome;
+  assert.equal(writes, 1);
+  assert.equal(peer.activeCallbacks, 0);
+  assert.equal(peer.pending.size, 0);
+});
