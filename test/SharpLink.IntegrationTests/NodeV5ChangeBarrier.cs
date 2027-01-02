@@ -37,12 +37,17 @@ public sealed partial class NodeV5Tests
                 parked = SpinWait.SpinUntil(() => !worker.IsAlive ||
                     Volatile.Read(ref entered) && (worker.ThreadState & System.Threading.ThreadState.WaitSleepJoin) != 0,
                     bound) && worker.IsAlive;
-                if (parked) interrupt();
+                if (parked)
+                {
+                    ChangeJournal.Current?.Step("writerParked");
+                    interrupt();
+                }
             }
         }
         finally
         {
             Check(worker.Join(bound), "Writer did not leave the node gate after release.");
+            ChangeJournal.Current?.Step("writerJoined");
         }
         Check(parked, "Writer did not block at the expected node gate.");
         failure?.Throw();
@@ -64,6 +69,7 @@ public sealed partial class NodeV5Tests
     {
         using var wait = new CancellationTokenSource();
         using var drain = new CancellationTokenSource();
+        ChangeJournal.Current?.Drain("observersStarting", retirement);
         var observer = retirement.WaitAsync(wait.Token);
         var grace = retirement.DrainAsync(TimeSpan.FromMinutes(1), drain.Token);
         Check(!observer.IsCompleted && !grace.IsCompleted, "The observer did not enter the pending retirement.");
@@ -88,12 +94,15 @@ public sealed partial class NodeV5Tests
                 if (beforeRead != null) await beforeRead();
                 var result = await pending;
                 Check(result.Succeeded && result.Value != null && result.Code == null, "Try lost a committed result.");
+                ChangeJournal.Current?.Published(result.Value!, useTry);
                 return result.Value!;
             }
             var committed = direct();
             if (synchronous) Check(committed.IsCompletedSuccessfully, "The publication was not synchronous.");
             if (beforeRead != null) await beforeRead();
-            return await committed;
+            var value = await committed;
+            ChangeJournal.Current?.Published(value, useTry);
+            return value;
         }
 
         internal async Task RejectAsync(RpcChangeCode? code, CancellationToken token)
@@ -105,6 +114,7 @@ public sealed partial class NodeV5Tests
             else
             {
                 var result = await attempt();
+                ChangeJournal.Current?.Step("tryRejected", new { Code = result.Code?.ToString(), result.Succeeded });
                 Check(!result.Succeeded && result.Value == null && result.Code == code,
                     $"Expected {code}, got {result.Code}.");
             }

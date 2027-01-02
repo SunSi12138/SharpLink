@@ -60,7 +60,11 @@ public sealed partial class NodeV5Tests
     private static async Task ExpectAsync<T>(Func<Task> action, Func<T, bool> expected) where T : Exception
     {
         try { await action(); }
-        catch (T error) when (expected(error)) { return; }
+        catch (T error) when (expected(error))
+        {
+            ChangeJournal.Current?.Error("expectedError", error);
+            return;
+        }
         throw new InvalidOperationException($"Expected {typeof(T).Name}.");
     }
 
