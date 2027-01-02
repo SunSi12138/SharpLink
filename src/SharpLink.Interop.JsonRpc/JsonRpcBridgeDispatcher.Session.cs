@@ -419,7 +419,7 @@ public sealed partial class JsonRpcBridgeDispatcher
 
         internal void Cancel() => _deadline.Stop();
 
-        internal void TraceInterruption(RpcFailureTrace progress, Exception error, SharpLinkErrorCode code, bool streamInterrupted)
+        internal void TraceInterruption(RpcFailureTrace progress, Exception error, SharpLinkErrorCode code, bool streamInterrupted = false)
         {
             if (_deadline.IsSignalled && (streamInterrupted || error is OperationCanceledException ||
                 error is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded } && code == SharpLinkErrorCode.Cancelled))
