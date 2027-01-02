@@ -34,7 +34,10 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         await using var harness = await DynamicHarness.CreateAsync(
             sharedMemory: Environment.GetEnvironmentVariable("SHARPLINK_DRAIN_TRANSPORT") == "sharedmemory",
             configureServer: clock is null ? null : builder => builder.UseTimeProvider(clock));
-        RecordTimerControl(clock ?? TimeProvider.System);
+        var receiverClock = ((SharpLinkRuntimeContext)SnapshotField(harness.Server, "_runtimeContext")).TimeProvider;
+        Ensure(ReferenceEquals(receiverClock, clock ?? TimeProvider.System),
+            "input retirement must use the server's configured clock");
+        RecordTimerControl(receiverClock);
         var weak = await ExerciseDynamicInputDrainAsync(harness, lifetime, method, terminal, clock)
             .ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         for (var attempt = 0; attempt < 10 && weak.IsAlive; attempt++)
