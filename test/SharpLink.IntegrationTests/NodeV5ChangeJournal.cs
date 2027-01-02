@@ -69,6 +69,7 @@ public sealed partial class NodeV5Tests
             {
                 case ChangeReceipt receipt: Receipt(step, receipt); break;
                 case RpcRegistration service: Stamp(step, service.RevisionStamp); break;
+                case RpcRollout rollout: Stamp(step, rollout.RevisionStamp); break;
                 case RpcTarget target: Stamp(step, target.RevisionStamp); break;
                 default: Step(step, value.GetType().Name); break;
             }

@@ -2,6 +2,12 @@ namespace SharpLink.IntegrationTests;
 
 public sealed partial class NodeV5Tests
 {
+    private static long ReturnedPreference(string writer, long revision)
+    {
+        ChangeJournal.Current?.Step(writer, new { revision });
+        return revision;
+    }
+
     [Test, MatrixDataSource]
     public Task PeerPreferenceChecksStopCancellationAndRevisionBeforeSending(
         [Matrix(false, true)] bool reverse, [Matrix("before", "timer")] string phase,
@@ -26,7 +32,7 @@ public sealed partial class NodeV5Tests
                 else if (interruption == "replay")
                     Check((await test.ReplayAsync(1, true)).SequenceEqual(I64(1)), "The same-number writer failed.");
                 else
-                    Check(await peer.SetResponseCompressionAsync(true, ct) == (early ? 1 : 2),
+                    Check(ReturnedPreference("writerBRevision", await peer.SetResponseCompressionAsync(true, ct)) == (early ? 1 : 2),
                         "The competing public writer did not receive its own revision.");
                 ChangeJournal.Current?.Step("eventResult", new { interruption, test.Wire.Requests,
                     caller.IsCancellationRequested, stopCompleted = stopping?.IsCompleted });
@@ -52,7 +58,7 @@ public sealed partial class NodeV5Tests
                 await test.ReadAsync(original, true);
                 Check(!await original.MoveNextAsync(), "The original download did not terminate.");
                 long next = early ? 1 : 2;
-                Check(await peer.SetResponseCompressionAsync(false, ct) == next,
+                Check(ReturnedPreference("nextRevision", await peer.SetResponseCompressionAsync(false, ct)) == next,
                     "Cancellation allocated a number before entry or reused an issued number.");
                 await test.CheckPreferenceAsync(next, false);
             }
@@ -67,7 +73,7 @@ public sealed partial class NodeV5Tests
             {
                 // Before entry A gets 2. At the timer A already owns 1 and
                 // must acknowledge the overtaking 2 without changing its value.
-                Check(await pending.WaitAsync(ct) == 2 && test.Wire.Requests == 2,
+                Check(ReturnedPreference("writerARevision", await pending.WaitAsync(ct)) == 2 && test.Wire.Requests == 2,
                     "The public writers did not acknowledge the effective revision.");
                 await test.CheckPreferenceAsync(2, !early);
             }
@@ -102,7 +108,7 @@ public sealed partial class NodeV5Tests
                     await ExpectAsync<SharpLinkException>(() => test.ReplayAsync(1, true),
                         error => error.Code == SharpLinkErrorCode.ProtocolViolation);
                 else
-                    Check(await peer.SetResponseCompressionAsync(true, ct) == 2,
+                    Check(ReturnedPreference("writerBRevision", await peer.SetResponseCompressionAsync(true, ct)) == 2,
                         "The later public writer did not receive revision 2.");
                 ChangeJournal.Current?.Step("eventResult", new { interruption, test.Wire.Requests,
                     caller.IsCancellationRequested, stopCompleted = stopping?.IsCompleted });
@@ -120,7 +126,8 @@ public sealed partial class NodeV5Tests
                 await InterruptAsync();
             }
 
-            Check(await pending.WaitAsync(ct) == 1, "A later event replaced or lost the original acknowledgement.");
+            Check(ReturnedPreference("writerARevision", await pending.WaitAsync(ct)) == 1,
+                "A later event replaced or lost the original acknowledgement.");
             ChangeJournal.Current?.Step("writerA", new { pending.Status, caller.IsCancellationRequested });
             if (stopping == null)
             {
@@ -194,13 +201,15 @@ public sealed partial class NodeV5Tests
                 Check(reply.SequenceEqual(expected),
                     "The remote did not acknowledge the submitted revision.");
                 if (stopping != null)
-                    Check(await pending.WaitAsync(ct) == 1, "Draining discarded an accepted preference reply.");
+                    Check(ReturnedPreference("writerARevision", await pending.WaitAsync(ct)) == 1,
+                        "Draining discarded an accepted preference reply.");
                 else
                 {
                     // Logical cancellation cannot withdraw bytes already submitted.
                     // The next call observes the remote effect despite the lost wait.
                     await test.CheckPreferenceAsync(1, false);
-                    Check(pending.IsCanceled && await test.Peer.SetResponseCompressionAsync(true, ct) == 2,
+                    Check(pending.IsCanceled &&
+                        ReturnedPreference("nextRevision", await test.Peer.SetResponseCompressionAsync(true, ct)) == 2,
                         "A late reply completed the cancelled waiter or consumed another transaction.");
                     await test.CheckPreferenceAsync(2, true);
                 }
