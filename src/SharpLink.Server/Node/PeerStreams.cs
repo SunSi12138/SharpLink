@@ -130,7 +130,7 @@ public sealed partial class PeerSession
         }
 
         internal async IAsyncEnumerable<T> ReadStream<T>(ushort id, IRpcCodec<T> codec, bool nullable,
-            [EnumeratorCancellation] CancellationToken cancellationToken)
+            CancellationToken callToken, [EnumeratorCancellation] CancellationToken readerToken = default)
         {
             Incoming stream;
             var width = id == 0 ? 0 : ItemWidth(_session, codec);
@@ -142,7 +142,24 @@ public sealed partial class PeerSession
                 stream.Claimed = true;
                 stream.Width = width;
             }
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(WaitToken, cancellationToken);
+            // Keep the token supplied by the service to GetAsyncEnumerator
+            // separate from the bridge token. An implicitly linked iterator
+            // token may still be live behind a blocked application callback.
+            using var linked = readerToken.CanBeCanceled && readerToken != callToken
+                ? CancellationTokenSource.CreateLinkedTokenSource(WaitToken, callToken, readerToken)
+                : CancellationTokenSource.CreateLinkedTokenSource(WaitToken, callToken);
+            void CheckReadCancellation()
+            {
+                // The outbound response has a logical budget that owns
+                // classification. A named input has its own local reader.
+                if (id != 0)
+                {
+                    readerToken.ThrowIfCancellationRequested();
+                    callToken.ThrowIfCancellationRequested();
+                }
+                linked.Token.ThrowIfCancellationRequested();
+            }
+
             // A service can pause a named input after an item and cancel just
             // its enumeration token. Discard that batch without waiting for
             // another MoveNext, disposal or the other input slots to finish.
@@ -174,7 +191,7 @@ public sealed partial class PeerSession
                         ValueTask<int> pending;
                         lock (_gate)
                         {
-                            linked.Token.ThrowIfCancellationRequested();
+                            CheckReadCancellation();
                             if (_finished || stream.Ended || stream.Abandoned) break;
                             pending = _session._receiveWindow.Acquire(stream, allowBatch);
                         }
@@ -182,7 +199,7 @@ public sealed partial class PeerSession
                         LogicalBudget?.ObserveCallerCancellation();
                         lock (_gate)
                         {
-                            linked.Token.ThrowIfCancellationRequested();
+                            CheckReadCancellation();
                             if (_finished || stream.Ended || stream.Abandoned) break;
                             if (count < 0)
                             {
@@ -196,7 +213,12 @@ public sealed partial class PeerSession
                             flush = _session._writer.SendControl(grant, linked.Token);
                         }
                     }
-                    await PeerWriter.WaitForFlushAsync(flush, linked.Token).ConfigureAwait(false);
+                    try { await PeerWriter.WaitForFlushAsync(flush, linked.Token).ConfigureAwait(false); }
+                    catch (OperationCanceledException error) when (error.CancellationToken == linked.Token)
+                    {
+                        CheckReadCancellation();
+                        throw;
+                    }
                     for (int i = 0; i < count; i++)
                     {
                         // A pull can resume inside an existing batch without
@@ -208,7 +230,7 @@ public sealed partial class PeerSession
                             ValueTask ready;
                             lock (_gate)
                             {
-                                linked.Token.ThrowIfCancellationRequested();
+                                CheckReadCancellation();
                                 if (stream.Abandoned) break;
                                 item = stream.Items[i];
                                 if (item != null)
@@ -231,6 +253,11 @@ public sealed partial class PeerSession
                             if (!nullable && value is null)
                                 throw new SharpLinkException(SharpLinkErrorCode.DataLoss, "Unexpected null stream item.");
                         }
+                        catch (OperationCanceledException error) when (error.CancellationToken == linked.Token)
+                        {
+                            CheckReadCancellation();
+                            throw;
+                        }
                         finally
                         {
                             lock (_gate)
@@ -241,7 +268,7 @@ public sealed partial class PeerSession
                             }
                         }
                         LogicalBudget?.ObserveCallerCancellation();
-                        linked.Token.ThrowIfCancellationRequested();
+                        CheckReadCancellation();
                         if (stream.Refused) break;
                         yield return value!;
                         allowBatch = canBatch;
