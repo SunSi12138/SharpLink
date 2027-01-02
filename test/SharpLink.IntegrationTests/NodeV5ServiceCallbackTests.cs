@@ -154,4 +154,46 @@ public sealed partial class NodeV5Tests
         await using var next = await AdmitCallbackProbeAsync(service, "second", ct);
         Check(node.AdmissionSnapshot.Active == 1, "Disposal did not return exactly one permit.");
     }
+
+    private sealed class SynchronousCallbackCleanup(Action dispose) : IJsonQuotaProbe, IDisposable
+    {
+        public ValueTask<int> Hold(int id, CancellationToken cancellationToken) => new(id);
+        public void Dispose() => dispose();
+    }
+
+    [Test]
+    public async Task PublishingReservedCancellationCannotRunServiceCleanupOnTheReader()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var publishingThread = 0;
+        var inline = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var probe = new SynchronousCallbackCleanup(() =>
+            inline.TrySetResult(Volatile.Read(ref publishingThread) == Environment.CurrentManagedThreadId));
+        await using var node = SharpLinkNode.CreateBuilder().Gateway("api").AllowAnonymous("api").Build();
+        await using var service = await node.CreateServiceAsync<IJsonQuotaProbe>(
+            _ => probe, RpcLifetime.Call, Expose.On("api"), ct);
+        await node.StartAsync(ct);
+        using var source = new DeadlineCancellation(Timeout.InfiniteTimeSpan, TimeProvider.System, default);
+        await using var lease = await AdmitCallbackProbeAsync(service, "first", source.Token, source);
+        await lease.ActivateAsync("first");
+
+        // Pause the reader after its Cancel claim. Let dispatch finish
+        // before the reader publishes cancellation with no registrations.
+        Check(source.TryReserveStop(), "Could not reserve cancellation.");
+        try
+        {
+            lease.DeferRelease(source);
+            source.Dispose();
+        }
+        finally
+        {
+            Volatile.Write(ref publishingThread, Environment.CurrentManagedThreadId);
+            try { source.PublishCancellation(); }
+            finally { Volatile.Write(ref publishingThread, 0); }
+        }
+
+        // Reusing the same thread after PublishCancellation returns is safe.
+        Check(!await inline.Task.WaitAsync(ct), "The cancellation publisher ran application disposal inline.");
+    }
 }
