@@ -35,8 +35,11 @@ public sealed partial class NodeV5Tests
                 interrupt();
                 Check(!writer.IsCompleted, "The writer finished before the snapshot was released.");
             }
-            finally { _resume.Set(); }
-            await writer.WaitAsync(guard);
+            finally
+            {
+                _resume.Set();
+                await writer.WaitAsync(guard);
+            }
         }
 
         public void Dispose() => _resume.Dispose();

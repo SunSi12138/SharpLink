@@ -4,7 +4,8 @@ public sealed partial class NodeV5Tests
 {
     [Test, MatrixDataSource]
     public async Task TargetPoolChangeRetainsTheSubmittedStreamAndCancelledHandshakeUntilBothExit(
-        [Matrix("replaceStamp", "refreshStamp", "removeStamp")] string operation,
+        [Matrix("replaceStamp", "refreshStamp", "removeStamp", "replaceNumber", "removeNumber",
+            "replaceImplicit", "refreshImplicit", "removeImplicit")] string operation,
         [Matrix("stop", "writer", "cancel")] string race, [Matrix(false, true)] bool useTry)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
@@ -78,6 +79,9 @@ public sealed partial class NodeV5Tests
             else if (race == "cancel") await caller.CancelAsync();
             else
             {
+                var oldOwner = await target.TryRemoveAsync(stamp, ct);
+                Check(oldOwner.Code == RpcChangeCode.Conflict && !oldOwner.Succeeded && oldOwner.Value == null,
+                    "An outdated withdrawal replaced the original owner's receipt.");
                 var rival = await current.TryRefreshAsync(_ => throw new InvalidOperationException("Stale resolver ran."),
                     Timeout.InfiniteTimeSpan, stamp, ct);
                 Check(rival.Code == RpcChangeCode.Conflict && !rival.Succeeded && rival.Value == null,

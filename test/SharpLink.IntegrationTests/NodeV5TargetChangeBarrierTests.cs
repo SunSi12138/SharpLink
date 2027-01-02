@@ -78,6 +78,47 @@ public sealed partial class NodeV5Tests
     }
 
     [Test, MatrixDataSource]
+    public async Task TargetWritersWithoutAConditionObserveTheLastCommittedSnapshot(
+        [Matrix("replaceImplicit", "refreshImplicit", "removeImplicit")] string operation, [Matrix(false, true)] bool useTry)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = guard.Token;
+        await using var node = SharpLinkNode.CreateBuilder().Build();
+        await node.StartAsync(ct);
+        await using var target = await node.CreateTargetAsync("owner", new([]), ct);
+        var stamp = target.RevisionStamp;
+        var tail = new TargetTail(target, ct);
+        await tail.BeginAsync();
+        ChangeReceipt first;
+        ChangeReceipt second;
+        var publication = new TargetPublication(target, stamp, operation, useTry, ct);
+        try
+        {
+            var write = publication.Write(new([]), Timeout.InfiniteTimeSpan);
+            first = await target.ReplaceAsync(new([]), Timeout.InfiniteTimeSpan, stamp, ct);
+            var changed = stamp with { Revision = 2 };
+            CheckTargetReceipt(node, first, changed);
+            var snapshot = target.Current;
+            Check(target.RevisionStamp == changed && !first.Retirement.WhenReleased.IsCompleted,
+                "The first replacement did not leave the original snapshot draining.");
+            second = await write.PublishAsync();
+            CheckTargetReceipt(node, second, stamp with { Revision = 3 });
+            Check(second.OperationId != first.OperationId && target.RevisionStamp == second.RevisionStamp &&
+                (snapshot == target.Current) == publication.Removes && publication.Resolutions == (publication.Refreshes ? 1 : 0),
+                "The second change failed to adopt the live owner's revision on entry.");
+            await second.Retirement.WaitAsync(ct);
+            await tail.CheckHeldAsync(first);
+        }
+        finally { tail.Release(); }
+        await tail.CheckReleasedAsync(first);
+        CheckTargetReceipt(node, first, stamp with { Revision = 2 });
+        CheckTargetReceipt(node, second, stamp with { Revision = 3 });
+        Check(target.Revision == 3 && target.SourceRevision == (publication.Refreshes ? 42 : -1) &&
+            node.TryGetTarget("owner", out var current) == !publication.Removes && (current == null || current == target),
+            "Late retirement undid the later target change.");
+    }
+
+    [Test, MatrixDataSource]
     public async Task TargetWritersDiscardSupersededSnapshotsBeforePublication(
         [Matrix("replaceStamp", "replaceNumber", "replaceImplicit", "refreshStamp", "refreshImplicit",
             "removeStamp", "removeNumber", "removeImplicit")] string operation,
