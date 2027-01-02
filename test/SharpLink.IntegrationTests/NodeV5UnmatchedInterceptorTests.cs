@@ -143,6 +143,7 @@ public sealed partial class NodeV5Tests
                 cancelled = caller.CancelAsync();
             }
         };
+        ActivitySource.AddActivityListener(observer);
         try
         {
             var pending = proxy.Service.Add(1, caller.Token).AsTask();
