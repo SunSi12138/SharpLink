@@ -100,15 +100,18 @@ public sealed partial class PeerSession
             var call = _call;
             _call = null!;
             _context = null;
-            // Remove publishes this object for reuse. Touch only the detached
-            // call afterwards, even if its cancellation callbacks run late.
-            _session._inbound!.Remove(call.Id, this);
+            // Remove publishes this dispatch for reuse. Keep the old call's
+            // cleanup independent of any new request using the same dispatch.
+            var session = _session;
+            var inbound = session._inbound!;
+            inbound.Remove(call.Id, this);
             try { call.Finish(); }
             catch (Exception error)
             {
-                _session.Abort();
+                session.Abort();
                 System.Diagnostics.Trace.TraceError("Inbound call cleanup failed: {0}", error);
             }
+            finally { inbound.FinishCleanup(); }
         }
     }
 }

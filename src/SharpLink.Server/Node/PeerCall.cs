@@ -73,16 +73,6 @@ public sealed partial class PeerSession
         private bool HasOutput => _method.Kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming;
         private readonly PeerWriter.RequestCompletion<ReceivedReply>? _result;
         internal PeerWriter.RequestCompletion<ReceivedReply> Result => _result ?? throw new InvalidOperationException();
-        private TaskCompletionSource? _cleanup;
-        private bool _released;
-        internal Task Finished
-        {
-            get
-            {
-                lock (_gate) return _released ? Task.CompletedTask :
-                    (_cleanup ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
-            }
-        }
         internal override DeadlineCancellation Cancellation => _stop;
         internal CancellationToken WaitToken => _stop.WaitToken;
         internal override IWriteCompletion Receipt => Result;
@@ -393,11 +383,6 @@ public sealed partial class PeerSession
             }
             _stop.Dispose();
             ProducerLease?.Dispose();
-            lock (_gate)
-            {
-                _released = true;
-                _cleanup?.TrySetResult();
-            }
         }
 
         public void EnsureUserCodeEntry(long requestId, SharpLinkCallContextSnapshot? callContext = null)

@@ -34,6 +34,10 @@ public sealed partial class PeerSession : IPeerSession
         private readonly Lock _gate = new();
         private readonly Dictionary<long, PeerCall> _calls = [];
         private readonly Stack<InboundDispatch> _spare = [];
+        // GoAway needs only the wire table. Session disposal also owns the
+        // cleanup of calls removed from it before the disconnect snapshot.
+        private int _pendingCleanup;
+        private TaskCompletionSource? _cleanedUp;
 
         internal bool IsEmpty { get { lock (_gate) return _calls.Count == 0; } }
         internal PeerCall? Find(long id) { lock (_gate) return _calls.GetValueOrDefault(id); }
@@ -44,6 +48,7 @@ public sealed partial class PeerSession : IPeerSession
             lock (_gate)
             {
                 if (!_calls.TryAdd(call.Id, call)) throw PeerFrame.Protocol();
+                ++_pendingCleanup;
                 return _spare.TryPop(out var spare) ? spare : new(session);
             }
         }
@@ -55,6 +60,19 @@ public sealed partial class PeerSession : IPeerSession
                 _calls.Remove(id);
                 if (_spare.Count < 128) _spare.Push(dispatch);
             }
+        }
+
+        internal void FinishCleanup()
+        {
+            lock (_gate)
+                if (--_pendingCleanup == 0) _cleanedUp?.TrySetResult();
+        }
+
+        // Called after the reader exits, so no new registration can race a zero count.
+        internal Task JoinCleanupAsync()
+        {
+            lock (_gate) return _pendingCleanup == 0 ? Task.CompletedTask :
+                (_cleanedUp ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
         }
     }
 
@@ -221,7 +239,7 @@ public sealed partial class PeerSession : IPeerSession
             {
                 try
                 {
-                    await Task.WhenAll(incoming.Select(c => c.Finished)).ConfigureAwait(false);
+                    if (_inbound != null) await _inbound.JoinCleanupAsync().ConfigureAwait(false);
                     await _node.CloseSessionAsync(SessionId).ConfigureAwait(false);
                 }
                 finally { _node.Detach(this); }
