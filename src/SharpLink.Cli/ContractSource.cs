@@ -70,8 +70,11 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
 
         // Resolve the graph from methods only. Never emit additional, unreachable declarations.
         for (var index = 0; index < schema.Types.Count; index++)
+        {
             Require(_arguments.Contains(index) || _payloads.ContainsKey(index) || _packed.ContainsKey(index),
                 "Unreferenced schema types.", $"types[{index}]");
+            CheckGeneratedType(index);
+        }
         foreach (var pair in _payloads.OrderBy(p => p.Key))
         {
             var type = schema.Types[pair.Key];
@@ -99,6 +102,38 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
             }
         }
         return _source.ToString();
+    }
+
+    // Both SDK signatures include the type shape in addition to the codec identity.
+    // Check each node against its immediate children, including argument and SharpPack nodes.
+    // Checking every node makes this independent of the order of the validated type table.
+    private void CheckGeneratedType(int index)
+    {
+        var type = schema.Types[index];
+        var portable = type.Kind is >= K.Bool and <= K.Uuid &&
+            (type.Kind is not (K.Array or K.Bytes) || !WireShape.Get(schema, index).IsImmutableArray);
+        if (type.ElementTypeIndex >= 0) portable &= schema.Types[type.ElementTypeIndex].IsPortable;
+        if (type.KeyTypeIndex >= 0) portable &= schema.Types[type.KeyTypeIndex].IsPortable;
+        if (type.Fields is { } fields)
+        {
+            uint previous = 0;
+            foreach (var field in fields)
+            {
+                var child = schema.Types[field.TypeIndex];
+                portable &= child.IsPortable;
+                if (type.Kind is not (K.GeneratedClass or K.GeneratedStruct)) continue;
+
+                // The SDK assigns tagged slots in field ID order and bypasses standalone
+                // nullable factories when a fixed member carries its presence in the key.
+                Require(field.FieldId > previous, "Tagged slots must follow field ID order.",
+                    $"types[{index}].fields[{field.Slot}].fieldId");
+                previous = field.FieldId;
+                Require(field.IsLengthDelimited || child.Kind != K.GeneratedNullable,
+                    "An inline nullable member requires the built-in layout.", $"types[{field.TypeIndex}].kind");
+            }
+        }
+        Require(type.IsPortable == portable, "The SDK would generate a different portability flag.",
+            $"types[{index}].isPortable");
     }
 
     private void WriteMethod(SchemaMethodDescriptor method, int index, string indent)
