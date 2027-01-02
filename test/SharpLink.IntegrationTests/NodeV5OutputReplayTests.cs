@@ -70,9 +70,12 @@ public sealed partial class NodeV5Tests
         finally { stream.Resume.TrySetResult(); }
 
         await peer.Completion.WaitAsync(ct);
-        await transport.DisposeAsync();
         using var bytes = new MemoryStream();
         await remote.Input.AsStream(leaveOpen: true).CopyToAsync(bytes, ct);
+        // Peer shutdown alone must close the socket and expose EOF. Repeated
+        // disposal by the transport owner cannot add another physical write.
+        Check(!stream.CanWrite, "Peer shutdown left its output stream open.");
+        await transport.DisposeAsync();
         byte[] pong = [0x8B, 15, 1, 0, .. I32(1), .. I64(42), 5];
         Check(stream.Attempts == 1 && bytes.ToArray().AsSpan().SequenceEqual(pong.AsSpan(0, delivered)),
             $"Shutdown replayed a failed Pong. Writes={stream.Attempts}, sent={delivered}, received={bytes.Length}.");
@@ -112,6 +115,10 @@ public sealed partial class NodeV5Tests
         await ExpectAsync<IOException>(() => opening.WaitAsync(ct), error => ReferenceEquals(error, stream.Failure));
         using var bytes = new MemoryStream();
         await remote.Input.AsStream(leaveOpen: true).CopyToAsync(bytes, ct);
+        // Peer shutdown alone must close the socket and expose EOF. Repeated
+        // disposal by the transport owner cannot add another physical write.
+        Check(!stream.CanWrite, "Peer shutdown left its output stream open.");
+        await transport.DisposeAsync();
         byte[] prefix = [0x8B, (byte)(ready ? 16 : 0), 0, 0, (byte)(ready ? 6 : hello.Length), 0, 0];
         Check(stream.Attempts == 1 && bytes.ToArray().AsSpan().SequenceEqual(prefix),
             $"Handshake cleanup replayed a failed write. Writes={stream.Attempts}, received={bytes.Length}.");
