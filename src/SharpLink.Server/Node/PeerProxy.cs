@@ -499,14 +499,43 @@ public sealed partial class PeerSession
             var delay = TimeSpan.FromMilliseconds(10 * number);
             if (deadline.Source is ForeignParentDeadline parent) parent.Refresh(ref deadline, session._node.Clock);
             if (deadline.WouldExpireBeforeOrAt(delay, session._node.Clock)) throw Deadline();
-            // No physical attempt owns a timer during backoff. The delay can
-            // register or fire late, so observe the original cutoff separately.
-            if (!await SharpLinkTimer.DelaySingleOwnedWithDeadlineAsync(delay, deadline, session._node.Clock, token)
-                .ConfigureAwait(false)) throw Deadline();
+            request.CheckCancellation(token);
+            await WaitForRetryAsync(delay, deadline, session._node.Clock, request.Budget, token).ConfigureAwait(false);
             if (deadline.Source is ForeignParentDeadline resumed) resumed.Refresh(ref deadline, session._node.Clock);
             if (deadline.IsExpired(session._node.Clock)) throw Deadline();
             if (pinned && !routes.CanSubmit) throw Unavailable();
         }
+    }
+
+    // No physical attempt owns a timer during backoff. Arm the absolute
+    // cutoff before the delay factory can spend part of the remaining time.
+    private static async ValueTask WaitForRetryAsync(TimeSpan delay, RpcDeadline deadline, TimeProvider clock,
+        DeadlineCancellation? budget, CancellationToken token)
+    {
+        using var observer = new DeadlineCancellation(Timeout.InfiniteTimeSpan, clock, token);
+        observer.ArmOutbound(ref deadline, clock);
+        if (!observer.IsSignalled)
+        {
+            var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            ITimer? timer = null;
+            try
+            {
+                timer = clock.CreateTimer(static state => ((TaskCompletionSource)state!).TrySetResult(),
+                    ready, delay, Timeout.InfiniteTimeSpan);
+                budget?.ObserveCallerCancellation();
+                observer.ObserveCallerCancellation();
+                if (!observer.IsSignalled && deadline.Source is ForeignParentDeadline parent &&
+                    parent.Refresh(ref deadline, clock)) observer.ArmEarlier(ref deadline, clock);
+                if (!observer.IsSignalled && deadline.IsExpired(clock)) observer.SignalDeadline();
+                if (!observer.IsSignalled) await ready.Task.WaitAsync(observer.Token).ConfigureAwait(false);
+            }
+            catch (Exception) when (observer.IsSignalled) { /* The caller or deadline already won. */ }
+            finally { DeadlineCancellation.DisposeTimer(timer); }
+        }
+
+        // No private observer token may escape to the logical caller.
+        if (observer.TimedOut) throw Deadline();
+        observer.CallerCancellation.ThrowIfCancellationRequested();
     }
 
     internal async IAsyncEnumerable<T> StreamAsync<T>(RouteSelection routes, RpcMethodDescriptor method,

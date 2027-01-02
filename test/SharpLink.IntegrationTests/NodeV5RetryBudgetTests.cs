@@ -96,12 +96,15 @@ public sealed partial class NodeV5Tests
         clock.ObserveAttempts = true;
         var pending = proxy.Service.Read(new byte[1024], ct).AsTask();
         await Task.WhenAny(pending, clock.BackoffArmed.Task).WaitAsync(ct);
+        Check(clock.Disposals == 1 && clock.HasTimerAt(10),
+            "The first attempt did not release its timer before backoff.");
         clock.Advance(10);
         await ExpectAsync<SharpLinkException>(() => pending.WaitAsync(ct),
             error => error.Code == SharpLinkErrorCode.ResourceExhausted);
         var logical = samples.Calls.Single();
         var attempts = samples.Attempts;
-        Check(attempts.Length == 2 && clock.Disposals == 2, "Expected two rejected attempts and two timer disposals.");
+        Check(attempts.Length == 2 && clock.Disposals == 3 && !clock.HasTimerAt(30000),
+            "Expected exactly two attempt timer disposals and one backoff deadline disposal.");
         for (int i = 0; i < attempts.Length; ++i)
         {
             CheckFailureEvent(attempts[i], SharpLinkErrorCode.ResourceExhausted, "Queue", "framework", false,
