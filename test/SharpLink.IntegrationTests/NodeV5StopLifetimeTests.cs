@@ -175,4 +175,61 @@ public sealed partial class NodeV5Tests
             replacement.Retirement.ReferencesReleased && first.Released == 0 && second.Released == 0,
             "Interrupted startup did not roll back its resources and drain both service generations.");
     }
+
+    private sealed class StopDeadlineClock : TimeProvider
+    {
+        public override long TimestampFrequency => 1_000_000_000;
+        internal Exception? NextFailure;
+
+        public override long GetTimestamp()
+            => Interlocked.Exchange(ref NextFailure, null) is { } failure ? throw failure : 0;
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task FailedStopDeadlineStillClosesTheListenerAndJoinsRetiredWork(bool oversizedGrace)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var clock = new StopDeadlineClock();
+        var listener = new FailingAcceptLoop();
+        var node = SharpLinkNode.CreateBuilder()
+            .Listen("in", _ => ValueTask.FromResult<IServerTransportListener>(listener))
+            .Gateway("api").AllowAnonymous("in", "api")
+            .ConfigureRuntime(runtime => runtime.UseTimeProvider(clock)).Build();
+        await using var service = await node.CreateServiceAsync<IJsonQuotaProbe>(new QuotaProbe(), Expose.On("api"), ct);
+        await node.StartAsync(ct);
+        var method = node.ResolveContract(typeof(IJsonQuotaProbe)).Contract.Methods.Single().MethodId;
+        using var handler = new DeadlineCancellation(Timeout.InfiniteTimeSpan, clock, ct);
+        await using var held = await service.AcquireGatewayAsync("api", method, new("client", null), ct, cancellation: handler);
+
+        // Both failures precede the first wait. A finite budget just below
+        // MaxValue exceeds the half-ring at 1 GHz without using saturation.
+        var injected = new InvalidOperationException("Cannot sample the stop clock.");
+        if (!oversizedGrace) clock.NextFailure = injected;
+        var grace = oversizedGrace ? TimeSpan.FromTicks(long.MaxValue - 1) : TimeSpan.FromSeconds(5);
+        var first = node.StopAsync(grace);
+        var second = node.StopAsync(TimeSpan.Zero);
+        try
+        {
+            await ExpectAsync<Exception>(() => first.WaitAsync(ct),
+                e => oversizedGrace ? e is ArgumentOutOfRangeException : ReferenceEquals(e, injected));
+            await ExpectAsync<Exception>(() => second.WaitAsync(ct), e => ReferenceEquals(e, first.Exception!.InnerException));
+            Check(node.State == NodeState.Stopped && handler.StoppedByOwner &&
+                service.LastChange.Retirement.RemainingCalls == 1, "Deadline setup skipped stop or released a live handler.");
+        }
+        finally
+        {
+            var disposing = node.DisposeAsync().AsTask();
+            await held.DisposeAsync();
+            try
+            {
+                await ExpectAsync<Exception>(() => disposing.WaitAsync(ct), e => ReferenceEquals(e, first.Exception!.InnerException));
+            }
+            finally { listener.Next.TrySetCanceled(); }
+        }
+        Check(listener.Disposed == 1 && service.LastChange.Retirement.ReferencesReleased &&
+            EndpointLeases(node.RuntimeContext) == 0, "Shutdown leaked a listener, a service or the runtime lease.");
+    }
 }
